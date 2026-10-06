@@ -89,6 +89,35 @@ DL_JS = """<script>
 </script>"""
 
 
+# A page of a period that is still running reloads itself every few minutes, so new usage shows up without a click: only
+# while the tab is visible, not within a minute of the reader scrolling, clicking or typing, and not with text selected or
+# a field in focus. The tab (#tab-…) is in the address and survives; the scroll position is put back from sessionStorage.
+AUTO_MIN = 3
+AUTO_JS = """<script>
+(function(){
+ var EVERY=@@MS@@,QUIET=60000,K="radar-scroll",at=Date.now(),last=0;
+ try{var v=JSON.parse(sessionStorage.getItem(K)||"null");sessionStorage.removeItem(K);
+  if(v&&v.u===location.href)window.addEventListener("load",function(){window.scrollTo(0,v.y)});}catch(e){}
+ ["scroll","click","keydown","touchstart"].forEach(function(t){window.addEventListener(t,function(){last=Date.now()},{passive:true})});
+ setInterval(function(){
+  if(document.hidden||Date.now()-at<EVERY||Date.now()-last<QUIET)return;
+  var sel=window.getSelection&&String(window.getSelection());
+  var f=document.activeElement;if(sel||(f&&/^(INPUT|SELECT|TEXTAREA)$/.test(f.tagName)))return;
+  try{sessionStorage.setItem(K,JSON.stringify({u:location.href,y:window.scrollY}))}catch(e){}
+  location.reload();
+ },10000);
+})();
+</script>"""
+
+
+def is_running(key, now):
+    """Whether the period of a cache key has not ended yet (only such a page reloads itself)."""
+    t, off, fj, tj, _ = key
+    if t == "custom":
+        return bool(tj) and tj >= jalali.fmt_jdate(now)
+    return not off
+
+
 def q(params, path="/", **kw):
     d = {k: v for k, v in params.items() if v not in (None, "")}
     d.update({k: v for k, v in kw.items()})
@@ -333,7 +362,8 @@ def render(params, download=False):
     out = report_render.render_html(data, None if download else FONT_URL)
     if not download:
         out = out.replace('<div class="wrap">', '<div class="wrap">' + nav_html(params, key, now, fname, error), 1)
-        out = out.replace("</body>", DL_JS + "</body>", 1)
+        auto = AUTO_JS.replace("@@MS@@", str(AUTO_MIN * 60000)) if is_running(key, now) else ""
+        out = out.replace("</body>", DL_JS + auto + "</body>", 1)
     return out, fname
 
 
