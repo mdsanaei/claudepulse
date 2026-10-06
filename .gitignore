@@ -2,6 +2,8 @@
 data/
 reports/
 Other systems reports/
+# The owner's own notes and guides (server address, setup steps); never published
+private/
 
 # Leftovers and caches
 .obsidian/
