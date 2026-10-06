@@ -1,0 +1,1861 @@
+"""Counting engine of the weekly Claude Code usage report (Python 3.12, standard library only).
+
+Reads Claude Code's JSONL logs incrementally into a durable SQLite ledger, then builds the report
+data (the contract of sample-data.json) from the ledger alone.
+"""
+import base64
+import bisect
+import collections
+import csv
+import functools
+import json
+import math
+import os
+import re
+import sqlite3
+import subprocess
+import time
+from datetime import datetime, timedelta, timezone
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+HOME = os.path.expanduser("~")
+LOGS = os.path.join(HOME, ".claude", "projects")
+CONFIG = os.path.join(HOME, ".claude.json")
+LEDGER = os.path.join(ROOT, "data", "usage-ledger.sqlite")
+PRICES_FILE = os.path.join(ROOT, "prices.json")
+SETTINGS_FILE = os.path.join(ROOT, "report-settings.json")
+RUNLOG = os.path.join(ROOT, "data", "run-log.txt")
+
+DEFAULT_SETTINGS = {
+    "alerts_enabled": True,
+    "thresholds": [80, 95],
+    "forecast_alert": True,
+    "fallback_reset": {"weekday": "Tuesday", "hour": 17, "minute": 30},
+    "system_name": "",
+    "plans": [
+        {"match": "max_20x", "name": "Max 20x", "monthly_usd": 200},
+        {"match": "max_5x", "name": "Max 5x", "monthly_usd": 100},
+        {"match": "pro", "name": "Pro", "monthly_usd": 20},
+    ],
+    "old_model_alerts": True,
+    "old_model_min_pct_points": 1.0,
+    "old_model_ignore": [],
+    "viewer_port": 8765,
+    "efficiency": {},
+}
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+FMT = "%Y-%m-%d %H:%M:%S"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS responses (
+  key TEXT PRIMARY KEY, ts TEXT NOT NULL, project TEXT, session TEXT, is_subagent INTEGER,
+  model TEXT, speed TEXT, input INTEGER, output INTEGER, cache_write_5m INTEGER, cache_write_1h INTEGER,
+  cache_read INTEGER, web_search INTEGER, web_fetch INTEGER, source TEXT);
+CREATE INDEX IF NOT EXISTS responses_ts ON responses(ts);
+CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, size INTEGER, mtime REAL, offset INTEGER);
+CREATE TABLE IF NOT EXISTS session_titles (session TEXT PRIMARY KEY, kind TEXT, title TEXT);
+CREATE TABLE IF NOT EXISTS usage_snapshots (
+  fetched_ms INTEGER PRIMARY KEY, fetched_utc TEXT, window_start TEXT, window_end TEXT,
+  percent REAL, claude_code_share REAL, raw TEXT);
+CREATE TABLE IF NOT EXISTS alerts_sent (window_end TEXT, kind TEXT, sent_at TEXT, detail TEXT, PRIMARY KEY (window_end, kind));
+CREATE TABLE IF NOT EXISTS limit_events (key TEXT PRIMARY KEY, ts TEXT NOT NULL, kind TEXT, text TEXT, project TEXT, session TEXT);
+CREATE INDEX IF NOT EXISTS limit_events_ts ON limit_events(ts);
+CREATE TABLE IF NOT EXISTS plan_history (observed_utc TEXT PRIMARY KEY, account_uuid TEXT, tier TEXT, org_type TEXT,
+  subscription_created_at TEXT);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS agent_runs (source TEXT PRIMARY KEY, project TEXT, session TEXT, agent_id TEXT, agent_type TEXT,
+  description TEXT, requested_model TEXT, tool_use_id TEXT, shape TEXT, depth INTEGER);
+CREATE TABLE IF NOT EXISTS tool_calls (id TEXT PRIMARY KEY, ts TEXT, project TEXT, session TEXT, is_subagent INTEGER, source TEXT,
+  name TEXT, response_key TEXT, is_error INTEGER DEFAULT 0, lines_add INTEGER DEFAULT 0, lines_rm INTEGER DEFAULT 0, err TEXT);
+CREATE INDEX IF NOT EXISTS tool_calls_ts ON tool_calls(ts);
+CREATE TABLE IF NOT EXISTS session_events (key TEXT PRIMARY KEY, ts TEXT NOT NULL, project TEXT, session TEXT, is_subagent INTEGER,
+  kind TEXT, a INTEGER, b INTEGER, c INTEGER, text TEXT);
+CREATE INDEX IF NOT EXISTS session_events_ts ON session_events(ts);
+CREATE TABLE IF NOT EXISTS project_paths (project TEXT PRIMARY KEY, cwd TEXT);
+"""
+# columns added to responses on 2026-10-06 (efficiency analysis); older ledgers get them with ALTER TABLE
+RESPONSE_EXTRA = [("effort", "TEXT"), ("thinking", "INTEGER"), ("skill", "TEXT"), ("agent", "TEXT")]
+TOKEN_TYPES = ["input", "output", "cache_write_5m", "cache_write_1h", "cache_read"]
+
+
+# ---------------------------------------------------------------- helpers
+def utc_str(ts):
+    d = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def local(ts):
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+
+
+def to_utc_str(naive_local):
+    return naive_local.astimezone().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+@functools.lru_cache(maxsize=256)
+def norm_model(m):
+    m = (m or "").split("[")[0]
+    return re.sub(r"-\d{8}$", "", m)
+
+
+@functools.lru_cache(maxsize=None)
+def local_s(ts):
+    """local() for the ledger's own UTC strings, memoised: the same few hundred thousand timestamps are converted on every build."""
+    return local(ts)
+
+
+@functools.lru_cache(maxsize=512)
+def short(slug):
+    return re.sub(r"^[a-zA-Z]--(AI-)?(WebProjects-|OtherProjects-)?(\d{6}-)?", "", slug)
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def load_settings():
+    s = dict(DEFAULT_SETTINGS)
+    s.update(load_json(SETTINGS_FILE, {}) or {})
+    return s
+
+
+def load_prices():
+    p = load_json(PRICES_FILE, {})
+    return p
+
+
+def fname(s):
+    return re.sub(r'[<>:"/\\|?*]', "_", s)
+
+
+# ---------------------------------------------------------------- pricing
+class Pricer:
+    def __init__(self, prices):
+        self.models = prices.get("models", {})
+        self.m5 = float(prices.get("cache_write_5m_multiplier", 1.25))
+        self.m1 = float(prices.get("cache_write_1h_multiplier", 2.0))
+        self.fast = float(prices.get("fast_multiplier", 2.0))
+        self.source = prices.get("source", "")
+
+    def cost(self, model, inp, out, w5, w1, rd, speed):
+        p = self.models.get(norm_model(model))
+        if p is None:
+            return 0.0, False
+        i, o, r = p["input"], p["output"], p["cache_read"]
+        c = (inp * i + out * o + w5 * i * self.m5 + w1 * i * self.m1 + rd * r) / 1e6
+        if speed == "fast":
+            c *= self.fast
+        return c, True
+
+    def type_costs(self, model, v, speed):
+        """Cost of each token type (TOKEN_TYPES order); zeros for an unknown model."""
+        p = self.models.get(norm_model(model))
+        if p is None:
+            return [0.0] * 5
+        f = self.fast if speed == "fast" else 1.0
+        i, o, r = p["input"], p["output"], p["cache_read"]
+        return [v[0] * i * f / 1e6, v[1] * o * f / 1e6, v[2] * i * self.m5 * f / 1e6, v[3] * i * self.m1 * f / 1e6, v[4] * r * f / 1e6]
+
+    def successor(self, model):
+        p = self.models.get(norm_model(model)) or {}
+        s = p.get("superseded_by")
+        return s if s in self.models else None
+
+
+# ---------------------------------------------------------------- ledger
+def open_ledger(path=LEDGER):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    conn = sqlite3.connect(path, timeout=120, isolation_level=None)
+    conn.execute("PRAGMA busy_timeout=120000")
+    conn.executescript(SCHEMA)
+    have = {r[1] for r in conn.execute("PRAGMA table_info(responses)")}
+    for col, typ in RESPONSE_EXTRA:
+        if col not in have:
+            conn.execute(f"ALTER TABLE responses ADD COLUMN {col} {typ}")
+    return conn
+
+
+def classify(rel):
+    """rel = path parts below projects dir -> (slug, session, is_sub) or None."""
+    n = len(rel)
+    if n == 2 and rel[1].endswith(".jsonl"):
+        return rel[0], rel[1][:-6], False
+    if n == 4 and rel[2] == "subagents" and rel[3].endswith(".jsonl"):
+        return rel[0], rel[1], True
+    return None
+
+
+def scan_files():
+    out = []
+    try:
+        top = list(os.scandir(LOGS))
+    except OSError:
+        return out
+    for slug in top:
+        if not slug.is_dir():
+            continue
+        for e in os.scandir(slug.path):
+            if e.is_file() and e.name.endswith(".jsonl"):
+                out.append(((slug.name, e.name), e))
+            elif e.is_dir():
+                sd = os.path.join(e.path, "subagents")
+                if os.path.isdir(sd):
+                    for a in os.scandir(sd):
+                        if a.is_file() and a.name.endswith(".jsonl"):
+                            out.append(((slug.name, e.name, "subagents", a.name), a))
+    return out
+
+
+def limit_kind(text):
+    t = text.lower()
+    if "hit your weekly limit" in t:
+        return "weekly"
+    if "session limit" in t:
+        return "session"
+    if re.search(r"hit your \S+ (weekly )?limit", t):
+        return "scoped"
+    return "other"
+
+
+def is_limit_line(o):
+    return isinstance(o, dict) and (o.get("error") == "rate_limit" or (o.get("isApiErrorMessage") and o.get("apiErrorStatus") == 429))
+
+
+def limit_event(o, rel_path, off, slug, sess):
+    """Claude Code writes a refused request (HTTP 429) as a synthetic assistant line whose text names the limit."""
+    try:
+        ts = utc_str(o["timestamp"])
+    except Exception:
+        return None
+    m = o.get("message")
+    c = m.get("content") if isinstance(m, dict) else None
+    if isinstance(c, list):
+        text = " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+    else:
+        text = c if isinstance(c, str) else ""
+    text = re.sub(r"\s+", " ", text).strip()[:300]
+    return (o.get("uuid") or f"{rel_path}@{off}", ts, limit_kind(text), text, slug, sess)
+
+
+EVENT_INSERT = "INSERT OR IGNORE INTO limit_events VALUES (?,?,?,?,?,?)"
+
+
+DETAIL_MARKS = (b'"usage"', b'"rate_limit"', b'"tool_result"', b'"compact_boundary"', b'"api_error"')
+
+
+def block_text(c):
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+    return ""
+
+
+def parse_details(o, ts, rel_path, slug, sess, sub, key, ext):
+    """Tool calls and their results, compactions and API errors of one log line, into the lists of `ext`."""
+    t = o.get("type")
+    m = o.get("message")
+    content = m.get("content") if isinstance(m, dict) else None
+    if t == "assistant" and isinstance(content, list) and key:
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"):
+                ext["uses"].append((b["id"], ts, slug, sess, 1 if sub else 0, rel_path, b.get("name"), key))
+    elif t == "user" and isinstance(content, list):
+        res = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id")]
+        if res:
+            la = lr = 0
+            r = o.get("toolUseResult")
+            if isinstance(r, dict):
+                for h in r.get("structuredPatch") or []:
+                    for ln in (h.get("lines") or []) if isinstance(h, dict) else []:
+                        if ln.startswith("+"):
+                            la += 1
+                        elif ln.startswith("-"):
+                            lr += 1
+                if r.get("type") == "create" and isinstance(r.get("content"), str) and r["content"]:
+                    la += r["content"].count("\n") + (0 if r["content"].endswith("\n") else 1)
+            for i, b in enumerate(res):
+                err = bool(b.get("is_error"))
+                ext["results"].append((b["tool_use_id"], 1 if err else 0, la if i == 0 else 0, lr if i == 0 else 0,
+                                       re.sub(r"\s+", " ", block_text(b.get("content")))[:200] if err else None))
+    elif t == "system" and o.get("subtype") == "compact_boundary":
+        cm = o.get("compactMetadata") or {}
+        ext["sev"].append((o.get("uuid") or f"{rel_path}@{ts}", ts, slug, sess, 1 if sub else 0, "compact", cm.get("preTokens"),
+                           cm.get("postTokens"), cm.get("durationMs"), cm.get("trigger")))
+    elif t == "system" and o.get("subtype") == "api_error":
+        e = o.get("error") or {}
+        e = e if isinstance(e, dict) else {"message": str(e)}
+        ext["sev"].append((o.get("uuid") or f"{rel_path}@{ts}", ts, slug, sess, 1 if sub else 0, "api_error", e.get("status"),
+                           1 if e.get("isNetworkDown") else 0, o.get("retryAttempt"), (e.get("formatted") or e.get("message") or "")[:200]))
+
+
+def parse_chunk(data, base_offset, rel_path, slug, sess, sub, events=None, ext=None):
+    """data = complete lines (bytes). Returns (response rows, titles, line count); limit events are appended to `events`,
+    tool calls, compactions, API errors and the project folder to `ext` (see parse_details)."""
+    rows = []
+    titles = []
+    nlines = 0
+    pos = 0
+    for line in data.split(b"\n"):
+        line_off = base_offset + pos
+        pos += len(line) + 1
+        if not line:
+            continue
+        nlines += 1
+        if not sub and (b'"custom-title"' in line or b'"ai-title"' in line):
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(o, dict):
+                if o.get("type") == "custom-title" and o.get("customTitle"):
+                    titles.append(("custom", o["customTitle"]))
+                elif o.get("type") == "ai-title" and o.get("aiTitle"):
+                    titles.append(("ai", o["aiTitle"]))
+            continue
+        want_cwd = ext is not None and ext.get("need_cwd") and b'"cwd"' in line
+        if not any(k in line for k in DETAIL_MARKS) and not want_cwd:
+            continue
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(o, dict):
+            continue
+        if want_cwd and isinstance(o.get("cwd"), str) and o["cwd"]:
+            ext["cwd"] = o["cwd"]
+            ext["need_cwd"] = False
+        if events is not None and b'"rate_limit"' in line and is_limit_line(o):
+            ev = limit_event(o, rel_path, line_off, slug, sess)
+            if ev:
+                events.append(ev)
+        m = o.get("message")
+        us = m.get("usage") if isinstance(m, dict) else None
+        if not o.get("timestamp"):
+            continue
+        try:
+            ts = utc_str(o["timestamp"])
+        except Exception:
+            continue
+        if ext is not None:
+            if ext.get("min_ts") is None or ts < ext["min_ts"]:
+                ext["min_ts"] = ts
+            k_ = (f"{m['id']}|{o.get('requestId') or ''}" if isinstance(m, dict) and m.get("id") else None)
+            parse_details(o, ts, rel_path, slug, sess, sub, k_ if isinstance(us, dict) else None, ext)
+        if not isinstance(us, dict):
+            continue
+        cc = us.get("cache_creation") or {}
+        w5, w1 = int(cc.get("ephemeral_5m_input_tokens") or 0), int(cc.get("ephemeral_1h_input_tokens") or 0)
+        wt = int(us.get("cache_creation_input_tokens") or 0)
+        if w5 + w1 == 0 and wt:
+            w5 = wt
+        stu = us.get("server_tool_use") or {}
+        key = f"{m['id']}|{o.get('requestId') or ''}" if m.get("id") else f"{rel_path}@{line_off}"
+        otd = us.get("output_tokens_details") or {}
+        rows.append((key, ts, slug, sess, 1 if sub else 0, m.get("model"), us.get("speed"),
+                     int(us.get("input_tokens") or 0), int(us.get("output_tokens") or 0), w5, w1,
+                     int(us.get("cache_read_input_tokens") or 0),
+                     int(stu.get("web_search_requests") or 0), int(stu.get("web_fetch_requests") or 0), rel_path,
+                     o.get("effort") if isinstance(o.get("effort"), str) else None,
+                     int(otd.get("thinking_tokens") or 0) if isinstance(otd, dict) else 0,
+                     o.get("attributionSkill") if isinstance(o.get("attributionSkill"), str) else None,
+                     o.get("attributionAgent") if isinstance(o.get("attributionAgent"), str) else None))
+    return rows, titles, nlines
+
+
+UPSERT = """
+INSERT INTO responses (key, ts, project, session, is_subagent, model, speed, input, output, cache_write_5m,
+  cache_write_1h, cache_read, web_search, web_fetch, source, effort, thinking, skill, agent)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(key) DO UPDATE SET
+  ts=min(ts, excluded.ts),
+  input=max(input, excluded.input), output=max(output, excluded.output),
+  cache_write_5m=max(cache_write_5m, excluded.cache_write_5m), cache_write_1h=max(cache_write_1h, excluded.cache_write_1h),
+  cache_read=max(cache_read, excluded.cache_read), web_search=max(web_search, excluded.web_search),
+  web_fetch=max(web_fetch, excluded.web_fetch),
+  model=COALESCE(model, excluded.model), speed=COALESCE(speed, excluded.speed),
+  effort=COALESCE(effort, excluded.effort), thinking=max(COALESCE(thinking, 0), COALESCE(excluded.thinking, 0)),
+  skill=COALESCE(skill, excluded.skill), agent=COALESCE(agent, excluded.agent)
+WHERE excluded.ts < ts OR excluded.input > input OR excluded.output > output
+  OR excluded.cache_write_5m > cache_write_5m OR excluded.cache_write_1h > cache_write_1h
+  OR excluded.cache_read > cache_read OR excluded.web_search > web_search OR excluded.web_fetch > web_fetch
+  OR (model IS NULL AND excluded.model IS NOT NULL) OR (speed IS NULL AND excluded.speed IS NOT NULL)
+  OR (effort IS NULL AND excluded.effort IS NOT NULL) OR thinking IS NULL OR excluded.thinking > thinking
+  OR (skill IS NULL AND excluded.skill IS NOT NULL) OR (agent IS NULL AND excluded.agent IS NOT NULL)
+"""
+TOOL_USE = """
+INSERT INTO tool_calls (id, ts, project, session, is_subagent, source, name, response_key) VALUES (?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET ts=COALESCE(ts, excluded.ts), project=COALESCE(project, excluded.project),
+  session=COALESCE(session, excluded.session), is_subagent=COALESCE(is_subagent, excluded.is_subagent),
+  source=COALESCE(source, excluded.source), name=COALESCE(name, excluded.name), response_key=COALESCE(response_key, excluded.response_key)
+"""
+TOOL_RESULT = """
+INSERT INTO tool_calls (id, is_error, lines_add, lines_rm, err) VALUES (?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET is_error=max(is_error, excluded.is_error), lines_add=max(lines_add, excluded.lines_add),
+  lines_rm=max(lines_rm, excluded.lines_rm), err=COALESCE(err, excluded.err)
+"""
+SESSION_EVENT = "INSERT OR IGNORE INTO session_events VALUES (?,?,?,?,?,?,?,?,?,?)"
+
+
+def read_agent_meta(conn, path, rel, slug, sess):
+    """agent-<id>.meta.json beside a subagent log: the agent type, the task description and the model it asked for."""
+    mp = path[:-6] + ".meta.json"
+    try:
+        with open(mp, encoding="utf-8") as f:
+            m = json.load(f)
+    except Exception:
+        return
+    if not isinstance(m, dict):
+        return
+    aid = os.path.basename(path)[:-6]
+    conn.execute("INSERT OR REPLACE INTO agent_runs VALUES (?,?,?,?,?,?,?,?,?,?)",
+                 (rel, slug, sess, aid[6:] if aid.startswith("agent-") else aid, m.get("agentType"), (m.get("description") or "")[:300],
+                  m.get("model"), m.get("toolUseId"), m.get("requestShape"), m.get("spawnDepth")))
+
+
+def ingest(conn, stats):
+    """Incrementally read new complete lines of every log file into the ledger."""
+    if not conn.execute("SELECT 1 FROM meta WHERE key='efficiency_v1'").fetchone():
+        # tool calls, compactions, API errors and the extra response fields were not kept before 2026-10-06: read every log
+        # file still on disk once more from the start (all writes are idempotent upserts)
+        conn.execute("UPDATE files SET offset=0, size=-1")
+        conn.execute("INSERT OR REPLACE INTO meta VALUES ('efficiency_v1', ?)", (datetime.now().strftime(FMT),))
+        stats["efficiency_backfill"] = True
+    known = {r[0]: r for r in conn.execute("SELECT path,size,mtime,offset FROM files")}
+    have_path = {p for (p,) in conn.execute("SELECT project FROM project_paths")}
+    files = scan_files()
+    stats["files_scanned"] = len(files)
+    stats["files_read"] = 0
+    stats["new_lines"] = 0
+    stats["_changes"] = 0
+    stats["min_new_ts"] = None
+    n0 = conn.execute("SELECT count(*) FROM responses").fetchone()[0]
+    for relparts, e in files:
+        cls = classify(relparts)
+        if cls is None:
+            continue
+        slug, sess, sub = cls
+        rel = "/".join(relparts)
+        try:
+            st = e.stat()
+        except OSError:
+            continue
+        k = known.get(rel)
+        off = 0
+        if k:
+            off = k[3]
+            if st.st_size < off:
+                off = 0
+            elif st.st_size == off or (st.st_size == k[1] and st.st_mtime == k[2]):
+                continue
+        try:
+            with open(e.path, "rb") as f:
+                f.seek(off)
+                buf = f.read()
+        except OSError:
+            continue
+        end = buf.rfind(b"\n")
+        if end < 0:
+            continue  # no complete line yet
+        chunk = buf[:end]
+        events = []
+        ext = {"uses": [], "results": [], "sev": [], "need_cwd": not sub and slug not in have_path, "cwd": None, "min_ts": None}
+        rows, titles, nl = parse_chunk(chunk, off, rel, slug, sess, sub, events, ext)
+        stats["files_read"] += 1
+        stats["new_lines"] += nl
+        if ext["min_ts"] and (stats["min_new_ts"] is None or ext["min_ts"] < stats["min_new_ts"]):
+            stats["min_new_ts"] = ext["min_ts"]
+        if rows:
+            c0 = conn.total_changes
+            conn.executemany(UPSERT, rows)
+            stats["_changes"] += conn.total_changes - c0
+        if events:
+            conn.executemany(EVENT_INSERT, events)
+        if ext["uses"]:
+            conn.executemany(TOOL_USE, ext["uses"])
+        if ext["results"]:
+            conn.executemany(TOOL_RESULT, ext["results"])
+        if ext["sev"]:
+            conn.executemany(SESSION_EVENT, ext["sev"])
+        if ext["cwd"]:
+            conn.execute("INSERT OR REPLACE INTO project_paths VALUES (?,?)", (slug, ext["cwd"]))
+            have_path.add(slug)
+        if sub:
+            read_agent_meta(conn, e.path, rel, slug, sess)
+        for kind, title in titles:
+            cur = conn.execute("SELECT kind FROM session_titles WHERE session=?", (sess,)).fetchone()
+            if kind == "custom" or cur is None or cur[0] != "custom":
+                conn.execute("INSERT OR REPLACE INTO session_titles VALUES (?,?,?)", (sess, kind, title))
+        conn.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?)", (rel, st.st_size, st.st_mtime, off + end + 1))
+    n1 = conn.execute("SELECT count(*) FROM responses").fetchone()[0]
+    stats["responses_added"] = n1 - n0
+    return stats
+
+
+def backfill_limit_events(conn):
+    """Once per ledger: limit events were not recorded before 2026-10-05, so read them from every log file still on disk."""
+    if conn.execute("SELECT 1 FROM meta WHERE key='limit_events_v1'").fetchone():
+        return 0
+    n = 0
+    for relparts, e in scan_files():
+        cls = classify(relparts)
+        if cls is None:
+            continue
+        slug, sess, _ = cls
+        rel = "/".join(relparts)
+        try:
+            with open(e.path, "rb") as f:
+                buf = f.read()
+        except OSError:
+            continue
+        if b'"rate_limit"' not in buf:
+            continue
+        pos = 0
+        for line in buf.split(b"\n"):
+            off = pos
+            pos += len(line) + 1
+            if b'"rate_limit"' not in line:
+                continue
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if is_limit_line(o):
+                ev = limit_event(o, rel, off, slug, sess)
+                if ev:
+                    conn.execute(EVENT_INSERT, ev)
+                    n += 1
+    conn.execute("INSERT OR REPLACE INTO meta VALUES ('limit_events_v1', ?)", (datetime.now().strftime(FMT),))
+    return n
+
+
+# ---------------------------------------------------------------- account and plan
+def read_account():
+    a = (load_json(CONFIG, None) or {}).get("oauthAccount")
+    if not isinstance(a, dict):
+        return None
+    return {"account_uuid": a.get("accountUuid"), "tier": a.get("organizationRateLimitTier") or a.get("userRateLimitTier"),
+            "org_type": a.get("organizationType"), "subscription_created_at": a.get("subscriptionCreatedAt")}
+
+
+def record_account(conn, acc):
+    """One plan_history row each time the account, plan or subscription date differs from the last row."""
+    if not acc:
+        return
+    cur = (acc["account_uuid"], acc["tier"], acc["org_type"], acc["subscription_created_at"])
+    last = conn.execute("SELECT account_uuid,tier,org_type,subscription_created_at FROM plan_history "
+                        "ORDER BY observed_utc DESC LIMIT 1").fetchone()
+    if last != cur:
+        conn.execute("INSERT OR REPLACE INTO plan_history VALUES (?,?,?,?,?)",
+                     (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), *cur))
+
+
+def load_plan_history(conn):
+    return [{"at": local(r[0]), "account": r[1], "tier": r[2], "org_type": r[3], "sub_created": r[4]}
+            for r in conn.execute("SELECT observed_utc,account_uuid,tier,org_type,subscription_created_at FROM plan_history ORDER BY observed_utc")]
+
+
+def plan_info(h, settings):
+    s = f"{h.get('tier') or ''} {h.get('org_type') or ''}".lower()
+    for p in settings.get("plans") or []:
+        if str(p.get("match", "")).lower() and str(p["match"]).lower() in s:
+            return p
+    return None
+
+
+def plan_segments(hist, a, b, settings):
+    """Plans active over [a, b): [{from, to, name, monthly_usd, tier, account}], and whether the plan before the first
+    observation was assumed (plan_history starts on 2026-10-05; earlier periods are taken to be on the first plan seen)."""
+    if not hist:
+        return [], True
+    before = [h for h in hist if h["at"] <= a]
+    active = before[-1] if before else hist[0]
+    assumed = not before
+    segs, t = [], a
+    key = lambda h: (h["account"], h["tier"], h["org_type"])
+    for h in hist:
+        if a < h["at"] < b and key(h) != key(active):
+            segs.append((t, h["at"], active))
+            t, active = h["at"], h
+    segs.append((t, b, active))
+    out = []
+    for s, e, h in segs:
+        p = plan_info(h, settings) or {}
+        out.append({"from": s.strftime(FMT), "to": e.strftime(FMT), "name": p.get("name") or (h["tier"] or "?"),
+                    "monthly_usd": p.get("monthly_usd"), "tier": h["tier"], "account": h["account"],
+                    "_days": (e - s).total_seconds() / 86400})
+    return out, assumed
+
+
+def subscription_cost(segs, month_days=None):
+    """Prorated subscription cost of the segments: by calendar share of a year (weeks), or of one billing month."""
+    if not segs or any(s["monthly_usd"] is None for s in segs):
+        return None
+    if month_days:
+        return sum(s["monthly_usd"] * s["_days"] / month_days for s in segs)
+    return sum(s["monthly_usd"] * 12 / 365 * s["_days"] for s in segs)
+
+
+def clean_segs(segs):
+    return [{k: v for k, v in s.items() if not k.startswith("_")} for s in segs]
+
+
+# ---------------------------------------------------------------- snapshots
+def read_live_snapshot():
+    cfg = load_json(CONFIG, None)
+    try:
+        u = cfg["cachedUsageUtilization"]
+        sd = u["utilization"]["seven_day"]
+        br = u["utilization"]["seven_day_breakdown"]
+        rows = br.get("rows") or []
+        share = next((r["percent"] for r in rows if r.get("key") == "claude_code"), 100)
+        return {
+            "fetched_ms": int(u["fetchedAtMs"]), "window_start": br["window_started_at"], "window_end": sd["resets_at"],
+            "percent": sd["utilization"], "share": share, "raw": u, "rows": rows,
+        }
+    except Exception:
+        return None
+
+
+def record_snapshot(conn, s):
+    conn.execute("INSERT OR IGNORE INTO usage_snapshots VALUES (?,?,?,?,?,?,?)",
+                 (s["fetched_ms"], datetime.fromtimestamp(s["fetched_ms"] / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                  s["window_start"], s["window_end"], s["percent"], s["share"], json.dumps(s["raw"], ensure_ascii=False)))
+
+
+def load_snapshots(conn):
+    out = []
+    for fm, ws, we, pct, share, raw in conn.execute(
+            "SELECT fetched_ms, window_start, window_end, percent, claude_code_share, raw FROM usage_snapshots ORDER BY fetched_ms"):
+        try:
+            rows = json.loads(raw)["utilization"]["seven_day_breakdown"].get("rows") or []
+        except Exception:
+            rows = []
+        out.append({"fetched_ms": fm, "window_start": ws, "window_end": we, "percent": pct, "share": share, "rows": rows})
+    return out
+
+
+# ---------------------------------------------------------------- window
+def fallback_end(now, settings):
+    fr = settings.get("fallback_reset") or {}
+    wd = str(fr.get("weekday", "Tuesday")).lower()
+    wd = WEEKDAYS.index(wd) if wd in WEEKDAYS else 1
+    h, mi = int(fr.get("hour", 17)), int(fr.get("minute", 30))
+    d = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+    d += timedelta(days=(wd - d.weekday()) % 7)
+    while d <= now:
+        d += timedelta(days=7)
+    return d
+
+
+def compute_window(now, weeks_ago, live, settings):
+    """Returns (start, end, source, source_label) as naive local datetimes."""
+    rolled = 0
+    if live:
+        end, start = local(live["window_end"]), local(live["window_start"])
+        while end <= now:
+            start, end = end, end + timedelta(days=7)
+            rolled += 1
+        source = "claude_code_cache"
+        label = "Claude Code cache (~/.claude.json)" + (f", rolled forward {rolled} week(s)" if rolled else "")
+    else:
+        end = fallback_end(now, settings)
+        start = end - timedelta(days=7)
+        source = "fallback"
+        label = "fallback reset day/hour from report-settings.json (cache missing)"
+    if weeks_ago:
+        start -= timedelta(days=7 * weeks_ago)
+        end -= timedelta(days=7 * weeks_ago)
+        label += f", shifted back {weeks_ago} week(s)"
+    return start, end, source, label, rolled
+
+
+# ---------------------------------------------------------------- calibration
+def fetched_local(s):
+    return datetime.fromtimestamp(s["fetched_ms"] / 1000)
+
+
+def load_limit_events(conn, a, b):
+    return [{"at": local(ts), "kind": k, "text": t, "project": p}
+            for ts, k, t, p in conn.execute("SELECT ts,kind,text,project FROM limit_events WHERE ts>=? AND ts<? ORDER BY ts",
+                                            (to_utc_str(a), to_utc_str(b)))]
+
+
+def find_resets(events, recs, snaps_in, start, end):
+    """Points inside [start, end) where the weekly meter started again from (near) zero.
+
+    A weekly-limit refusal followed by sustained real usage before the window ends means the limit was lifted early (as on
+    2026-10-01); a later official number below 100 confirms it, one at or above 100 means usage was billed past the limit and
+    is not a reset. An official number that falls between two snapshots is a reset too (its exact time is unknown)."""
+    hits = [e["at"] for e in events if e["kind"] == "weekly" and start <= e["at"] < end]
+    clusters = []
+    for t in hits:
+        if clusters and t - clusters[-1][-1] <= timedelta(hours=2):
+            clusters[-1].append(t)
+        else:
+            clusters.append([t])
+    real = [r["ts"] for r in recs if r["ok"] and sum(r["v"]) > 0]
+    resets = []
+    for cl in clusters:
+        i = bisect.bisect_right(real, cl[-1])
+        if i >= len(real) or real[i] >= end:
+            continue
+        resumed = real[i]
+        if bisect.bisect_left(real, resumed + timedelta(hours=6)) - i < 20:
+            continue  # a few in-flight responses after the refusal, not resumed work
+        later = [s for s in snaps_in if fetched_local(s) > resumed and s["percent"] is not None]
+        confirmed = (later[0]["percent"] < 100) if later else None
+        if confirmed is False:
+            continue
+        resets.append({"hit_at": cl[0], "resumed_at": resumed, "confirmed": confirmed, "source": "limit_message",
+                       "refusals": len(cl), "level_before": 100})
+    prev = None
+    for s in snaps_in:
+        if s["percent"] is None:
+            continue
+        if prev is not None and s["percent"] < prev["percent"] - 1:
+            a, b = fetched_local(prev), fetched_local(s)
+            if not any(a <= r["resumed_at"] <= b for r in resets):
+                resets.append({"hit_at": None, "resumed_at": a, "confirmed": True, "source": "official_drop", "refusals": 0,
+                               "level_before": prev["percent"]})
+        prev = s
+    resets.sort(key=lambda r: r["resumed_at"])
+    return resets
+
+
+def calibrate(start, end, now, snaps, events, recs, cost_range):
+    """Dollars (API-equivalent) per 1 % of the weekly limit for the window [start, end), and everything derived from the
+    official snapshots: the estimate now, resets, and a back-test of each snapshot against the one before it."""
+    in_win = [s for s in snaps if start <= fetched_local(s) < end]
+    valid_in = [s for s in in_win if s["percent"] is not None and s["percent"] >= 5]
+    fallback = False
+    chosen = valid_in[-1] if valid_in else None
+    if chosen is None:
+        anyv = [s for s in snaps if s["percent"] is not None and s["percent"] >= 5]
+        if anyv:
+            chosen, fallback = anyv[-1], True
+    resets = find_resets(events, recs, in_win, start, end)
+    share_latest = next((s["share"] for s in reversed(in_win) if s["share"] is not None), 100)
+
+    def eff_start(t, base):
+        return max([base] + [r["resumed_at"] for r in resets if r["resumed_at"] <= t])
+
+    def upp(s, own=True):
+        den = s["percent"] * (s["share"] if s["share"] is not None else 100) / 100
+        if not den:
+            return None
+        f = fetched_local(s)
+        base = local(s["window_start"])
+        c = cost_range(eff_start(f, base) if own else base, f)
+        return c / den if c > 0 else None
+
+    source = "official" if chosen is not None and not fallback else None
+    hit_rate = None
+    if not valid_in:
+        # no official number in this window, but a weekly-limit refusal is one: the meter stood at 100 % at that moment
+        wh = [e["at"] for e in events if e["kind"] == "weekly" and start <= e["at"] < min(end, now)]
+        if wh:
+            h = wh[0]
+            c = cost_range(eff_start(h - timedelta(microseconds=1), start), h)
+            hit_rate = c / share_latest if c > 0 and share_latest else None
+    if hit_rate:
+        usd_per_pct, chosen, fallback, source = hit_rate, None, False, "limit_hit"
+    elif chosen is not None and fallback:
+        # borrowed from another window: take that window's own (reset-aware) rate
+        usd_per_pct = calibrate(local(chosen["window_start"]), local(chosen["window_end"]), now, snaps, events, recs, cost_range)["usd_per_pct"]
+        source = "borrowed"
+    else:
+        usd_per_pct = upp(chosen) if chosen else None
+    obs = [{"kind": "official", "at": fetched_local(s).strftime(FMT), "percent": s["percent"],
+            "usd_per_pct": round(upp(s), 2) if upp(s) else None} for s in valid_in]
+    for r in resets:
+        if r["hit_at"] is None:
+            continue
+        c = cost_range(eff_start(r["hit_at"] - timedelta(microseconds=1), start), r["hit_at"])
+        obs.append({"kind": "limit_hit", "at": r["hit_at"].strftime(FMT), "percent": 100,
+                    "usd_per_pct": round(c / share_latest, 2) if c > 0 and share_latest else None})
+    obs.sort(key=lambda o: o["at"])
+    vals = [v for v in (upp(s) for s in valid_in) if v]
+    spread = None
+    if vals:
+        spread = {"min": round(min(vals), 2), "max": round(max(vals), 2), "snapshots": len(vals),
+                  "relative_pct": round((max(vals) - min(vals)) / min(vals) * 100, 1) if min(vals) else None}
+
+    upto = min(end, now + timedelta(microseconds=1))
+    now_pct = since_fetch = None
+    if usd_per_pct:
+        after = [r for r in resets if r["resumed_at"] <= now]
+        if source != "official":
+            a = after[-1]["resumed_at"] if after else start
+            since_fetch = cost_range(a, upto)
+            now_pct = since_fetch / usd_per_pct
+        else:
+            fl = fetched_local(chosen)
+            later = [r for r in after if r["resumed_at"] > fl]
+            if later:
+                since_fetch = cost_range(later[-1]["resumed_at"], upto)
+                now_pct = since_fetch / usd_per_pct
+            else:
+                since_fetch = cost_range(fl, upto)
+                now_pct = chosen["percent"] + since_fetch / usd_per_pct
+
+    bt = []
+    for p, s in zip(valid_in, valid_in[1:]):
+        a, b = fetched_local(p), fetched_local(s)
+        row = {"from": a.strftime(FMT), "to": b.strftime(FMT), "start_percent": p["percent"], "actual": s["percent"]}
+        u = upp(p)
+        if any(a < r["resumed_at"] <= b for r in resets):
+            row["skipped"] = "reset"
+        elif not u:
+            row["skipped"] = "no_rate"
+        else:
+            row["predicted"] = round(p["percent"] + cost_range(a, b) / u, 2)
+            row["error_pts"] = round(row["predicted"] - s["percent"], 2)
+        bt.append(row)
+    done = [r for r in resets if r["resumed_at"] <= now]
+    consumed = (sum(r["level_before"] for r in done) + now_pct) if now_pct is not None else None
+    return {"in_win": in_win, "valid_in": valid_in, "chosen": chosen, "fallback": fallback, "usd_per_pct": usd_per_pct,
+            "spread": spread, "now_pct": now_pct, "since_fetch": since_fetch, "resets": resets, "observations": obs,
+            "backtest": bt, "consumed_pct": consumed, "source": source}
+
+
+def resets_public(resets):
+    return [{"hit_at": r["hit_at"].strftime(FMT) if r["hit_at"] else None, "resumed_at": r["resumed_at"].strftime(FMT),
+             "confirmed": r["confirmed"], "source": r["source"], "refusals": r["refusals"], "level_before": r["level_before"]}
+            for r in resets]
+
+
+# ---------------------------------------------------------------- report building
+def project_names(conn):
+    slugs = sorted(r[0] for r in conn.execute("SELECT DISTINCT project FROM responses"))
+    names, used = {}, set()
+    for s in slugs:
+        n = short(s) or s
+        base, i = n, 2
+        while n.lower() in used:
+            n = f"{base}-{i}"
+            i += 1
+        used.add(n.lower())
+        names[s] = n
+    return names
+
+
+def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=None):
+    start, end, source, label, rolled = compute_window(now, weeks_ago, live, settings)
+    prev_start = start - timedelta(days=7)
+    real_now = now
+    if weeks_ago:
+        now = min(now, end)
+    names = project_names(conn)
+
+    snaps = load_snapshots(conn)
+    if extra_snap and not any(s["fetched_ms"] == extra_snap["fetched_ms"] for s in snaps):
+        snaps.append({k: extra_snap[k] for k in ("fetched_ms", "window_start", "window_end", "percent", "share", "rows")})
+    snaps = [s for s in snaps if s["fetched_ms"] / 1000 <= real_now.timestamp()]
+
+    load_from = prev_start
+    for s in snaps:
+        if s["percent"] is not None:
+            load_from = min(load_from, local(s["window_start"]))
+
+    recs = []
+    lo = to_utc_str(load_from - timedelta(hours=1))
+    unknown = collections.Counter()
+    for (key, ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, wsr, wfr, src, eff, th, skill) in conn.execute(
+            "SELECT key,ts,project,session,is_subagent,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,"
+            "web_search,web_fetch,source,effort,thinking,skill FROM responses WHERE ts>=? ORDER BY ts", (lo,)):
+        t = local_s(ts)
+        if t < load_from or t > real_now:
+            continue
+        c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
+        recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "model": norm_model(model), "speed": speed,
+                     "v": [i, o, w5, w1, rd], "cost": c, "ok": ok, "web": (wsr, wfr),
+                     "tc": pricer.type_costs(model, (i, o, w5, w1, rd), speed), "src": src, "eff": eff, "th": th, "skill": skill})
+    recs.sort(key=lambda r: r["ts"])
+    cur = [r for r in recs if start <= r["ts"] < end and r["ts"] <= now]
+    prev = [r for r in recs if prev_start <= r["ts"] < start]
+    for r in cur + prev:
+        # "<synthetic>" marks Claude Code's own placeholder messages (no API call, zero tokens).
+        if not r["ok"] and r["model"] != "<synthetic>":
+            unknown[r["model"]] += 1
+
+    # cumulative cost for calibration lookups
+    tss = [r["ts"] for r in recs]
+    cum = [0.0]
+    for r in recs:
+        cum.append(cum[-1] + r["cost"])
+
+    def cost_range(a, b):
+        return cum[bisect.bisect_left(tss, b)] - cum[bisect.bisect_left(tss, a)]
+
+    events = load_limit_events(conn, min(prev_start, load_from), max(end, real_now) + timedelta(days=1))
+    cal = calibrate(start, end, now, snaps, events, recs, cost_range)
+    in_win, valid_in, chosen, fallback = cal["in_win"], cal["valid_in"], cal["chosen"], cal["fallback"]
+    usd_per_pct, spread, now_pct = cal["usd_per_pct"], cal["spread"], cal["now_pct"]
+
+    total_cost = sum(r["cost"] for r in cur)
+    last24 = sum(r["cost"] for r in cur if r["ts"] >= now - timedelta(hours=24))
+    burn = last24 / usd_per_pct if usd_per_pct else None
+    hours_left = max(0.0, (end - now).total_seconds() / 3600)
+    at_reset = now_pct + burn * hours_left / 24 if (burn is not None and now_pct is not None) else None
+    hit100 = None
+    if burn and now_pct is not None and now_pct < 100:
+        h = (100 - now_pct) / burn * 24
+        if h < hours_left:
+            hit100 = (now + timedelta(hours=h)).strftime("%Y-%m-%d %H:%M")
+
+    latest = in_win[-1] if in_win else None
+    official = {"percent": latest["percent"] if latest else None,
+                "fetched_at": fetched_local(latest).strftime(FMT) if latest else None,
+                "claude_code_share_pct": latest["share"] if latest else None,
+                "breakdown": latest["rows"] if latest else []}
+    if latest is None and chosen is not None:
+        official["stale_percent"] = chosen["percent"]
+        official["stale_fetched_at"] = fetched_local(chosen).strftime(FMT)
+
+    def tok(rs):
+        t = [sum(r["v"][i] for r in rs) for i in range(5)]
+        return {"input": t[0], "output": t[1], "cache_write_5m": t[2], "cache_write_1h": t[3], "cache_read": t[4], "total": sum(t)}
+
+    prev_cost = sum(r["cost"] for r in prev)
+    prev_by = collections.defaultdict(float)
+    for r in prev:
+        prev_by[r["proj"]] += r["cost"]
+
+    pc = collections.defaultdict(list)
+    for r in cur:
+        pc[r["proj"]].append(r)
+    projects = []
+    for p, rs in sorted(pc.items(), key=lambda kv: -sum(r["cost"] for r in kv[1])):
+        c = sum(r["cost"] for r in rs)
+        mc = collections.defaultdict(float)
+        for r in rs:
+            mc[r["model"]] += r["cost"]
+        projects.append({
+            "slug": p, "name": names.get(p, short(p)), "sessions": len({r["sess"] for r in rs}), "responses": len(rs),
+            "tokens": tok(rs), "cost_usd": round(c, 2), "cost_share": round(c / total_cost, 4) if total_cost else 0,
+            "est_pct_points": round(c / usd_per_pct, 2) if usd_per_pct else None,
+            "subagent_cost_share": round(sum(r["cost"] for r in rs if r["sub"]) / c, 4) if c else 0,
+            "token_share": None,
+            "models_cost_usd": {k: round(v, 2) for k, v in sorted(mc.items(), key=lambda kv: -kv[1])},
+            "prev_week_cost_usd": round(prev_by.get(p, 0), 2),
+        })
+    tt = tok(cur)["total"]
+    for pr in projects:
+        pr["token_share"] = round(pr["tokens"]["total"] / tt, 4) if tt else 0
+
+    mdc = collections.defaultdict(list)
+    for r in cur:
+        mdc[r["model"]].append(r)
+    models = []
+    for mdl, rs in sorted(mdc.items(), key=lambda kv: -sum(r["cost"] for r in kv[1])):
+        c = sum(r["cost"] for r in rs)
+        models.append({"model": mdl, "responses": len(rs), "tokens": tok(rs), "cost_usd": round(c, 2),
+                       "cost_share": round(c / total_cost, 4) if total_cost else 0, "superseded_by": pricer.successor(mdl)})
+
+    days = []
+    d = start
+    while d < min(end, now):
+        nd = min(d + timedelta(days=1), end)
+        rs = [r for r in cur if d <= r["ts"] < nd]
+        bp = collections.defaultdict(float)
+        for r in rs:
+            bp[names.get(r["proj"], short(r["proj"]))] += r["cost"]
+        dc = sum(r["cost"] for r in rs)
+        days.append({"from": d.strftime("%Y-%m-%d %H:%M"), "to": nd.strftime("%Y-%m-%d %H:%M"), "cost_usd": round(dc, 2),
+                     "est_pct_points": round(dc / usd_per_pct, 2) if usd_per_pct else None,
+                     "by_project_cost_usd": {k: round(v, 2) for k, v in bp.items()}})
+        d = nd
+    hours = [0.0] * 24
+    day_hours = collections.OrderedDict()  # calendar date -> cost per local hour, for the day x hour heatmap
+    d = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    while d < min(end, now):
+        day_hours[d.strftime("%Y-%m-%d")] = [0.0] * 24
+        d += timedelta(days=1)
+    for r in cur:
+        hours[r["ts"].hour] += r["cost"]
+        k = r["ts"].strftime("%Y-%m-%d")
+        if k in day_hours:
+            day_hours[k][r["ts"].hour] += r["cost"]
+
+    titles = dict((s, t) for s, t in conn.execute("SELECT session,title FROM session_titles"))
+    sess = collections.defaultdict(list)
+    for r in cur:
+        sess[(r["proj"], r["sess"])].append(r)
+    session_rows = []
+    for (p, s), rs in sorted(sess.items(), key=lambda kv: -sum(r["cost"] for r in kv[1])):
+        c = sum(r["cost"] for r in rs)
+        session_rows.append({
+            "project": names.get(p, short(p)), "session_id": s, "title": titles.get(s) or None,
+            "first_activity": min(r["ts"] for r in rs).strftime("%Y-%m-%d %H:%M"),
+            "last_activity": max(r["ts"] for r in rs).strftime("%Y-%m-%d %H:%M"), "cost_usd": round(c, 2),
+            "responses": len(rs), "subagent_cost_share": round(sum(r["cost"] for r in rs if r["sub"]) / c, 4) if c else 0,
+            "est_pct_points": round(c / usd_per_pct, 2) if usd_per_pct else None})
+
+    # additive keys for the renderer (never change the values above)
+    first_seen = {}
+    for rank, (pslug,) in enumerate(conn.execute("SELECT project FROM responses GROUP BY project ORDER BY MIN(ts), project")):
+        first_seen[pslug] = rank
+    for pr in projects:
+        pr["color_index"] = first_seen.get(pr["slug"], len(first_seen))
+    comp = {"input": 0.0, "output": 0.0, "cache_write_5m": 0.0, "cache_write_1h": 0.0, "cache_read": 0.0}
+    for r in cur:
+        pm = pricer.models.get(r["model"])
+        if pm is None:
+            continue
+        f = pricer.fast if r["speed"] == "fast" else 1.0
+        i_, o_, w5_, w1_, rd_ = r["v"]
+        comp["input"] += i_ * pm["input"] * f / 1e6
+        comp["output"] += o_ * pm["output"] * f / 1e6
+        comp["cache_write_5m"] += w5_ * pm["input"] * pricer.m5 * f / 1e6
+        comp["cache_write_1h"] += w1_ * pm["input"] * pricer.m1 * f / 1e6
+        comp["cache_read"] += rd_ * pm["cache_read"] * f / 1e6
+    local_tz = real_now.astimezone()
+    elapsed_h = max((now - start).total_seconds() / 3600, 0.0)
+    burn_avg = (total_cost / usd_per_pct) / (elapsed_h / 24) if (usd_per_pct and elapsed_h > 0) else None
+    prev_has = conn.execute("SELECT 1 FROM responses WHERE ts<? LIMIT 1", (to_utc_str(prev_start),)).fetchone() is not None
+
+    # ---- additions of 2026-10 (phase 1 of docs/central-usage-and-budgets-plan.md)
+    for m in models:
+        m["projects_cost_usd"] = {names.get(p, short(p)): round(sum(r["cost"] for r in rs if r["model"] == m["model"]), 2)
+                                  for p, rs in pc.items() if any(r["model"] == m["model"] for r in rs)}
+        m["projects_cost_usd"] = dict(sorted(m["projects_cost_usd"].items(), key=lambda kv: -kv[1]))
+    tokens_breakdown = token_breakdown(cur, names, usd_per_pct)
+    old_models = old_model_rows(cur, names, pricer, settings, usd_per_pct, total_cost)
+    segs, assumed = plan_segments(load_plan_history(conn), start, end, settings)
+    sub_cost = subscription_cost(segs)
+    subscription = subscription_block(segs, assumed, sub_cost, cal["consumed_pct"], 100.0, total_cost, sum(pr.get("est_pct_points") or 0 for pr in projects))
+    if subscription.get("per_pct_usd") is not None:
+        for pr in projects:
+            pr["real_cost_usd"] = round((pr["est_pct_points"] or 0) * subscription["per_pct_usd"], 2) if pr.get("est_pct_points") is not None else None
+    validity = validity_block(cal, settings, pricer)
+    win_events = [{"at": e["at"].strftime(FMT), "kind": e["kind"], "text": e["text"], "project": names.get(e["project"], short(e["project"] or ""))}
+                  for e in events if start <= e["at"] < end and e["at"] <= real_now]
+
+    data = {
+        "generated_at": now.strftime(FMT) if weeks_ago == 0 else datetime.now().strftime(FMT),
+        "window": {"start": start.strftime(FMT), "end": end.strftime(FMT), "source": source, "source_label": label,
+                   "hours_left": round(hours_left, 1), "weeks_ago": weeks_ago, "rolled_weeks": rolled},
+        "official": official,
+        "calibration": {"usd_per_pct": round(usd_per_pct, 2) if usd_per_pct else None, "source": cal["source"],
+                        "snapshots_used": len(valid_in), "spread": spread, "fallback_snapshot": fallback,
+                        "snapshot_fetched_at": fetched_local(chosen).strftime(FMT) if chosen else None,
+                        "snapshot_percent": chosen["percent"] if chosen else None},
+        "estimate": {"now_pct": round(now_pct, 1) if now_pct is not None else None,
+                     "burn_pct_per_day_last_24h": round(burn, 1) if burn is not None else None,
+                     "at_reset_pct": round(at_reset, 1) if at_reset is not None else None, "hits_100_at": hit100},
+        "totals": {"tokens": tok(cur), "cost_usd": round(total_cost, 2), "responses": len(cur), "sessions": len(sess),
+                   "projects": len(projects)},
+        "previous_week": {"start": prev_start.strftime(FMT), "cost_usd": round(prev_cost, 2), "tokens": tok(prev),
+                          "projects": {names.get(p, short(p)): round(v, 2) for p, v in sorted(prev_by.items(), key=lambda kv: -kv[1])}},
+        "projects": projects, "models": models, "days": days, "hours_cost_usd": [round(h, 2) for h in hours],
+        "day_hour_cost_usd": [{"date": k, "hours": [round(h, 2) for h in v]} for k, v in day_hours.items()],
+        "top_sessions": session_rows[:10],
+        "unknown_models": dict(unknown),
+        "prices": {"source": pricer.source},
+        "snapshots": [{"fetched_at": fetched_local(s).strftime(FMT), "percent": s["percent"], "claude_code_share_pct": s["share"]}
+                      for s in in_win],
+        "cost_by_token_type_usd": {k: round(v, 2) for k, v in comp.items()},
+        "hours_info": {"index_zero_is": "local hour 00:00-00:59", "timezone": local_tz.tzname(),
+                       "utc_offset_minutes": int(local_tz.utcoffset().total_seconds() // 60)},
+        "window_extra": {"partial_last_day": bool(days) and datetime.strptime(days[-1]["to"], "%Y-%m-%d %H:%M") > now,
+                         "elapsed_hours": round(elapsed_h, 1), "is_past_window": bool(weeks_ago),
+                         "burn_pct_per_day_window_avg": round(burn_avg, 1) if burn_avg is not None else None,
+                         "previous_week_end": start.strftime(FMT), "previous_week_has_data": prev_has},
+        "technical": {},
+        "files": [],
+        "alerts": [],
+        "kind": "weekly",
+        "view": "full",
+        "system": {"name": system_name(settings)},
+        "subscription": subscription,
+        "tokens_breakdown": tokens_breakdown,
+        "old_models": old_models,
+        "validity": validity,
+        "limit_events": win_events,
+        "_raw": {"cur": cur, "names": names, "session_rows": session_rows, "now_pct_exact": now_pct,
+                 "burn_exact": burn, "hit100_exact": hit100, "at_reset_exact": at_reset},
+    }
+    data["chart_line"] = meter_line(start, min(end, now), [d["to"] for d in days], cal["resets"], cost_range, usd_per_pct)
+    done = [r for r in cal["resets"] if start < r["resumed_at"] <= min(end, now)]
+    if done:
+        # Q2 of docs/report-additions-design.md: how much of the window came before the (last) mid-window reset
+        at = done[-1]["resumed_at"]
+        pre = [r for r in cur if r["ts"] < at]
+        bp = collections.defaultdict(float)
+        for r in pre:
+            bp[names.get(r["proj"], short(r["proj"]))] += r["cost"]
+        pc_ = sum(r["cost"] for r in pre)
+        data["reset_split"] = {"at": at.strftime(FMT), "hit_at": done[-1]["hit_at"].strftime(FMT) if done[-1]["hit_at"] else None,
+                               "cost_before_usd": round(pc_, 2), "share_before": round(pc_ / total_cost, 4) if total_cost else 0,
+                               "responses_before": len(pre),
+                               "projects_before_usd": {k: round(v, 2) for k, v in sorted(bp.items(), key=lambda kv: -kv[1])}}
+    import efficiency
+    data["efficiency"], data["_agent_runs"] = efficiency.analyze(
+        conn, cur, names, titles, pricer, settings, start, min(end, now) if weeks_ago == 0 else end, lambda r: weight(r, usd_per_pct),
+        old_models=old_models, span_label=f"{start:%Y-%m-%d %H:%M} to {min(end, now):%Y-%m-%d %H:%M}")
+    data["calibration"]["resets"] = resets_public(cal["resets"])
+    data["calibration"]["observations"] = cal["observations"]
+    data["estimate"]["window_consumed_pct"] = round(cal["consumed_pct"], 1) if cal["consumed_pct"] is not None else None
+    return data
+
+
+def meter_line(start, upto, day_ends, resets, cost_range, upp):
+    """The weekly meter as this system's records see it: % at each day boundary, back to 0 where the meter was reset."""
+    if not upp:
+        return None
+    rs = [r["resumed_at"] for r in resets if start < r["resumed_at"] <= upto]
+    pts = sorted({min(datetime.strptime(t, "%Y-%m-%d %H:%M"), upto) for t in day_ends} | set(rs) | {upto})
+    out = [[start.strftime(FMT), 0.0]]
+    for t in pts:
+        base = max([start] + [r for r in rs if r <= t])
+        if t in rs:
+            prev = max([start] + [r for r in rs if r < t])
+            out.append([(t - timedelta(seconds=1)).strftime(FMT), round(cost_range(prev, t) / upp, 2)])
+            out.append([t.strftime(FMT), 0.0])
+            continue
+        out.append([t.strftime(FMT), round(cost_range(base, t + timedelta(microseconds=1)) / upp, 2)])
+    return out
+
+
+def system_name(settings):
+    import platform
+    return (settings.get("system_name") or "").strip() or platform.node() or "this-system"
+
+
+def weight(r, upp):
+    """% of the limit per API-equivalent dollar for one record: its own window's rate in a monthly report, else the report's."""
+    if "w" in r:
+        return r["w"]
+    return 1 / upp if upp else None
+
+
+def token_breakdown(cur, names, upp):
+    """Raw tokens next to their weight (API-equivalent cost and % of the limit), overall, per project and per model."""
+    n = len(cur)
+    toks = [sum(r["v"][i] for r in cur) for i in range(5)]
+    costs = [sum(r["tc"][i] for r in cur) for i in range(5)]
+    tt, ct = sum(toks), sum(costs)
+    pts = [sum(r["tc"][i] * weight(r, upp) for r in cur) if all(weight(r, upp) is not None for r in cur) else None for i in range(5)]
+    by_type = [{"type": TOKEN_TYPES[i], "tokens": toks[i], "token_share": round(toks[i] / tt, 4) if tt else 0,
+                "cost_usd": round(costs[i], 2), "cost_share": round(costs[i] / ct, 4) if ct else 0,
+                "pct_points": round(pts[i], 2) if pts[i] is not None and cur else None} for i in range(5)]
+
+    def split(key):
+        out = collections.defaultdict(lambda: [0.0] * 5)
+        tk = collections.defaultdict(lambda: [0] * 5)
+        for r in cur:
+            k = key(r)
+            for i in range(5):
+                out[k][i] += r["tc"][i]
+                tk[k][i] += r["v"][i]
+        return {k: {"cost_usd": {TOKEN_TYPES[i]: round(v[i], 2) for i in range(5)},
+                    "tokens": {TOKEN_TYPES[i]: tk[k][i] for i in range(5)}}
+                for k, v in sorted(out.items(), key=lambda kv: -sum(kv[1]))}
+
+    ctx = sum(r["v"][0] + r["v"][2] + r["v"][3] + r["v"][4] for r in cur)
+    wc = sum(r["tc"][2] + r["tc"][3] for r in cur)
+    wsub = sum(r["tc"][2] + r["tc"][3] for r in cur if r["sub"])
+    return {"by_type": by_type, "by_project": split(lambda r: names.get(r["proj"], short(r["proj"]))),
+            "by_model": split(lambda r: r["model"]), "responses": n,
+            "avg_context_tokens": round(ctx / n) if n else 0,
+            "avg_output_tokens": round(toks[1] / n) if n else 0,
+            "subagent_share_of_cache_write_cost": round(wsub / wc, 4) if wc else 0,
+            "subagent_share_of_cost": round(sum(r["cost"] for r in cur if r["sub"]) / ct, 4) if ct else 0}
+
+
+def ignored_old(settings, project, model):
+    for x in settings.get("old_model_ignore") or []:
+        s = str(x)
+        if s == project or s == f"{project}/{model}":
+            return True
+    return False
+
+
+def old_model_rows(cur, names, pricer, settings, upp, total_cost):
+    """Each (project, model) where a newer model of the same family exists: cost now and repriced on the newer model."""
+    acc = {}
+    for r in cur:
+        nxt = pricer.successor(r["model"])
+        if not nxt:
+            continue
+        k = (names.get(r["proj"], short(r["proj"])), r["model"])
+        a = acc.setdefault(k, {"responses": 0, "cost": 0.0, "re": 0.0, "succ": nxt})
+        re_ = pricer.cost(nxt, *r["v"], r["speed"])[0]
+        w = weight(r, upp)
+        a["responses"] += 1
+        a["cost"] += r["cost"]
+        a["re"] += re_
+        a["pts"] = None if (w is None or a.get("pts", 0) is None) else a.get("pts", 0) + (r["cost"] - re_) * w
+    rows = []
+    for (p, m), a in sorted(acc.items(), key=lambda kv: -(kv[1]["cost"] - kv[1]["re"])):
+        sav = a["cost"] - a["re"]
+        rows.append({"project": p, "model": m, "successor": a["succ"], "responses": a["responses"], "cost_usd": round(a["cost"], 2),
+                     "repriced_usd": round(a["re"], 2), "saving_usd": round(sav, 2),
+                     "saving_pct_points": round(a["pts"], 2) if a.get("pts") is not None else None,
+                     "saving_share_of_total": round(sav / total_cost, 4) if total_cost else 0,
+                     "ignored": ignored_old(settings, p, m)})
+    return rows
+
+
+def subscription_block(segs, assumed, cost, consumed, capacity, api_value, attributed_pct):
+    """Real cost (Q1 of the plan, 2026-10-05): 1 % of the period's capacity costs 1/capacity of what the subscription costs for
+    the period; when more than the capacity was used (a reset in the window), the cost is shared by the use instead."""
+    b = {"plans": clean_segs(segs), "plan_assumed_before_first_seen": assumed,
+         "period_cost_usd": round(cost, 2) if cost is not None else None, "capacity_pct": capacity,
+         "used_pct": round(consumed, 1) if consumed is not None else None, "api_value_usd": round(api_value, 2),
+         "value_multiple": round(api_value / cost, 1) if cost else None, "per_pct_usd": None,
+         "unused_pct": None, "unused_usd": None, "outside_records_usd": None}
+    if cost is None or consumed is None:
+        return b
+    per = cost / max(capacity, consumed)
+    b["per_pct_usd"] = round(per, 4)
+    b["unused_pct"] = round(max(capacity - consumed, 0), 1)
+    b["unused_usd"] = round(max(capacity - consumed, 0) * per, 2)
+    b["outside_records_usd"] = round(max(cost - b["unused_usd"] - attributed_pct * per, 0), 2)
+    return b
+
+
+def validity_block(cal, settings, pricer):
+    bt = [r for r in cal["backtest"] if "error_pts" in r]
+    return {"systems_included": [system_name(settings)],
+            "backtest": cal["backtest"],
+            "backtest_mean_abs_error_pts": round(sum(abs(r["error_pts"]) for r in bt) / len(bt), 2) if bt else None,
+            "observations": cal["observations"], "resets": resets_public(cal["resets"]),
+            "prices_source": pricer.source}
+
+
+# ---------------------------------------------------------------- monthly report (billing period, Q3 of the plan)
+def add_months(d, k):
+    y, m = divmod(d.month - 1 + k, 12)
+    y += d.year
+    m += 1
+    last = [31, 29 if (y % 4 == 0 and (y % 100 or y % 400 == 0)) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]
+    return d.replace(year=y, month=m, day=min(d.day, last))
+
+
+def billing_period(hist, now, months_ago):
+    """[start, end) of the billing month containing `now` (minus months_ago), anchored on the subscription's start date."""
+    sub = next((h["sub_created"] for h in reversed(hist) if h.get("sub_created")), None)
+    if sub:
+        a, src = local(sub), "subscription"
+    else:
+        a, src = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0), "calendar"
+    k = (now.year - a.year) * 12 + (now.month - a.month)
+    if add_months(a, k) > now:
+        k -= 1
+    k -= months_ago
+    return add_months(a, k), add_months(a, k + 1), src
+
+
+def build_monthly(conn, now, months_ago, live, settings, pricer):
+    hist = load_plan_history(conn)
+    ps, pe, anchor_src = billing_period(hist, now, months_ago)
+    pps, _, _ = billing_period(hist, now, months_ago + 1)
+    return build_period(conn, ps, pe, now, live, settings, pricer, "billing", prev=(pps, ps),
+                        extra={"anchor": anchor_src, "months_ago": months_ago})
+
+
+def period_bounds(ptype, now, offset=0, hist=None):
+    """[start, end) and the previous period of the same kind for the period types the viewer offers (not the Claude window)."""
+    import jalali
+    if ptype == "billing":
+        a, b, _ = billing_period(hist or [], now, offset)
+        pa, _, _ = billing_period(hist or [], now, offset + 1)
+        return a, b, (pa, a)
+    if ptype == "shamsi_week":
+        a, b = jalali.shamsi_week(now, offset)
+        return a, b, (a - timedelta(days=7), a)
+    if ptype == "shamsi_month":
+        a, b = jalali.shamsi_month(now, offset)
+        pa, _ = jalali.shamsi_month(now, offset + 1)
+        return a, b, (pa, a)
+    raise ValueError(ptype)
+
+
+def custom_bounds(from_j, to_j):
+    """Whole Jalali days, both ends included; the previous period is the same number of days just before."""
+    import jalali
+    a = jalali.jdate(*jalali.parse_jdate(from_j))
+    b = jalali.jdate(*jalali.parse_jdate(to_j)) + timedelta(days=1)
+    if b <= a:
+        a, b = b - timedelta(days=1), a + timedelta(days=1)
+    if (b - a).days > 400:
+        raise ValueError("custom range longer than 400 days")
+    return a, b, (a - (b - a), a)
+
+
+def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, extra=None):
+    """Usage over any [ps, pe): a billing month, a Jalali week or month, or a custom range. Each response is turned into % of the
+    weekly limit with the rate of its own Claude window, so periods that cut across windows add up correctly."""
+    hist = load_plan_history(conn)
+    upto = min(pe, now)
+    names = project_names(conn)
+    pps, ppe = prev if prev else (ps, ps)
+    lo_need = min(ps, pps)
+    ws0, _, _, _, _ = compute_window(now, 0, live, settings)
+    k = math.floor((lo_need - ws0) / timedelta(days=7))
+    windows = []
+    while ws0 + timedelta(days=7 * k) < pe:
+        windows.append((ws0 + timedelta(days=7 * k), ws0 + timedelta(days=7 * (k + 1))))
+        k += 1
+    snaps = [s for s in load_snapshots(conn) if fetched_local(s) <= now]
+    lo = min([lo_need, windows[0][0]] + [local(s["window_start"]) for s in snaps])
+    recs = []
+    for (key, ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, src, eff, th, skill) in conn.execute(
+            "SELECT key,ts,project,session,is_subagent,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,"
+            "source,effort,thinking,skill FROM responses WHERE ts>=? ORDER BY ts", (to_utc_str(lo - timedelta(hours=1)),)):
+        t = local_s(ts)
+        if t < lo or t > now:
+            continue
+        c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
+        recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "model": norm_model(model), "speed": speed,
+                     "v": [i, o, w5, w1, rd], "cost": c, "ok": ok, "tc": pricer.type_costs(model, (i, o, w5, w1, rd), speed),
+                     "src": src, "eff": eff, "th": th, "skill": skill})
+    recs.sort(key=lambda r: r["ts"])
+    tss = [r["ts"] for r in recs]
+    cum = [0.0]
+    for r in recs:
+        cum.append(cum[-1] + r["cost"])
+
+    def cost_range(a, b):
+        return cum[bisect.bisect_left(tss, b)] - cum[bisect.bisect_left(tss, a)]
+
+    events = load_limit_events(conn, lo, max(pe, now) + timedelta(days=1))
+    cur = [r for r in recs if ps <= r["ts"] < upto]
+    before = [r for r in recs if pps <= r["ts"] < min(ppe, now)]
+    weeks = []
+    for a, b in windows:
+        if b <= lo_need:
+            continue
+        cal = calibrate(a, b, now, snaps, events, recs, cost_range)
+        u = cal["usd_per_pct"]
+        src = None if not u else {"official": "measured"}.get(cal["source"], cal["source"])
+        for r in recs:
+            if a <= r["ts"] < b and (pps <= r["ts"] < ppe or ps <= r["ts"] < pe):
+                r["w"] = 1 / u if u else None
+        if b <= ps:
+            continue  # a window of the previous period only: its rate was needed, its row is not shown
+        c = sum(r["cost"] for r in cur if a <= r["ts"] < b)
+        weeks.append({"start": a.strftime(FMT), "end": b.strftime(FMT), "overlap_from": max(a, ps).strftime(FMT),
+                      "overlap_to": min(b, pe).strftime(FMT), "cost_usd": round(c, 2),
+                      "pct_points": round(c / u, 2) if u else None, "usd_per_pct": round(u, 2) if u else None,
+                      "calibration": src, "resets": len([x for x in cal["resets"] if x["resumed_at"] <= now]),
+                      "official_last": cal["chosen"]["percent"] if cal["chosen"] and not cal["fallback"] else None})
+    have_w = all(r.get("w") is not None for r in cur)
+
+    def pts(rs):
+        return sum(r["cost"] * r["w"] for r in rs) if have_w else None
+
+    have_wb = all(r.get("w") is not None for r in before)
+
+    def pts_b(rs):
+        return sum(r["cost"] * r["w"] for r in rs) if have_wb else None
+
+    total_cost = sum(r["cost"] for r in cur)
+    total_pts = pts(cur)
+    prev_by = collections.defaultdict(list)
+    for r in before:
+        prev_by[r["proj"]].append(r)
+    pc = collections.defaultdict(list)
+    for r in cur:
+        pc[r["proj"]].append(r)
+    first_seen = {p: i for i, (p,) in enumerate(conn.execute("SELECT project FROM responses GROUP BY project ORDER BY MIN(ts), project"))}
+    projects = []
+    for p, rs in sorted(pc.items(), key=lambda kv: -sum(r["cost"] for r in kv[1])):
+        c = sum(r["cost"] for r in rs)
+        mc = collections.defaultdict(float)
+        for r in rs:
+            mc[r["model"]] += r["cost"]
+        pp = pts(rs)
+        pb = pts_b(prev_by.get(p, []))
+        projects.append({"slug": p, "name": names.get(p, short(p)), "sessions": len({r["sess"] for r in rs}), "responses": len(rs),
+                         "cost_usd": round(c, 2), "cost_share": round(c / total_cost, 4) if total_cost else 0,
+                         "est_pct_points": round(pp, 2) if pp is not None else None,
+                         "subagent_cost_share": round(sum(r["cost"] for r in rs if r["sub"]) / c, 4) if c else 0,
+                         "models_cost_usd": {k: round(v, 2) for k, v in sorted(mc.items(), key=lambda kv: -kv[1])},
+                         "prev_cost_usd": round(sum(r["cost"] for r in prev_by.get(p, [])), 2),
+                         "prev_pct_points": round(pb, 2) if pb is not None else None,
+                         "color_index": first_seen.get(p, len(first_seen))})
+    mdc = collections.defaultdict(list)
+    for r in cur:
+        mdc[r["model"]].append(r)
+    models = []
+    for mdl, rs in sorted(mdc.items(), key=lambda kv: -sum(r["cost"] for r in kv[1])):
+        c = sum(r["cost"] for r in rs)
+        pj = collections.defaultdict(float)
+        for r in rs:
+            pj[names.get(r["proj"], short(r["proj"]))] += r["cost"]
+        mp = pts(rs)
+        models.append({"model": mdl, "responses": len(rs), "cost_usd": round(c, 2), "cost_share": round(c / total_cost, 4) if total_cost else 0,
+                       "superseded_by": pricer.successor(mdl),
+                       "pct_points": round(mp, 2) if mp is not None else None,
+                       "tokens": {TOKEN_TYPES[i]: sum(r["v"][i] for r in rs) for i in range(5)},
+                       "projects_cost_usd": {k: round(v, 2) for k, v in sorted(pj.items(), key=lambda kv: -kv[1])}})
+    days = []
+    day_hours = []
+    d = ps.replace(hour=0, minute=0, second=0, microsecond=0)
+    while d < pe:
+        nd = d + timedelta(days=1)
+        rs = [r for r in cur if d <= r["ts"] < nd]
+        bp = collections.defaultdict(float)
+        hh = [0.0] * 24
+        for r in rs:
+            bp[names.get(r["proj"], short(r["proj"]))] += r["cost"]
+            hh[r["ts"].hour] += r["cost"] * (r["w"] if have_w else 1)
+        dp = pts(rs)
+        days.append({"date": d.strftime("%Y-%m-%d"), "future": d > now, "cost_usd": round(sum(r["cost"] for r in rs), 2),
+                     "pct_points": round(dp, 2) if dp is not None else None, "by_project_cost_usd": {k: round(v, 2) for k, v in bp.items()}})
+        if d < upto:
+            day_hours.append({"date": d.strftime("%Y-%m-%d"), "hours": [round(h, 3) for h in hh]})
+        d = nd
+    hours = [0.0] * 24
+    hours_v = [0.0] * 24
+    for r in cur:
+        hours[r["ts"].hour] += r["cost"]
+        hours_v[r["ts"].hour] += r["cost"] * (r["w"] if have_w else 1)
+    titles = dict(conn.execute("SELECT session,title FROM session_titles"))
+    sess = collections.defaultdict(list)
+    for r in cur:
+        sess[(r["proj"], r["sess"])].append(r)
+    session_rows = []
+    for (p, s), rs in sorted(sess.items(), key=lambda kv: -sum(r["cost"] for r in kv[1]))[:10]:
+        c = sum(r["cost"] for r in rs)
+        sp = pts(rs)
+        session_rows.append({"project": names.get(p, short(p)), "session_id": s, "title": titles.get(s) or None,
+                             "first_activity": rs[0]["ts"].strftime("%Y-%m-%d %H:%M"), "last_activity": rs[-1]["ts"].strftime("%Y-%m-%d %H:%M"),
+                             "cost_usd": round(c, 2), "responses": len(rs),
+                             "subagent_cost_share": round(sum(r["cost"] for r in rs if r["sub"]) / c, 4) if c else 0,
+                             "est_pct_points": round(sp, 2) if sp is not None else None})
+    segs, assumed = plan_segments(hist, ps, pe, settings)
+    period_days = (pe - ps).total_seconds() / 86400
+    capacity = period_days / 7 * 100
+    sub = subscription_block(segs, assumed, subscription_cost(segs, period_days if ptype == "billing" else None), total_pts, capacity,
+                             total_cost, total_pts or 0)
+    if sub.get("per_pct_usd") is not None:
+        for pr in projects:
+            pr["real_cost_usd"] = round((pr["est_pct_points"] or 0) * sub["per_pct_usd"], 2)
+    win_events = [{"at": e["at"].strftime(FMT), "kind": e["kind"], "text": e["text"], "project": names.get(e["project"], short(e["project"] or ""))}
+                  for e in events if ps <= e["at"] < pe and e["at"] <= now]
+    prev_pts = pts_b(before)
+    import efficiency
+    old_rows_ = old_model_rows(cur, names, pricer, settings, None, total_cost)
+    eff, eff_runs = efficiency.analyze(conn, cur, names, titles, pricer, settings, ps, upto, lambda r: r.get("w"), old_models=old_rows_,
+                                       span_label=f"{ps:%Y-%m-%d %H:%M} to {upto:%Y-%m-%d %H:%M}")
+    first = conn.execute("SELECT min(ts) FROM responses").fetchone()[0]
+    period = {"type": ptype, "start": ps.strftime(FMT), "end": pe.strftime(FMT), "partial": now < pe,
+              "ledger_first": local(first).strftime(FMT) if first else None,
+              "days_total": round(period_days, 2), "days_elapsed": round(max(0, (upto - ps).total_seconds()) / 86400, 2)}
+    period.update(extra or {})
+    return {
+        "kind": "period", "view": "full", "system": {"name": system_name(settings)},
+        "generated_at": now.strftime(FMT),
+        "period": period,
+        "previous_period": {"start": pps.strftime(FMT), "end": ppe.strftime(FMT), "cost_usd": round(sum(r["cost"] for r in before), 2),
+                            "pct_points": round(prev_pts, 2) if prev_pts is not None else None} if prev else None,
+        "subscription": sub, "equivalent_full_weeks": round(total_pts / 100, 2) if total_pts is not None else None,
+        "weeks": weeks,
+        "totals": {"tokens": {TOKEN_TYPES[i]: sum(r["v"][i] for r in cur) for i in range(5)}, "cost_usd": round(total_cost, 2),
+                   "pct_points": round(total_pts, 2) if total_pts is not None else None, "responses": len(cur),
+                   "sessions": len({(r["proj"], r["sess"]) for r in cur}), "projects": len(projects)},
+        "projects": projects, "models": models, "days": days,
+        "hours_cost_usd": [round(h, 2) for h in hours], "hours_values": [round(h, 3) for h in hours_v],
+        "day_hour_values": day_hours, "day_hour_unit": "pct_points" if have_w else "usd",
+        "top_sessions": session_rows,
+        "tokens_breakdown": token_breakdown(cur, names, None),
+        "old_models": old_rows_,
+        "efficiency": eff, "_agent_runs": eff_runs,
+        "limit_events": win_events,
+        "prices": {"source": pricer.source},
+        "unknown_models": dict(collections.Counter(r["model"] for r in cur if not r["ok"] and r["model"] != "<synthetic>")),
+        "files": [], "technical": {},
+    }
+
+
+PERIOD_DIRS = {"billing": ("monthly", "claude-monthly-summary"), "shamsi_week": ("custom", "claude-period-summary"),
+               "shamsi_month": ("custom", "claude-period-summary"), "custom": ("custom", "claude-period-summary")}
+
+
+def write_monthly(mdata, reports_dir, render=True):
+    p = mdata["period"]
+    a, b = datetime.strptime(p["start"], FMT), datetime.strptime(p["end"], FMT)
+    sub, stem = PERIOD_DIRS[p.get("type", "billing")]
+    folder = os.path.join(reports_dir, sub, f"{a:%Y-%m-%d_%H%M}_to_{b:%Y-%m-%d_%H%M}")
+    os.makedirs(folder, exist_ok=True)
+    mdata["files"] = write_agents_csv(mdata, folder) + ["report-data.json"]
+    write_report_files(mdata, folder, stem, render)
+    return folder
+
+
+# ---------------------------------------------------------------- views for the report viewer and custom ranges
+VIEW_TYPES = ("claude_week", "billing", "shamsi_week", "shamsi_month", "custom")
+
+
+def refresh_ledger(conn, live):
+    """Read new log lines and the latest official number into the ledger (what the hourly run does, without files or alerts)."""
+    stats = {}
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        ingest(conn, stats)
+        if live:
+            record_snapshot(conn, live)
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    return stats
+
+
+def view_data(conn, ptype, now, live, settings, pricer, offset=0, from_j=None, to_j=None):
+    """The data dict for one period, as the renderer takes it. offset = how many periods back (0 = the one containing now)."""
+    offset = max(0, int(offset or 0))
+    if ptype == "claude_week":
+        data = build_data(conn, now, offset, live, settings, pricer, {}, extra_snap=live)
+        data.pop("_raw", None)
+        data.pop("_agent_runs", None)
+        data["files"] = []
+        data["alerts"] = []
+        data["technical"] = {}
+        return data
+    if ptype == "billing":
+        return build_monthly(conn, now, offset, live, settings, pricer)
+    if ptype in ("shamsi_week", "shamsi_month"):
+        a, b, prev = period_bounds(ptype, now, offset)
+        return build_period(conn, a, b, now, live, settings, pricer, ptype, prev=prev, extra={"offset": offset})
+    if ptype == "custom":
+        a, b, prev = custom_bounds(from_j, to_j)
+        return build_period(conn, a, b, now, live, settings, pricer, "custom", prev=prev, extra={"from": from_j, "to": to_j})
+    raise ValueError(f"unknown period type {ptype!r}")
+
+
+def run_custom(from_j, to_j, now_override=None, reports_dir=None, ledger=LEDGER):
+    """--from/--to: a static report of whole Jalali days into reports/custom/."""
+    settings = load_settings()
+    pricer = Pricer(load_prices())
+    live = read_live_snapshot()
+    conn = open_ledger(ledger)
+    try:
+        refresh_ledger(conn, live if now_override is None else None)
+        now = now_override or datetime.now()
+        data = view_data(conn, "custom", now, live, settings, pricer, from_j=from_j, to_j=to_j)
+    finally:
+        conn.close()
+    return data, write_monthly(data, reports_dir or os.path.join(ROOT, "reports"))
+
+
+# ---------------------------------------------------------------- system view (no project or session names)
+def system_view(public):
+    """The same report with every project name, session title and path removed (Q5 of the plan): what may be shown to
+    others, and what phase 2 sends to the central server."""
+    v = json.loads(json.dumps({k: x for k, x in public.items() if not k.startswith("_")}, ensure_ascii=False))
+    v["view"] = "system"
+    if v.get("reset_split"):
+        v["reset_split"]["projects_before_usd"] = {}
+    ef = v.get("efficiency")
+    if ef:
+        import efficiency
+        ef["problems"] = efficiency.problems_public(ef.get("problems") or [])
+        ef["context"]["sessions_high_rows"] = []
+        ef["compactions"]["by_project"] = []
+        ef["agents"]["top_cost"] = []
+        ef["agents"]["top_span"] = []
+        ef["top_responses"] = [{k: x for k, x in r.items() if k not in ("project", "session_id", "title")} for r in ef.get("top_responses") or []]
+        ef["cache_rebuilds"]["by_project"] = []
+        ef["effort"]["by_project"] = []
+        ef["tools"]["by_project"] = []
+        ef["tools"]["api_errors"]["messages"] = []
+        ef["activity"]["by_project"] = []
+    v["projects"] = []
+    v["top_sessions"] = []
+    for d in v.get("days") or []:
+        d["by_project_cost_usd"] = {}
+    for m in v.get("models") or []:
+        m.pop("projects_cost_usd", None)
+    if v.get("previous_week"):
+        v["previous_week"]["projects"] = {}
+    if v.get("tokens_breakdown"):
+        v["tokens_breakdown"]["by_project"] = {}
+    agg = {}
+    for o in v.get("old_models") or []:
+        if o.get("ignored"):
+            continue
+        a = agg.setdefault(o["model"], {"model": o["model"], "successor": o["successor"], "responses": 0, "cost_usd": 0.0,
+                                        "repriced_usd": 0.0, "saving_usd": 0.0, "saving_pct_points": 0.0, "saving_share_of_total": 0.0,
+                                        "ignored": False})
+        for k in ("responses", "cost_usd", "repriced_usd", "saving_usd", "saving_pct_points", "saving_share_of_total"):
+            a[k] = round(a[k] + (o.get(k) or 0), 4)
+    v["old_models"] = sorted(agg.values(), key=lambda a: -a["saving_usd"])
+    for e in v.get("limit_events") or []:
+        e.pop("project", None)
+    v.pop("unknown_models", None)
+    v["technical"] = {k: x for k, x in (v.get("technical") or {}).items() if k in ("ledger_responses", "ledger_snapshots", "run_seconds")}
+    return v
+
+
+# ---------------------------------------------------------------- outputs
+def write_csv(path, header, rows):
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        w.writerows(rows)
+
+
+def write_outputs(data, reports_dir, render=True):
+    raw = data["_raw"]
+    cur, names = raw["cur"], raw["names"]
+    start = datetime.strptime(data["window"]["start"], FMT)
+    end = datetime.strptime(data["window"]["end"], FMT)
+    folder = os.path.join(reports_dir, "weekly", f"{start:%Y-%m-%d_%H%M}_to_{end:%Y-%m-%d_%H%M}")
+    os.makedirs(folder, exist_ok=True)
+    written = []
+    header = ["timestamp_local", "project", "short_name", "session", "is_subagent", "model", "input_tokens", "output_tokens",
+              "cache_write_5m_tokens", "cache_write_1h_tokens", "cache_read_tokens", "total_tokens", "cost_usd"]
+
+    def row(r):
+        return [r["ts"].strftime(FMT), r["proj"], names.get(r["proj"], short(r["proj"])), r["sess"], "yes" if r["sub"] else "no",
+                r["model"], *r["v"], sum(r["v"]), f'{r["cost"]:.6f}']
+
+    rows_all = [row(r) for r in cur]
+    write_csv(os.path.join(folder, "all-projects.csv"), header, rows_all)
+    written.append("all-projects.csv")
+    by = collections.defaultdict(list)
+    for r, rw in zip(cur, rows_all):
+        by[r["proj"]].append(rw)
+    for p, rws in by.items():
+        fn = f"project-{fname(names.get(p, short(p)))}.csv"
+        write_csv(os.path.join(folder, fn), header, rws)
+        written.append(fn)
+    write_csv(os.path.join(folder, "sessions.csv"),
+              ["project", "session_id", "title", "first_activity", "last_activity", "cost_usd", "responses",
+               "subagent_cost_share", "est_pct_points"],
+              [[s["project"], s["session_id"], s["title"] or "", s["first_activity"], s["last_activity"], f'{s["cost_usd"]:.2f}',
+                s["responses"], s["subagent_cost_share"], s["est_pct_points"] if s["est_pct_points"] is not None else ""]
+               for s in raw["session_rows"]])
+    written.append("sessions.csv")
+    written += write_agents_csv(data, folder)
+    # stale project csv from an earlier run of the same window is removed
+    for fn in os.listdir(folder):
+        if fn.startswith("project-") and fn.endswith(".csv") and fn not in written:
+            os.remove(os.path.join(folder, fn))
+    written += ["report-data.json"]
+    data["files"] = written
+    write_report_files(data, folder, "claude-weekly-summary", render)
+    return folder
+
+
+def write_agents_csv(data, folder):
+    runs = data.get("_agent_runs")
+    if runs is None:
+        return []
+    import efficiency
+    write_csv(os.path.join(folder, "agents.csv"), efficiency.CSV_HEADER, efficiency.csv_rows(runs))
+    return ["agents.csv"]
+
+
+SUMMARY_FILES = ["system-summary.html", "system-summary.json"]
+OLD_PAGES = ["efficiency.html", "system-efficiency.html"]  # separate efficiency pages before the topic tabs (2026-10-06)
+
+
+def write_report_files(data, folder, stem, render=True):
+    """report-data.json and the HTML page of the full report (topic tabs, the efficiency analysis included), then the system
+    summary (json + page) beside them."""
+    renderer = None
+    try:
+        import report_render as renderer
+    except ImportError:
+        out("WARNING: report_render.py not found: no summary written")
+    pages = renderer is not None and render
+    if pages:
+        data["files"] += [f"{stem}.html"]
+    data["files"] += [f for f in SUMMARY_FILES if f.endswith(".json") or pages]
+    public = {k: v for k, v in data.items() if not k.startswith("_")}
+    with open(os.path.join(folder, "report-data.json"), "w", encoding="utf-8") as f:
+        json.dump(public, f, ensure_ascii=False, indent=1)
+    sysv = system_view(public)
+    sysv["files"] = [f for f in SUMMARY_FILES if f in data["files"]]
+    with open(os.path.join(folder, "system-summary.json"), "w", encoding="utf-8") as f:
+        json.dump(sysv, f, ensure_ascii=False, indent=1)
+    if not pages:
+        return
+    for fn in OLD_PAGES:
+        try:
+            os.remove(os.path.join(folder, fn))
+        except OSError:
+            pass
+    for doc, fn in ((public, f"{stem}.html"), (sysv, "system-summary.html")):
+        try:
+            text = renderer.render_html(doc)
+            with open(os.path.join(folder, fn), "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        except Exception as ex:
+            warn(f"render_html ({fn}) failed: {ex!r}")
+            if fn in data["files"]:
+                data["files"].remove(fn)
+
+
+_quiet = [False]
+
+
+def warn(msg):
+    out(f"WARNING: {msg}", force=True)
+
+
+def out(msg, force=False):
+    try:
+        import sys
+        if sys.stdout is not None and (force or not _quiet[0]):
+            print(msg)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- alerts / toast
+def toast(title, text):
+    """Show a Windows toast. Returns True on success; never raises."""
+    try:
+        esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        ps = (
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
+            "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null\n"
+            "$x = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
+            f"$x.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{esc(title).replace(chr(39), chr(39) * 2)}</text>"
+            f"<text>{esc(text).replace(chr(39), chr(39) * 2)}</text></binding></visual></toast>')\n"
+            "$id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'\n"
+            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show("
+            "[Windows.UI.Notifications.ToastNotification]::new($x))\n"
+        )
+        enc = base64.b64encode(ps.encode("utf-16-le")).decode()
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                           capture_output=True, timeout=60, creationflags=flags)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def process_alerts(conn, data, settings, enabled):
+    """Fire each threshold / forecast alert once per window. Returns list of alert dicts."""
+    fired = []
+    if not enabled or not settings.get("alerts_enabled", True):
+        return fired
+    now_pct = data["_raw"]["now_pct_exact"]
+    wend = data["window"]["end"]
+    sent = {k for (k,) in conn.execute("SELECT kind FROM alerts_sent WHERE window_end=?", (wend,))}
+    title = "Claude Usage Radar — مصرف هفتگی"
+    todo = []
+    if settings.get("old_model_alerts", True):
+        thr = float(settings.get("old_model_min_pct_points", 1.0))
+        for o in data.get("old_models") or []:
+            kind = f"old-model:{o['project']}:{o['model']}"
+            if o["ignored"] or (o["saving_pct_points"] or 0) < thr or kind in sent:
+                continue
+            todo.append((kind, f"پروژهٔ {o['project']} با مدل قدیمی {o['model']} کار می‌کند. با {o['successor']} حدود "
+                               f"{o['saving_pct_points']:.0f}% از سقف هفتگی کمتر مصرف می‌شد."))
+    if now_pct is None:
+        todo_now = []
+    else:
+        todo_now = threshold_alerts(data, settings, sent, now_pct, wend)
+    for kind, text in todo_now + todo:
+        if text is None:
+            conn.execute("INSERT OR IGNORE INTO alerts_sent VALUES (?,?,?,?)", (wend, kind, datetime.now().strftime(FMT), "superseded"))
+            continue
+        ok = toast(title, text)
+        if ok:
+            conn.execute("INSERT OR IGNORE INTO alerts_sent VALUES (?,?,?,?)", (wend, kind, datetime.now().strftime(FMT), text))
+        fired.append({"kind": kind, "message": text, "delivered": ok})
+    return fired
+
+
+def threshold_alerts(data, settings, sent, now_pct, wend):
+    todo = []
+    crossed = sorted(t for t in settings.get("thresholds", []) if now_pct >= t)
+    if crossed and f"threshold-{crossed[-1]}" not in sent:
+        t = crossed[-1]
+        todo.append((f"threshold-{t}", f"برآورد مصرف هفتگی به {now_pct:.0f}٪ رسید (آستانه {t}٪؛ بازنشانی {wend[5:16]})".replace("٪", "%")))
+        for lower in crossed[:-1]:
+            if f"threshold-{lower}" not in sent:
+                todo.append((f"threshold-{lower}", None))
+    h = data["estimate"]["hits_100_at"]
+    if settings.get("forecast_alert", True) and h and "forecast" not in sent:
+        todo.append(("forecast", f"با روند فعلی، سقف هفتگی حدود {h[5:]} و پیش از بازنشانی پر می‌شود (اکنون {now_pct:.0f}%)"))
+    return todo
+
+
+# ---------------------------------------------------------------- run log
+def log_line(text):
+    try:
+        os.makedirs(os.path.dirname(RUNLOG), exist_ok=True)
+        with open(RUNLOG, "a", encoding="utf-8") as f:
+            f.write(text.rstrip("\n") + "\n")
+        with open(RUNLOG, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+        if len(lines) > 2200:
+            with open(RUNLOG, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines[-2000:]))
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- orchestration
+def run(weeks_ago=0, now_override=None, alerts=True, reports_dir=None, ledger=LEDGER, months_ago=None):
+    """Weekly report for `weeks_ago`, plus the monthly report of the current billing month when weeks_ago is 0.
+    With months_ago set, the monthly report of that month is built instead of the weekly one."""
+    t0 = time.time()
+    settings = load_settings()
+    pricer = Pricer(load_prices())
+    live = read_live_snapshot()
+    conn = open_ledger(ledger)
+    stats = {}
+    mdata = None
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        stats["limit_events_backfilled"] = backfill_limit_events(conn)
+        ingest(conn, stats)
+        if live and now_override is None:
+            record_snapshot(conn, live)
+        if now_override is None:
+            record_account(conn, read_account())
+        now = now_override or datetime.now()
+        if months_ago is not None or weeks_ago == 0:
+            mdata = build_monthly(conn, now, months_ago or 0, live, settings, pricer)
+        if months_ago is not None:
+            conn.execute("COMMIT")
+            conn.close()
+            mdata["technical"] = {"run_seconds": round(time.time() - t0, 2)}
+            folder = write_monthly(mdata, os.path.join(reports_dir or os.path.join(ROOT, "reports")))
+            return mdata, folder
+        data = build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=live)
+        data["alerts"] = process_alerts(conn, data, settings, alerts and weeks_ago == 0 and now_override is None)
+        stats["ledger_responses"] = conn.execute("SELECT count(*) FROM responses").fetchone()[0]
+        stats["ledger_snapshots"] = conn.execute("SELECT count(*) FROM usage_snapshots").fetchone()[0]
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    changes = stats.pop("_changes", 0)
+    stats["responses_updated"] = max(0, changes - stats["responses_added"])
+    data["technical"] = dict(stats)
+    data["technical"]["run_seconds"] = round(time.time() - t0, 2)
+    folder = write_outputs(data, reports_dir or os.path.join(ROOT, "reports"))
+    if mdata is not None:
+        mdata["technical"] = {"run_seconds": round(time.time() - t0, 2)}
+        data["monthly_folder"] = write_monthly(mdata, reports_dir or os.path.join(ROOT, "reports"))
+    data["technical"]["run_seconds"] = round(time.time() - t0, 2)
+    # rewrite json with the final run time
+    public = {k: v for k, v in data.items() if not k.startswith("_")}
+    with open(os.path.join(folder, "report-data.json"), "w", encoding="utf-8") as f:
+        json.dump(public, f, ensure_ascii=False, indent=1)
+    conn.close()
+    return data, folder

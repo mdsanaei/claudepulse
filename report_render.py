@@ -1,0 +1,2475 @@
+#!/usr/bin/env python3
+"""Renders the weekly summary (Persian, right-to-left) from the engine's data dict.
+
+    render_html(data)     -> str     (one self-contained file, no network, opens from file://)
+
+Stdlib only. Every number shown comes from the data dict or is derived from it here (see the formatting rules in the design notes).
+"""
+import collections
+import datetime as dt
+import math
+import html
+import json
+import re
+from html.parser import HTMLParser
+from urllib.parse import quote
+
+# ---------------------------------------------------------------- formatting
+FA = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def fa(x, d=0, group=True):
+    s = f"{x:,.{d}f}" if group else f"{x:.{d}f}"
+    return s.replace(",", "٬").replace(".", "٫").translate(FA)
+
+
+def P(v, d=0):
+    return fa(v, d) + "٪"
+
+
+def PR(r, d=0):
+    return P(r * 100, d)
+
+
+def share(r):
+    return "۰٪" if not r else PR(r, 0 if r >= 0.01 else 1)
+
+
+def usd2(x):
+    return fa(x, 2) + " دلار"
+
+
+def usd(x):
+    return fa(x, 2 if x < 10 else 0) + " دلار"
+
+
+def tok(n):
+    if n >= 1e9:
+        return fa(n / 1e9, 2) + " میلیارد"
+    if n >= 1e6:
+        return fa(n / 1e6, 0 if n >= 1e8 else 1) + " میلیون"
+    if n >= 1e3:
+        return fa(n / 1e3, 1) + " هزار"
+    return fa(n)
+
+
+WD = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنج‌شنبه", "جمعه", "شنبه", "یکشنبه"]
+JM = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"]
+
+
+def g2j(gy, gm, gd):
+    gdm = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    gy2 = gy + 1 if gm > 2 else gy
+    days = 355666 + 365 * gy + (gy2 + 3) // 4 - (gy2 + 99) // 100 + (gy2 + 399) // 400 + gd + gdm[gm - 1]
+    jy = -1595 + 33 * (days // 12053)
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm = 1 + days // 31
+        jd = 1 + days % 31
+    else:
+        jm = 7 + (days - 186) // 30
+        jd = 1 + (days - 186) % 30
+    return jy, jm, jd
+
+
+def T(s):
+    return dt.datetime.strptime(s[:16], "%Y-%m-%d %H:%M")
+
+
+def hm(t):
+    return ("%02d:%02d" % (t.hour, t.minute)).translate(FA)
+
+
+def jdm(t):
+    _, m, d = g2j(t.year, t.month, t.day)
+    return f"{fa(d, 0, False)} {JM[m - 1]}"
+
+
+def jfull(t):
+    return f"{WD[t.weekday()]} {jdm(t)}"
+
+
+def jfullyear(t):
+    return f"{jfull(t)} {fa(g2j(t.year, t.month, t.day)[0], 0, False)}"
+
+
+def dur(minutes):
+    h, m = divmod(int(round(minutes)), 60)
+    if h and m:
+        return f"{fa(h)} ساعت و {fa(m)} دقیقه"
+    if h:
+        return f"{fa(h)} ساعت"
+    return f"{fa(m)} دقیقه"
+
+
+def esc(s):
+    return html.escape(str(s), quote=True)
+
+
+def dur_dhm(minutes):
+    """'۱ روز و ۲ ساعت و ۳ دقیقه', rounded down, zero parts left out."""
+    m = max(0, int(minutes))
+    d, r = divmod(m, 1440)
+    h, mi = divmod(r, 60)
+    parts = ([f"{fa(d)} روز"] if d else []) + ([f"{fa(h)} ساعت"] if h else []) + ([f"{fa(mi)} دقیقه"] if mi else [])
+    return " و ".join(parts) or "کمتر از ۱ دقیقه"
+
+
+WBAR_CSS = """<style>
+.wbar{display:grid;grid-template-columns:auto minmax(120px,1fr) auto auto;grid-template-areas:"a m b r";gap:10px 22px;align-items:center;
+ background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 20px;margin:0 0 16px}
+.wb-a{grid-area:a}.wb-b{grid-area:b}.wb-m{grid-area:m}.wb-r{grid-area:r}
+.wb-pt{display:flex;flex-direction:column;line-height:1.45;white-space:nowrap}
+.wb-k{font-size:.74rem;color:var(--muted)}
+.wb-d{font-weight:700;font-size:.98rem}
+.wb-t{font-size:.86rem;color:var(--ink2)}.wb-t b{font-weight:600;color:var(--ink);font-size:.98rem}
+.wb-b{text-align:end;align-items:flex-end}
+.wb-track{position:relative;height:8px;border-radius:4px;background:var(--grid);margin:4px 0}
+.wb-fill{position:absolute;top:0;bottom:0;inset-inline-start:0;border-radius:4px;background:var(--h3)}
+.wb-now{position:absolute;top:50%;width:16px;height:16px;margin-inline-start:-8px;border-radius:50%;background:var(--h4);border:3px solid var(--surface);
+ transform:translateY(-50%);box-shadow:0 0 0 1px var(--h4)}
+.wb-cap{font-size:.76rem;color:var(--muted);text-align:center;margin-top:6px;white-space:nowrap}
+.wb-r{border-inline-start:1px solid var(--grid);padding-inline-start:22px;display:flex;flex-direction:column;line-height:1.4;min-width:12.5em}
+.wb-v{font-size:1.18rem;font-weight:700;white-space:nowrap}
+.wbar.live .wb-v{color:var(--h5)}.wbar.done .wb-fill{background:var(--muted);opacity:.45}.wbar.done .wb-now{display:none}.wbar.done .wb-v{color:var(--ink2)}
+.wbar.wait .wb-now{display:none}
+.wb-pre{position:absolute;top:0;bottom:0;inset-inline-start:0;border-radius:4px;background:repeating-linear-gradient(45deg,var(--muted) 0 2px,transparent 2px 5px);opacity:.6}
+.wb-rs{position:absolute;top:-5px;bottom:-5px;width:2px;margin-inline-start:-1px;background:var(--ink2);border-radius:1px}
+.wb-rc{font-size:.76rem;color:var(--ink2);text-align:center;white-space:nowrap;margin-top:1px}
+@media (max-width:760px){
+ .wbar{grid-template-columns:1fr 1fr;grid-template-areas:"a b" "m m" "r r";padding:12px 14px;gap:8px 14px}
+ .wb-r{border-inline-start:0;border-top:1px solid var(--grid);padding:8px 0 0;min-width:0;flex-direction:row;flex-wrap:wrap;align-items:baseline;gap:0 10px}
+ .wb-d{font-size:.9rem}.wb-v{font-size:1.06rem;white-space:normal}
+}
+</style>"""
+
+WBAR_JS = r"""<script>(function(){var b=document.querySelector(".wbar.live");if(!b)return;var F="۰۱۲۳۴۵۶۷۸۹";
+function fa(n){return String(n).replace(/\d/g,function(d){return F[d]})}
+function P(s){var m=s.match(/(\d+)-(\d+)-(\d+)T(\d+):(\d+)/);return new Date(+m[1],m[2]-1,+m[3],+m[4],+m[5])}
+function dhm(x){x=Math.max(0,Math.floor(x));var d=Math.floor(x/1440),h=Math.floor(x%1440/60),m=x%60,p=[];if(d)p.push(fa(d)+" روز");if(h)p.push(fa(h)+" ساعت");if(m)p.push(fa(m)+" دقیقه");return p.length?p.join(" و "):"کمتر از ۱ دقیقه"}
+var a=P(b.getAttribute("data-s")),e=P(b.getAttribute("data-e")),tot=(e-a)/6e4,q=function(c){return b.querySelector(c)};
+function up(){var now=new Date(),el=Math.min(Math.max((now-a)/6e4,0),tot),f=tot?el/tot:1,pc=(f*100).toFixed(2)+"%";
+q(".wb-fill").style.width=pc;q(".wb-now").style.insetInlineStart=pc;
+if(now>=e){b.classList.add("done");q(".wb-r .wb-k").textContent="وضعیت";q(".wb-v").textContent="پایان یافته";q(".wb-cap").textContent=dhm(tot)+"، کامل گذشته است";clearInterval(t);return}
+q(".wb-v").textContent=dhm((e-now)/6e4);q(".wb-cap").textContent=dhm(el)+" از "+dhm(tot)+" گذشته ("+fa(Math.floor(f*100))+"٪)"}
+var t=setInterval(up,30000);up()})();</script>"""
+
+
+def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None):
+    """The bar at the top of every page: start and end (date and time) of the window or period, how far through it we are,
+    and how long is left. `day_end`: the period ends at midnight, so the end is shown as the last day at 24:00. A small script
+    keeps the remaining time current while the page stays open (static files are opened long after they were written).
+    `reset`: the moment the weekly meter was restarted mid-window; the part before it is hatched and a marker shows the moment."""
+    total = max((b - a).total_seconds() / 60, 1)
+    el = min(max((gen - a).total_seconds() / 60, 0), total)
+    frac = el / total
+    if day_end and b.hour == 0 and b.minute == 0:
+        bd, bt = b - dt.timedelta(days=1), "۲۴:۰۰"
+    else:
+        bd, bt = b, hm(b)
+    if gen >= b:
+        state, key, val, cap = "done", "وضعیت", "پایان یافته", f"{dur_dhm(total)}، کامل گذشته است"
+    elif gen < a:
+        state, key, val, cap = "wait", "مانده تا آغاز", dur_dhm((a - gen).total_seconds() / 60), f"{dur_dhm(total)}، هنوز آغاز نشده است"
+    else:
+        state, key, val = "live", until, dur_dhm((b - gen).total_seconds() / 60)
+        cap = f"{dur_dhm(el)} از {dur_dhm(total)} گذشته ({fa(int(frac * 100))}٪)"
+    pc = f"{frac * 100:.2f}%"
+    rs, rc = "", ""
+    if reset and a < reset < b:
+        rp = f"{(reset - a).total_seconds() / 60 / total * 100:.2f}%"
+        rs = (f'<i class="wb-pre" style="width:{rp}"></i><b class="wb-rs" style="inset-inline-start:{rp}" '
+              f'data-tip="بازنشانی رایگان {jfull(reset)}، ساعت {hm(reset)}؛ مصرف پیش از آن دیگر حساب نمی‌شود"></b>')
+        rc = f'<div class="wb-rc">شمارش از {jdm(reset)}، {hm(reset)}</div>'
+    return (f'{WBAR_CSS}<div class="wbar {state}" data-s="{a:%Y-%m-%dT%H:%M}" data-e="{b:%Y-%m-%dT%H:%M}" role="group" aria-label="بازهٔ زمانی گزارش">'
+            f'<div class="wb-pt wb-a"><span class="wb-k">آغاز {word}</span><span class="wb-d">{jfullyear(a)}</span><span class="wb-t">ساعت <b>{hm(a)}</b></span></div>'
+            f'<div class="wb-m"><div class="wb-track"><i class="wb-fill" style="width:{pc}"></i>{rs}<b class="wb-now" style="inset-inline-start:{pc}"></b></div>'
+            f'<div class="wb-cap">{cap}</div>{rc}</div>'
+            f'<div class="wb-pt wb-b"><span class="wb-k">پایان {word}</span><span class="wb-d">{jfullyear(bd)}</span><span class="wb-t">ساعت <b>{bt}</b></span></div>'
+            f'<div class="wb-r"><span class="wb-k">{key}</span><span class="wb-v">{val}</span><span class="wb-k">{esc(tz)}</span></div>'
+            f'</div>' + (WBAR_JS if state == "live" else ""))
+
+
+def hlab(i):
+    return ("%02d" % i).translate(FA)
+
+
+def heat_rows(D, rate):
+    """Day x hour heatmap: one row per calendar date the window touches, 24 cells in the chart unit; None = the hour lies
+    outside the window or has not come yet."""
+    src = D.get("day_hour_cost_usd") or []
+    if not src:
+        return []
+    ws, we, gen = T(D["window"]["start"]), T(D["window"]["end"]), T(D["generated_at"])
+    stop = min(we, gen)
+    out = []
+    for r in src:
+        d0 = T(r["date"] + " 00:00")
+        cells = []
+        for h, u in enumerate(r["hours"]):
+            a = d0 + dt.timedelta(hours=h)
+            cells.append((u / rate if rate else u) if (a + dt.timedelta(hours=1) > ws and a < stop) else None)
+        out.append({"day": d0, "label": jfull(d0), "short": jdm(d0), "v": cells, "usd": r["hours"],
+                    "total": sum(c for c in cells if c)})
+    return out
+
+
+def heat_level(v, mx, n=5):
+    """0 = no use; 1..n on a square-root scale, so a few heavy hours do not wash out the rest."""
+    if not v or v <= 0 or not mx:
+        return 0
+    return max(1, min(n, math.ceil(math.sqrt(v / mx) * n)))
+
+
+def heat_peak(heat):
+    best = None
+    for r in heat:
+        for h, v in enumerate(r["v"]):
+            if v and (best is None or v > best[2]):
+                best = (r, h, v)
+    return best
+
+
+def model_split(projects, model):
+    """[(project name, share of this model's cost)], largest first; projects with no cost on the model are left out."""
+    rows = [(p["name"], (p.get("models_cost_usd") or {}).get(model, 0)) for p in projects]
+    rows = [(n, c) for n, c in rows if c > 0]
+    tot = sum(c for _, c in rows)
+    return sorted(((n, c / tot) for n, c in rows), key=lambda x: -x[1]) if tot else []
+
+
+TT_LABEL = {"input": "ورودی", "output": "خروجی", "cache_write_5m": "نوشتن در حافظهٔ نهان (۵ دقیقه)",
+            "cache_write_1h": "نوشتن در حافظهٔ نهان (۱ ساعت)", "cache_read": "خواندن از حافظهٔ نهان"}
+# token types grouped for the stacked bars: cheap to expensive per token, one blue step each (ordinal)
+TG = [("t1", "خواندن از حافظهٔ نهان", ("cache_read",)), ("t2", "نوشتن در حافظهٔ نهان", ("cache_write_5m", "cache_write_1h")),
+      ("t3", "خروجی و ورودی", ("output", "input"))]
+
+
+def mcls(model, old=False):
+    """Model colour follows the model family (never its rank); a superseded model wears the same colour, hatched."""
+    m = (model or "").lower()
+    c = "m1" if "fable" in m or "mythos" in m else "m2" if "sonnet" in m else "m3" if "opus" in m else "mo"
+    return c + (" old" if old else "")
+
+
+def hbar(segs, width):
+    """Horizontal stacked bar: segs = [(css class, value, tooltip)], total length `width` % of the track."""
+    tot = sum(v for _, v, _ in segs if v > 0)
+    if tot <= 0:
+        return '<div class="hb"></div>'
+    inner = "".join(f'<i class="{c}" style="flex:{v / tot:.5f} 1 0" data-tip="{esc(t)}"></i>' for c, v, t in segs if v > 0)
+    return f'<div class="hb"><div class="hbt" style="width:{max(width, 1.2):.2f}%">{inner}</div></div>'
+
+
+def legend_html(items):
+    return '<div class="legend sw">' + "".join(f'<span><span class="dot {c}"></span>{n}</span>' for c, n in items) + "</div>"
+
+
+def old_rows(D):
+    """Old-model rows worth a warning (not ignored, at least 1 % of the limit or 1 % of the cost)."""
+    out = []
+    for o in D.get("old_models") or []:
+        if o.get("ignored"):
+            continue
+        p = o.get("saving_pct_points")
+        if (p is not None and p >= 1) or (p is None and (o.get("saving_share_of_total") or 0) >= 0.01):
+            out.append(o)
+    return out
+
+
+def old_text(o, rate_known=True):
+    who = f"پروژهٔ {o['project']} با" if o.get("project") else "این سیستم با"
+    sav = (f"حدود {fa(o['saving_pct_points'], 1)} درصد سقف هفتگی ({usd(o['saving_usd'])} ارزش API)" if o.get("saving_pct_points") is not None
+           else f"حدود {usd(o['saving_usd'])} ارزش API ({PR(o['saving_share_of_total'])} از کل)")
+    return (f"{who} مدل {o['model']} کار کرده است ({fa(o['responses'])} پاسخ). جانشین این مدل {o['successor']} است و "
+            f"همین کار با آن {sav} کمتر مصرف می‌کرد.")
+
+
+OLD_NOTE = ("این برآورد فرض می‌کند شمار توکن‌ها با مدل تازه همان بماند و سقف مثل قیمت API وزن‌دهی شود. اگر پروژه‌ای عمداً مدل قدیمی را به کار می‌برد، "
+            "نامش را در فایل report-settings.json زیر old_model_ignore بنویسید تا این هشدار برای آن قطع شود.")
+
+
+def tb_groups(costs):
+    return [(c, n, sum(costs.get(k, 0) for k in keys)) for c, n, keys in TG]
+
+
+def token_lines(TB, rate):
+    """Plain sentences about where the weighted use comes from (note 11 of the plan)."""
+    if not TB or not TB.get("by_type"):
+        return []
+    bt = {r["type"]: r for r in TB["by_type"]}
+    rd, w5, w1, out_ = bt.get("cache_read", {}), bt.get("cache_write_5m", {}), bt.get("cache_write_1h", {}), bt.get("output", {})
+    wshare = (w5.get("cost_share") or 0) + (w1.get("cost_share") or 0)
+    L = [f"{PR(rd.get('token_share') or 0, 1)} توکن‌ها خواندن دوبارهٔ زمینهٔ گفت‌وگو از حافظهٔ نهان است و {PR(rd.get('cost_share') or 0)} مصرف وزن‌دار را می‌سازد. "
+         f"نوشتن در حافظهٔ نهان {PR(wshare)} و خروجی فقط {PR(out_.get('cost_share') or 0)} آن است."]
+    if TB.get("responses"):
+        L.append(f"هر پاسخ به‌طور میانگین {tok(TB['avg_context_tokens'])} توکن زمینه را خوانده یا نوشته و {tok(TB['avg_output_tokens'])} توکن خروجی داشته است. "
+                 f"زیرعامل‌ها {PR(TB.get('subagent_share_of_cache_write_cost') or 0)} هزینهٔ نوشتن در حافظهٔ نهان را ساخته‌اند.")
+    L.append("نشست‌های کوتاه‌تر (با /clear) و زیرعامل‌های کمتر با زمینهٔ بزرگ، همین دو بخش خواندن و نوشتن را مستقیماً کم می‌کنند.")
+    return L
+
+
+BREAKDOWN = {"claude_code": "Claude Code", "chat": "گفت‌وگوها", "cowork": "Cowork", "other": "سایر"}
+ICON = ('<svg class="vi" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20L12 3Z" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linejoin="round"/><path d="M12 10v5M12 18v.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>')
+
+
+# ---------------------------------------------------------------- everything derived from the data dict
+def _make(D):
+    W = D["window"]
+    ws, we, gen = T(W["start"]), T(W["end"]), T(D["generated_at"])
+    X = D.get("window_extra") or {}
+    past = bool(X.get("is_past_window") or W.get("weeks_ago"))
+    O0 = D.get("official") or {}
+    O = O0 if O0.get("percent") is not None else None
+    C = D.get("calibration") or {}
+    rate_raw = C.get("usd_per_pct")
+    E = D.get("estimate") or {}
+    now_pct, burn, at_reset = E.get("now_pct"), E.get("burn_pct_per_day_last_24h"), E.get("at_reset_pct")
+    hit = T(E["hits_100_at"]) if E.get("hits_100_at") else None
+    hours_left = W.get("hours_left") or 0
+    fetched = T(O["fetched_at"]) if O and O.get("fetched_at") else None
+    age_min = (gen - fetched).total_seconds() / 60 if fetched else None
+    fallback = bool(C.get("fallback_snapshot"))
+    tot = D["totals"]
+    projects = sorted(D.get("projects") or [], key=lambda p: -p["cost_usd"])
+    top = D.get("top_sessions") or []
+    prev = D.get("previous_week")
+    hours_usd = D.get("hours_cost_usd") or [0] * 24
+    days = D.get("days") or []
+
+    # state of the banner
+    if past:
+        ST = "past"
+    elif not O or not rate_raw or now_pct is None:
+        ST = "none"
+    elif now_pct >= 100:
+        ST = "over"
+    elif hit and hit < we:
+        ST = "critical"
+    elif at_reset is not None and at_reset >= 90:
+        ST = "warning"
+    else:
+        ST = "ok"
+    rate = None if ST == "none" else rate_raw
+    HAS = bool(rate)
+
+    hi = D.get("hours_info") or {}
+    off = hi.get("utc_offset_minutes")
+    if off in (210, 270) or off is None:
+        TZ = "به وقت تهران"
+    else:
+        sign = "+" if off >= 0 else "−"
+        TZ = f"به وقت محلی این رایانه (UTC{sign}{('%02d' % (abs(off) // 60)).translate(FA)}:{('%02d' % (abs(off) % 60)).translate(FA)})"
+    wk = "پنجره" if past else "هفته"
+
+    need = (100 - now_pct) / (hours_left / 24) if ST == "critical" and hours_left > 0 else None
+    cut_ = (burn - need) / burn if need is not None and burn else None
+    gap_min = (we - hit).total_seconds() / 60 if hit else None
+    sum_pts = sum((p.get("est_pct_points") or 0) for p in projects)
+    cost_total = tot["cost_usd"]
+    cache_read_share = tot["tokens"]["cache_read"] / tot["tokens"]["total"] if tot["tokens"]["total"] else 0
+    ctt = D.get("cost_by_token_type_usd") or {}
+    ctt_sum = sum(ctt.values())
+
+    def slot_of(p, rank):
+        ci = p.get("color_index")
+        idx = ci if ci is not None else rank
+        return f"s{idx + 1}" if idx < 4 else "so"
+
+    pc = {p["name"]: slot_of(p, i) for i, p in enumerate(projects)}
+
+    def pts_of(usd_, given=None):
+        if not rate:
+            return None
+        return given if given is not None else usd_ / rate
+
+    day_v = [(pts_of(d["cost_usd"], d.get("est_pct_points")) if rate else d["cost_usd"]) for d in days]
+    cum = []
+    a = 0
+    for v in day_v:
+        a += v
+        cum.append(round(a, 2))
+    partial_last = X.get("partial_last_day")
+    if partial_last is None:
+        partial_last = bool(days) and T(days[-1]["to"]) > gen
+    hour_total = sum(hours_usd)
+    hours_v = [h / rate for h in hours_usd] if rate else list(hours_usd)
+    bands = [sum(hours_usd[b * 4:b * 4 + 4]) for b in range(6)]
+    peak3 = sorted(range(24), key=lambda i: -hours_usd[i])[:3] if hour_total > 0 else []
+    heat = heat_rows(D, rate)
+    models = [m for m in (D.get("models") or []) if m["cost_usd"] > 0]
+    zero_models = [m for m in (D.get("models") or []) if m["cost_usd"] <= 0]
+    has_proj = (bool(projects) or D.get("view") == "system") and cost_total > 0
+    top_cost = sum(s["cost_usd"] for s in top)
+
+    # ---- previous week
+    pc_prev = (prev or {}).get("cost_usd") or 0
+    has_prev = bool(prev) and pc_prev > 0
+    prev_partial = has_prev and X.get("previous_week_has_data") is False
+
+    def prev_pts(c):
+        return c / rate if rate else None
+
+    def change_text(p):
+        if not has_prev:
+            return "—"
+        c = p.get("prev_week_cost_usd")
+        if not c:
+            return "جدید"
+        if rate:
+            return f"{fa(prev_pts(c), 1)}٪ ← {fa(p['est_pct_points'] if p.get('est_pct_points') is not None else p['cost_usd'] / rate, 1)}٪"
+        return f"{usd(c)} ← {usd(p['cost_usd'])}"
+
+    if has_prev:
+        pe = T(X["previous_week_end"]) if X.get("previous_week_end") else ws
+        plab = f" ({jdm(T(prev['start']))} تا {jdm(pe)})" if prev.get("start") else ""
+        now_word = "این پنجره در کل" if past else "این هفته تا اکنون"
+        if rate:
+            prevline = (f"مصرف کل هفتهٔ قبل{plab} {P(pc_prev / rate, 1)} از سقف ({usd(pc_prev)}) بود؛ {now_word} {P(cost_total / rate, 1)} ({usd(cost_total)}) است.")
+        else:
+            prevline = f"هزینهٔ هفتهٔ قبل{plab} {usd(pc_prev)} بود؛ {now_word} {usd(cost_total)} است."
+        if prev_partial:
+            prevline += " ثبت‌های هفتهٔ قبل از میانهٔ آن شروع می‌شوند، پس مقایسه ناقص است."
+    elif prev and X.get("previous_week_has_data") is True:
+        prevline = "در هفتهٔ قبل مصرفی ثبت نشده بود."
+    else:
+        prevline = "دادهٔ هفتهٔ قبل در دسترس نیست."
+
+    # ---- banner
+    def verdict():
+        if ST == "none":
+            miss = []
+            if not O:
+                miss.append("عدد رسمی برای این پنجره در حافظهٔ نهان Claude Code نیست")
+                if O0.get("stale_percent") is not None:
+                    miss[-1] += f" (آخرین عدد ثبت‌شده، {fa(O0['stale_percent'])} درصد در {jdm(T(O0['stale_fetched_at']))}، مربوط به پنجرهٔ دیگری است)"
+            if not rate_raw:
+                miss.append("ضریب تبدیل هنوز ساخته نشده است")
+            return ("عدد رسمی یا ضریب تبدیل در دسترس نیست",
+                    "؛ ".join(miss) + ". درصد مصرف و پیش‌بینی بدون آن‌ها محاسبه نمی‌شود، پس در ادامه فقط ارزش معادل API (به دلار) و سهم نسبی پروژه‌ها آمده است.")
+        if ST == "past":
+            if not rate:
+                return ("این پنجرهٔ هفتگی پایان یافته و پیش‌بینی ندارد",
+                        f"ارزش معادل API کل پنجره {usd(cost_total)} است. ضریب تبدیلی برای تبدیل آن به درصد سقف در دسترس نیست.")
+            body = f"مصرف کل این پنجره حدود {fa(cost_total / rate, 1)} درصد از سقف برآورد می‌شود ({usd(cost_total)} ارزش معادل API). "
+            if C.get("source") == "limit_hit":
+                body += "عدد رسمی این پنجره ثبت نشده است؛ ضریب تبدیل از لحظهٔ رسیدن به سقف هفتگی ساخته شده، چون مصرف در آن لحظه ۱۰۰ درصد بود."
+            elif O and not fallback:
+                body += f"آخرین عدد رسمی ثبت‌شده در همین پنجره {fa(O['percent'])} درصد بود (دریافت‌شده {jfull(fetched)}، ساعت {hm(fetched)})."
+            else:
+                src = f" (دریافت‌شده {jfull(T(C['snapshot_fetched_at']))}، ساعت {hm(T(C['snapshot_fetched_at']))})" if C.get("snapshot_fetched_at") else ""
+                body += f"عدد رسمی خود این پنجره ثبت نشده است و ضریب تبدیل از اندازهٔ رسمی پنجرهٔ دیگری گرفته شده{src}؛ پس درصدها فقط تقریبی‌اند."
+            return ("این پنجرهٔ هفتگی پایان یافته و پیش‌بینی ندارد", body)
+        body = (f"تا اکنون حدود {fa(now_pct, 1)} درصد از سقف هفتگی کل حساب مصرف شده است (عدد رسمی {fa(O['percent'])} درصد برای همهٔ دستگاه‌ها، دریافت‌شده در ساعت {hm(fetched)}). ")
+        if ST == "over":
+            body += f"تا بازنشانی (ریست) سقف {dur(hours_left * 60)} مانده است."
+            return ("سقف هفتگی رسیده است", body)
+        body += f"پیش‌بینی مصرف تا بازنشانی (ریست) سقف، {fa(at_reset, 1)} درصد است. "
+        if ST == "critical":
+            if need is not None and cut_ is not None:
+                body += (f"برای رسیدن به بازنشانی بدون رسیدن به سقف، مصرف باید از اکنون زیر {fa(need, 1)} درصد در روز بماند، "
+                         f"یعنی حدود {fa(cut_ * 100)} درصد کمتر از آهنگ ۲۴ ساعت گذشته ({fa(burn, 1)} درصد در روز).")
+            gm = ((we - hit).total_seconds() / 60)
+            return (f"اگر مصرف با همین آهنگ ادامه یابد، حدود ساعت {hm(hit)} {jfull(hit)} به سقف هفتگی می‌رسد، حدود {dur(gm)} پیش از بازنشانی", body.rstrip())
+        if ST == "warning":
+            body += f"فاصلهٔ پیش‌بینی تا سقف {fa(100 - at_reset, 1)} واحد درصد است."
+            return ("با آهنگ فعلی، مصرف تا بازنشانی به سقف هفتگی نمی‌رسد، ولی فاصله کم است", body)
+        return ("با آهنگ فعلی، مصرف تا بازنشانی به سقف هفتگی نمی‌رسد", body.rstrip())
+
+    VT, VB = verdict()
+    vclass = {"over": "critical"}.get(ST, ST)
+    vlabel = {"critical": "هشدار", "over": "هشدار", "warning": "توجه", "ok": "وضعیت", "none": "ناقص", "past": "پنجرهٔ گذشته"}[ST]
+    md_ico = {"critical": "warning", "over": "warning", "warning": "warning", "ok": "success", "none": "caution", "past": "info"}[ST]
+
+    # ---- shared text
+    unit_col = "از سقف هفتگی (حداکثر)" if HAS else "ارزش معادل API"
+    sp_ = C.get("spread") or {}
+    share_cc = O0.get("claude_code_share_pct")
+    snaps = C.get("snapshots_used") or 0
+    if rate:
+        m2 = (f"ضریب تبدیل از آخرین اندازهٔ رسمی ساخته می‌شود: ارزش معادل API ثبت‌شده در پنجره تا لحظهٔ دریافت آن عدد، تقسیم بر عدد رسمی ضرب‌در سهم Claude Code از آن"
+              + (f" ({fa(share_cc)} درصد)" if share_cc is not None else "")
+              + f". حاصل: ۱ درصد از سقف هفتگی برابر {usd2(rate)} (معادل API) است. در این پنجره {fa(snaps)} اندازهٔ رسمی ثبت شده است"
+              + (f"؛ ضریب در اندازه‌ها از {usd2(sp_['min'])} تا {usd2(sp_['max'])} بوده است" if snaps > 1 and sp_ else "")
+              + (". با یک اندازه، ضریب شکننده است." if snaps == 1 else ".")
+              + " این ضریب برای همهٔ پروژه‌ها و مدل‌ها یکسان است.")
+        if fallback:
+            sf = C.get("snapshot_fetched_at")
+            m2 += (f" برای این پنجره اندازهٔ رسمی ثبت نشده و ضریب از اندازهٔ پنجرهٔ دیگری ({jfull(T(sf))}، ساعت {hm(T(sf))}) گرفته شده است." if sf else "")
+    else:
+        m2 = "ضریب تبدیل ساخته نشده است، پس همهٔ مقدارها به دلار (معادل API) آمده‌اند."
+    METHOD = [
+        ("ارزش معادل API", "هر پاسخ Claude Code بر پایهٔ مدل و نوع توکن (ورودی، خروجی، نوشتن در حافظهٔ نهان، خواندن از آن) با قیمت‌های API به دلار تبدیل می‌شود. این دلار پرداخت واقعی نیست و فقط وزن نسبی مصرف را می‌سنجد."),
+        ("تبدیل به درصد سقف", m2),
+        ("برآورد است، نه فرمول رسمی", "Anthropic فرمول وزن‌دهی سقف هفتگی را منتشر نکرده است. قیمت API فقط تقریبی برای وزن مصرف است و ممکن است نسبت واقعی مدل‌ها یا نوع توکن‌ها با آن فرق داشته باشد."),
+    ]
+    if O and rate and not past:
+        METHOD.append(("دستگاه‌های دیگر", "عدد رسمی مصرف همهٔ دستگاه‌هایی را که با این حساب کار می‌کنند با هم نشان می‌دهد، ولی ثبت‌های این گزارش فقط از همین رایانه است. ضریب تبدیل کل عدد رسمی را به مصرف همین رایانه نسبت می‌دهد؛ برای همین مجموع سهم پروژه‌ها تقریباً با عدد رسمی برابر می‌شود. اگر دستگاه‌های دیگر هم در این هفته مصرف داشته‌اند، درصد هر پروژه از سقف بیش از واقع است و پیش‌بینی هم فقط آهنگ مصرف همین رایانه را می‌بیند. نسبت پروژه‌ها به یکدیگر از این خطا اثر نمی‌پذیرد."))
+    else:
+        METHOD.append(("دستگاه‌های دیگر", "مصرف رایانه‌ها و برنامه‌های دیگر در ثبت‌های همین رایانه نیست."))
+    if past:
+        METHOD.append(("عدد رسمی", "عدد رسمی را Claude Code در حافظهٔ نهان خودش نگه می‌دارد و فقط برای پنجرهٔ جاری است؛ برای پنجرهٔ گذشته فقط اندازه‌هایی هست که همین گزارش‌ها در آن پنجره ثبت کرده‌اند."))
+        METHOD.append(("پیش‌بینی", "برای پنجرهٔ پایان‌یافته پیش‌بینی ساخته نمی‌شود. درصد مصرف کل پنجره = هزینهٔ کل ÷ ضریب تبدیل."))
+    else:
+        if O:
+            METHOD.append(("تازگی عدد رسمی", f"عدد رسمی را Claude Code در حافظهٔ نهان خودش نگه می‌دارد و فقط به اندازهٔ تازگی همان حافظه معتبر است. در این گزارش {dur(age_min)} پیش دریافت شده است."
+                           + (" برآورد ممکن است از واقعیت دور باشد." if age_min > 180 else "")))
+        else:
+            METHOD.append(("تازگی عدد رسمی", "عدد رسمی دریافت نشد."))
+        if burn is not None and rate and now_pct is not None:
+            avg = X.get("burn_pct_per_day_window_avg")
+            METHOD.append(("پیش‌بینی", f"برآورد اکنون = عدد رسمی + (هزینهٔ ثبت‌شده پس از دریافت آن ÷ ضریب). آهنگ مصرف = هزینهٔ ۲۴ ساعت گذشته ÷ ضریب، یعنی {fa(burn, 1)} درصد در روز. پیش‌بینی در بازنشانی = برآورد اکنون + آهنگ × ساعت‌های باقی‌مانده ÷ ۲۴. زمان رسیدن به ۱۰۰ درصد فقط اگر پیش از بازنشانی باشد گزارش می‌شود. این برون‌یابی خطی است"
+                           + (f"؛ میانگین کل پنجره تا اکنون {fa(avg, 1)} درصد در روز بوده است، پس اگر آهنگ کار عوض شود پیش‌بینی هم عوض می‌شود." if avg is not None else "؛ اگر آهنگ کار عوض شود پیش‌بینی هم عوض می‌شود.")))
+        else:
+            METHOD.append(("پیش‌بینی", "پیش‌بینی ساخته نشد."))
+    tk = f"{PR(cache_read_share, 1)} توکن‌ها خواندن از حافظهٔ نهان است که ارزان‌ترین نوع توکن است"
+    if ctt_sum > 0 and ctt.get("cache_read") is not None:
+        tk += f"؛ همین خواندن فقط {PR(ctt['cache_read'] / ctt_sum, 1)} هزینه را می‌سازد (خروجی {PR(ctt['output'] / ctt_sum, 1)}، نوشتن در حافظهٔ نهان {PR((ctt['cache_write_5m'] + ctt['cache_write_1h']) / ctt_sum, 1)}، ورودی {PR(ctt['input'] / ctt_sum, 1)})"
+    METHOD.append(("توکن یا هزینه", tk + ". به همین دلیل سهم پروژه‌ها بر پایهٔ هزینه سنجیده می‌شود؛ سهم توکن فقط برای مقایسه آمده است."))
+    METHOD.append(("سهم زیرعامل", "بخشی از هزینه که دستیارهای فرعی (زیرعامل‌ها یا sub-agent) ساخته‌اند، نه خود نشست اصلی."))
+    METHOD.append(("روزها و ساعت‌ها", f"روزها از لحظهٔ بازنشانی ({hm(ws)}) شمرده می‌شوند، نه از نیمه‌شب. همهٔ ساعت‌ها {TZ}؛ هر ستون ساعت همهٔ دقیقه‌های همان ساعت را در بر می‌گیرد (ستون ۰۰ یعنی بعد از نیمه‌شب، پیش از ساعت یک)."))
+
+    files_in = D.get("files") or []
+    FILE_DESC = {"claude-weekly-summary.html": "همین گزارش با نمودار، برای مرورگر",
+                 "all-projects.csv": "همهٔ پاسخ‌ها، همهٔ پروژه‌ها", "sessions.csv": "یک ردیف برای هر نشست",
+                 "report-data.json": "دادهٔ خام همین گزارش (برای ابزارهای دیگر)"}
+    FILES = [(n, FILE_DESC[n]) for n in ("claude-weekly-summary.html", "all-projects.csv", "sessions.csv", "report-data.json")]
+    san = lambda s: re.sub(r'[<>:"/\\|?*]', "_", s)
+    for f in files_in:
+        if f.startswith("project-") and f.endswith(".csv"):
+            nm = next((p["name"] for p in projects if san(p["name"]) == f[8:-4]), f[8:-4])
+            FILES.append((f, f"پاسخ‌های پروژهٔ {nm}"))
+    if not files_in:
+        FILES += [(f"project-{san(p['name'])}.csv", f"پاسخ‌های پروژهٔ {p['name']}") for p in projects]
+
+    sess_label = (f"همهٔ {fa(len(top))} نشست این {wk} به ترتیب هزینه آمده‌اند." if len(top) >= tot["sessions"]
+                  else (f"{PR(top_cost / cost_total)} هزینهٔ {wk} مربوط به این {fa(len(top))} نشست از {fa(tot['sessions'])} نشست است." if cost_total else ""))
+    peak_txt = (f"بیشترین مصرف در ساعت‌های {'، '.join(hlab(i) for i in peak3)} بوده است ({PR(sum(hours_usd[i] for i in peak3) / hour_total)} از کل هزینه)." if peak3 else "")
+    if rate and not past and O and any(T(r["resumed_at"]) <= gen for r in (C.get("resets") or [])):
+        ptot_txt = (f"مجموع سهم پروژه‌ها {P(sum_pts, 1)} از سقف یک هفته است. این مجموع مصرف پیش از بازنشانی میانهٔ پنجره را هم در بر دارد، "
+                    f"پس از عدد رسمی ({P(O['percent'])}) که فقط مصرف پس از بازنشانی را می‌شمارد بیشتر است. ضریب تبدیل کل عدد رسمی را به همین رایانه نسبت می‌دهد؛ "
+                    "اگر دستگاه‌های دیگر هم مصرف داشته‌اند، این درصدها بیش از واقع‌اند، ولی نسبت پروژه‌ها به یکدیگر دقیق است.")
+    elif rate and not past and O:
+        ptot_txt = f"مجموع سهم پروژه‌ها {P(sum_pts, 1)} از سقف است و تقریباً با عدد رسمی کل حساب ({P(O['percent'])}) برابر است، چون ضریب تبدیل کل آن عدد را به همین رایانه نسبت می‌دهد. اگر دستگاه‌های دیگر هم مصرف داشته‌اند، این درصدها بیش از واقع‌اند؛ نسبت پروژه‌ها به یکدیگر دقیق است."
+    elif rate:
+        ptot_txt = f"مجموع سهم پروژه‌ها {P(sum_pts, 1)} از سقف است" + ("؛ درصدها تقریبی‌اند، چون ضریب از اندازهٔ رسمی پنجرهٔ دیگری آمده است." if fallback else ".")
+    else:
+        ptot_txt = ""
+    breakdown = "، ".join(f"{BREAKDOWN.get(b['key'], b.get('display_name', b['key']))} {P(b['percent'])}" for b in (O0.get("breakdown") or [])) if O else ""
+    if rate and C.get("source") == "limit_hit":
+        calib = (f"ضریب تبدیل: هر ۱ درصد از سقف هفتگی ≈ {usd2(rate)} ارزش معادل API، ساخته‌شده از لحظهٔ رسیدن به سقف هفتگی در همین پنجره "
+                 "(مصرف ثبت‌شده تا آن لحظه ÷ ۱۰۰).")
+    elif rate:
+        calib = (f"ضریب تبدیل: هر ۱ درصد از سقف هفتگی ≈ {usd2(rate)} ارزش معادل API، از {fa(snaps)} اندازهٔ رسمی"
+                 + (f" (از {usd2(sp_['min'])} تا {usd2(sp_['max'])})" if snaps > 1 and sp_ else "")
+                 + ("، گرفته‌شده از پنجرهٔ دیگر." if fallback else "."))
+    else:
+        calib = "ضریب تبدیل ساخته نشده است."
+    if breakdown:
+        calib += f" سهم هر بخش از مصرف رسمی: {breakdown}."
+
+    t = tot["tokens"]
+    unknown = D.get("unknown_models") or {}
+    extra_lines = []
+    if zero_models:
+        extra_lines.append(("بدون هزینه", "، ".join(f"{m['model']} ({fa(m['responses'])} پاسخ)" for m in zero_models)))
+    tech = D.get("technical") or {}
+    ledger = ""
+    if tech.get("ledger_responses") is not None:
+        ledger = f"{fa(tech['ledger_responses'])} پاسخ و {fa(tech.get('ledger_snapshots', 0))} اندازهٔ رسمی در دفترچهٔ ثبت"
+    scan = ""
+    if tech.get("files_scanned") is not None:
+        scan = f"{fa(tech['files_scanned'])} فایل بررسی شد، {fa(tech.get('files_read', 0))} خوانده شد؛ {fa(tech.get('responses_added', 0))} پاسخ تازه اضافه شد"
+    prices_src = (D.get("prices") or {}).get("source")
+
+    # ---- additions of 2026-10: system view, real cost, resets, validity, tokens, old models
+    SYSV = D.get("view") == "system"
+    sysname = (D.get("system") or {}).get("name") or ""
+    TITLE = (f"خلاصهٔ هفتگی مصرف Claude Code در سیستم {sysname}" if SYSV else "گزارش هفتگی مصرف Claude Code")
+    SB = D.get("subscription") or {}
+    TB = D.get("tokens_breakdown") or {}
+    VA = D.get("validity") or {}
+    OLD = old_rows(D)
+    resets = [r for r in (C.get("resets") or []) if T(r["resumed_at"]) <= gen]
+    consumed = E.get("window_consumed_pct")
+
+    reset_txt = ""
+    for r in resets:
+        if r.get("hit_at"):
+            h0, r0 = T(r["hit_at"]), T(r["resumed_at"])
+            reset_txt += (f"در این پنجره سقف هفتگی {jfull(h0)} ساعت {hm(h0)} پر شد، ولی کار {dur((r0 - h0).total_seconds() / 60)} بعد دوباره آغاز شد؛ "
+                          "پس شمارندهٔ سقف در این فاصله از نو شروع شده است"
+                          + ("، و عدد رسمی بعدی هم این را تأیید می‌کند. " if r.get("confirmed") else " (هنوز عدد رسمی تازه‌ای این را تأیید نکرده است). "))
+        else:
+            r0 = T(r["resumed_at"])
+            reset_txt += f"عدد رسمی پس از {jfull(r0)} ساعت {hm(r0)} از {fa(r['level_before'])} درصد پایین آمد؛ پس شمارندهٔ سقف در میانهٔ پنجره بازنشانی شده است. "
+    if resets and consumed is not None:
+        reset_txt += (f"مصرف کل پنجره تا اکنون حدود {fa(consumed)} درصد سقف یک هفته است. ضریب تبدیل فقط از مصرفِ پس از بازنشانی ساخته شده است، "
+                      "چون عدد رسمی فقط همان را می‌شمارد.")
+
+    # real cost (subscription)
+    sub_ok = SB.get("per_pct_usd") is not None and SB.get("period_cost_usd") is not None
+    plans = SB.get("plans") or []
+    plan_txt = ""
+    if plans:
+        if len(plans) == 1:
+            plan_txt = f"طرح {plans[0]['name']}، {usd(plans[0]['monthly_usd'])} در ماه" if plans[0].get("monthly_usd") else f"طرح {plans[0]['name']}"
+        else:
+            plan_txt = "طرح در این بازه عوض شده است: " + "؛ ".join(
+                f"از {jdm(T(p['from']))} {hm(T(p['from']))} تا {jdm(T(p['to']))} {hm(T(p['to']))} طرح {p['name']}"
+                + (f" ({usd(p['monthly_usd'])} در ماه)" if p.get("monthly_usd") else "") for p in plans)
+    sub_lines = []
+    if sub_ok:
+        used, per = SB["used_pct"], SB["per_pct_usd"]
+        sub_lines.append(f"{plan_txt}. سهم این {'پنجره' if past else 'هفته'} از اشتراک {usd2(SB['period_cost_usd'])} است"
+                         + (" و هزینهٔ اشتراک به نسبت روزهای هر طرح تقسیم شده است." if len(plans) > 1 else "."))
+        if used > SB["capacity_pct"]:
+            sub_lines.append(f"در این پنجره بیش از یک سقف کامل مصرف شد ({fa(used)} درصد)، پس سهم هفته به نسبت مصرف تقسیم شده است: هر ۱ درصد {usd2(per)}.")
+        else:
+            sub_lines.append(f"هر ۱ درصد از سقف هفتگی {usd2(per)} هزینهٔ واقعی دارد. بخش مصرف‌نشدهٔ سقف ({fa(SB['unused_pct'], 1)} درصد) {usd2(SB['unused_usd'])} است.")
+        if SB.get("value_multiple"):
+            sub_lines.append(f"ارزش معادل API همین مصرف {usd(SB['api_value_usd'])} است، یعنی {fa(SB['value_multiple'])} برابر هزینهٔ واقعی. "
+                             "این اختلاف همان تخفیفی است که اشتراک نسبت به خرید توکن از API دارد.")
+        if (SB.get("outside_records_usd") or 0) >= 0.01 * SB["period_cost_usd"]:
+            sub_lines.append(f"{usd2(SB['outside_records_usd'])} از سهم هفته به مصرفی برمی‌گردد که در ثبت‌های این سیستم نیست، "
+                             "یعنی مصرف سیستم‌های دیگر پیش از بازنشانی.")
+        if SB.get("plan_assumed_before_first_seen"):
+            sub_lines.append("طرح اشتراک برای بخشی از این بازه ثبت نشده بود (ثبت آن از ۱۳ مهر ۱۴۰۵ آغاز شد) و همان طرحی فرض شده که نخستین بار دیده شد.")
+    elif plans:
+        sub_lines.append(f"{plan_txt}. قیمت این طرح در report-settings.json تعریف نشده است، پس هزینهٔ واقعی محاسبه نمی‌شود.")
+    else:
+        sub_lines.append("طرح اشتراک هنوز ثبت نشده است (با نخستین اجرای عادی ثبت می‌شود)، پس هزینهٔ واقعی محاسبه نمی‌شود.")
+
+    # validity
+    bt = VA.get("backtest") or []
+    bt_ok = [b for b in bt if "error_pts" in b]
+    val_items = []
+    if bt_ok:
+        val_items.append(("آزمون پسین", f"هر عدد رسمی تازه با برآوردی مقایسه شد که گزارش از عدد رسمی قبلی و مصرف پس از آن ساخته بود. میانگین خطا "
+                          f"{fa(VA['backtest_mean_abs_error_pts'], 2)} واحد درصد در {fa(len(bt_ok))} مقایسه است. عدد رسمی به عدد صحیح گرد می‌شود، "
+                          "پس خطای کمتر از یک واحد در حد همین گرد کردن است."))
+    else:
+        val_items.append(("آزمون پسین", "در این پنجره هنوز دو عدد رسمی پیاپی که بتوان یکی را از دیگری پیش‌بینی کرد ثبت نشده است."))
+    obs = VA.get("observations") or C.get("observations") or []
+    offs = [o for o in obs if o["kind"] == "official" and o.get("usd_per_pct")]
+    hits = [o for o in obs if o["kind"] == "limit_hit" and o.get("usd_per_pct")]
+    if offs:
+        lo_, hi_ = min(o["usd_per_pct"] for o in offs), max(o["usd_per_pct"] for o in offs)
+        val_items.append(("پایداری ضریب", f"ضریب تبدیل در {fa(len(offs))} اندازهٔ رسمی این پنجره از {usd2(lo_)} تا {usd2(hi_)} برای هر ۱ درصد بوده است"
+                          + (f" (اختلاف {fa((hi_ - lo_) / lo_ * 100, 1)} درصد)." if len(offs) > 1 else ".")))
+    for o in hits:
+        hb = T(o["at"])
+        txt = f"در لحظهٔ رسیدن به سقف ({jfull(hb)} ساعت {hm(hb)}) مصرف ثبت‌شدهٔ همین سیستم {usd2(o['usd_per_pct'])} برای هر ۱ درصد بود."
+        if rate and o["usd_per_pct"] < rate:
+            txt += (f" اگر نرخ واقعی در کل پنجره همان {usd2(rate)} بوده باشد، حدود {fa((1 - o['usd_per_pct'] / rate) * 100)} درصد از مصرف تا آن لحظه "
+                    "از سیستم‌های دیگر بوده است.")
+        val_items.append(("رسیدن به سقف", txt))
+    syss = VA.get("systems_included") or ([sysname] if sysname else [])
+    val_items.append(("پوشش", f"این گزارش فقط ثبت‌های سیستم {'، '.join(syss)} را دارد، ولی عدد رسمی مصرف همهٔ سیستم‌ها را با هم می‌شمارد. "
+                      "تا وقتی گزارش مرکزی آغاز به کار نکرده است، سهم این سیستم بیش از واقع دیده می‌شود."))
+    evs = D.get("limit_events") or []
+    if evs:
+        kinds = {"weekly": "سقف هفتگی", "session": "سقف ۵ ساعته (session)", "scoped": "سقف یک مدل", "other": "محدودیت دیگر"}
+        parts = []
+        for k, lab_ in kinds.items():
+            ks = [e for e in evs if e["kind"] == k]
+            if ks:
+                a0, a1 = T(ks[0]["at"]), T(ks[-1]["at"])
+                span_ = (f" تا {hm(a1)}" if a1.date() == a0.date() else f" تا {jfull(a1)}، {hm(a1)}") if a1 != a0 else ""
+                parts.append(f"{lab_} {fa(len(ks))} بار ({jfull(a0)}، {hm(a0)}{span_})")
+        val_items.append(("پیام‌های رسیدن به سقف", "Claude Code درخواست‌های ردشده را در لاگ ثبت می‌کند. در این پنجره: " + "؛ ".join(parts) + "."))
+    if VA.get("prices_source"):
+        val_items.append(("قیمت‌ها", f"قیمت‌های API از «{VA['prices_source']}» آمده است. اگر Anthropic قیمتی را تغییر دهد، با به‌روز کردن prices.json همهٔ تاریخچه دوباره وزن‌دهی می‌شود."))
+
+    METHOD.insert(2, ("هزینهٔ واقعی", "مبلغ اشتراک (از روی طرح حساب، که Claude Code در تنظیماتش نگه می‌دارد) به نسبت روزها میان هفته‌ها تقسیم می‌شود: "
+                      "سهم یک هفته = مبلغ ماهانه × ۱۲ ÷ ۵۲. هر ۱ درصد سقف یک‌صدم سهم هفته است؛ اگر در هفته‌ای بیش از یک سقف مصرف شود، سهم هفته به نسبت مصرف تقسیم می‌شود. "
+                      "اگر طرح در میانهٔ هفته عوض شود، هر روز با طرح همان روز حساب می‌شود."))
+    METHOD.insert(3, ("بازنشانی در میانهٔ پنجره", "اگر Claude Code پیام رسیدن به سقف هفتگی را ثبت کرده باشد و کار پیش از زمان بازنشانی دوباره ادامه یافته باشد، "
+                      "یا عدد رسمی در میانهٔ پنجره پایین بیاید، شمارنده از نو شروع شده است. در این حالت ضریب تبدیل فقط از مصرفِ پس از آن ساخته می‌شود."))
+    FILE_DESC.update({"system-summary.html": "خلاصهٔ سیستم بی‌نام پروژه‌ها، با نمودار؛ برای نشان دادن به دیگران",
+                      "system-summary.json": "دادهٔ خلاصهٔ سیستم؛ همان که به گزارش مرکزی فرستاده می‌شود",
+                      "claude-monthly-summary.html": "گزارش ماهانه با نمودار",
+                      "agents.csv": "یک ردیف برای هر اجرای زیرعامل: نوع، کار، مدل، مدت و مصرف"})
+    if files_in:
+        FILES = [(n, FILE_DESC[n]) for n in files_in if n in FILE_DESC] + [x for x in FILES if x[0].startswith("project-")]
+    if SYSV:
+        FILES = [(n, d) for n, d in FILES if n.startswith("system-")]
+        METHOD = [(k, v) for k, v in METHOD if k not in ("سهم زیرعامل",)]
+
+    RS = D.get("reset_split")
+    RS_AT = T(RS["at"]) if RS else None
+    RS_WHEN = f"{jfull(RS_AT)}، ساعت {hm(RS_AT)}" if RS else ""
+
+    g = locals()
+    return g
+
+
+def reset_lines(g):
+    """Q2 of docs/report-additions-design.md: one sentence per section on the part of it that came before a free mid-window reset."""
+    RS, rate = g.get("RS"), g.get("rate")
+    if not RS:
+        return {}
+    when = g["RS_WHEN"]
+    amt_ = (lambda c: f"{P(c / rate, 1)} سقف ({usd(c)} ارزش API)") if rate else (lambda c: f"{usd(c)} ارزش API")
+    out = {"share": (f"{PR(RS['share_before'])} مصرف این پنجره، یعنی {amt_(RS['cost_before_usd'])}، پیش از بازنشانی رایگان {when} بود و دیگر در سقف حساب نمی‌شود.")}
+    pb = RS.get("projects_before_usd") or {}
+    if pb and not g["SYSV"]:
+        out["projects"] = ("پیش از بازنشانی رایگان " + when + "، " + "، ".join(f"{k} {amt_(v)}" for k, v in pb.items() if v >= 0.01)
+                           + " مصرف کرده بودند. این بخش در سهم پروژه‌ها آمده است، ولی دیگر در سقف حساب نمی‌شود.")
+    else:
+        out["projects"] = out["share"]
+    out["days"] = f"ستون‌های کم‌رنگ پیش از بازنشانی رایگان {when} است. مصرف پیش از این لحظه، یعنی {amt_(RS['cost_before_usd'])}، دیگر در سقف حساب نمی‌شود."
+    out["hours"] = f"{PR(RS['share_before'])} مصرف این نمودار پیش از بازنشانی رایگان {when} بود."
+    out["sessions"] = f"مصرف نشست‌هایی که پیش از {when} کار کرده‌اند تا آن لحظه ({PR(RS['share_before'])} کل پنجره) پیش از بازنشانی رایگان است و دیگر در سقف حساب نمی‌شود."
+    return out
+
+
+# ================================================================= HTML
+def render_html(D):
+    """The report page, in topic tabs, the efficiency analysis included (2026-10-06)."""
+    page = render_monthly_html(D) if D.get("kind") in ("monthly", "period") else _report_page(D)
+    return tabify(page, D)
+
+
+def _report_page(D):
+    g = _make(D)
+    globals_ = g
+    ws, we, gen, W, O, O0, C, E = g["ws"], g["we"], g["gen"], g["W"], g["O"], g["O0"], g["C"], g["E"]
+    rate, HAS, ST, past, projects, top, models, days = g["rate"], g["HAS"], g["ST"], g["past"], g["projects"], g["top"], g["models"], g["days"]
+    tot, now_pct, burn, at_reset, hit, hours_left = g["tot"], g["now_pct"], g["burn"], g["at_reset"], g["hit"], g["hours_left"]
+    pc, cum, day_v, hours_v, hours_usd, peak3 = g["pc"], g["cum"], g["day_v"], g["hours_v"], g["hours_usd"], g["peak3"]
+    fetched, age_min, need, cost_total, TZ, fallback = g["fetched"], g["age_min"], g["need"], g["cost_total"], g["TZ"], g["fallback"]
+    change_text = g["change_text"]
+    ms = lambda t_: int(t_.replace(tzinfo=dt.timezone.utc).timestamp() * 1000)
+
+    # ---- chart data
+    day_json = []
+    for i, d in enumerate(days):
+        t0, t1 = T(d["from"]), T(d["to"])
+        by = [d["by_project_cost_usd"].get(p["name"], 0) / (rate or 1) for p in projects] if not g["SYSV"] else [day_v[i]]
+        day_json.append({"label": jdm(t0), "future": False, "v": day_v[i], "usd": d["cost_usd"],
+                         "partial": bool(g["partial_last"]) and i == len(days) - 1, "by": by,
+                         "pre": bool(g["RS_AT"]) and t1 <= g["RS_AT"]})
+    t0 = T(days[-1]["to"]) if days else ws
+    for k in range(7 - len(day_json)):
+        day_json.append({"label": jdm(t0 + dt.timedelta(days=k)), "future": True, "v": 0, "usd": 0, "partial": False, "by": []})
+    ticks = [{"ms": ms(ws + dt.timedelta(days=i)), "label": jdm(ws + dt.timedelta(days=i))} for i in range(8)]
+    line = [[ms(ws), 0]]
+    for i, d in enumerate(days):
+        line.append([ms(min(T(d["to"]), gen)), cum[i]])
+    if D.get("chart_line") and rate:
+        # the meter as the records see it, back to zero where it was reset mid-window
+        line = [[ms(T(tm)), v] for tm, v in D["chart_line"]]
+    chart = {"rate": rate, "start": ms(ws), "end": ms(we), "now": ms(gen), "line": line, "nowEst": now_pct, "atReset": at_reset,
+             "hit": ms(hit) if hit and ST in ("critical",) else None, "hitLabel": hm(hit) if hit else "", "ticks": ticks,
+             "days": day_json, "hours": hours_v, "hoursUsd": hours_usd,
+             "proj": ([{"name": p["name"], "c": pc[p["name"]]} for p in projects] if not g["SYSV"] else [{"name": "کل سیستم", "c": "bar"}]),
+             "peak": peak3, "state": ST,
+             "heat": [{"label": r["label"], "short": r["short"], "v": [None if v is None else round(v, 3) for v in r["v"]], "usd": r["usd"]}
+                      for r in g["heat"]],
+             "heatMax": max([v for r in g["heat"] for v in r["v"] if v] or [0]),
+             "resetAt": ms(g["RS_AT"]) if g["RS_AT"] else None, "resetLabel": f"{jdm(g['RS_AT'])}، {hm(g['RS_AT'])}" if g["RS_AT"] else ""}
+
+    # ---- tiles
+    def tile(label, value, sub, cls=""):
+        return f'<div class="tile {cls}"><div class="tl">{label}</div><div class="tv">{value}</div><div class="ts">{sub}</div></div>'
+    tiles = ""
+    if O:
+        if past:
+            tiles += tile("آخرین عدد رسمی این پنجره", P(O["percent"]), f"{jfull(fetched)}، ساعت {hm(fetched)}")
+        else:
+            fresh = "stale" if age_min > 180 else ("aging" if age_min > 30 else "")
+            tiles += tile("عدد رسمی کل حساب (همهٔ دستگاه‌ها)", P(O["percent"]), f"ساعت {hm(fetched)} | {dur(age_min)} پیش", fresh)
+    else:
+        tiles += tile("عدد رسمی کل حساب (همهٔ دستگاه‌ها)", "—", "برای این پنجره دریافت نشد", "stale")
+    if ST == "past":
+        if rate and now_pct is not None:
+            tiles += tile("برآورد مصرف کل پنجره", P(now_pct, 1), f"{usd(cost_total)} (معادل API) ÷ ضریب تبدیل" + ("، ضریب از پنجرهٔ دیگر" if fallback else ""))
+        else:
+            tiles += tile("ارزش معادل API", usd(cost_total), f"{fa(tot['responses'])} پاسخ، {fa(tot['sessions'])} نشست")
+        tiles += tile("پایان پنجره", f"{hm(we)}", f"{jfull(we)} | بازنشانی انجام شده")
+    elif ST != "none":
+        tiles += tile("برآورد اکنون", P(now_pct, 1), "عدد رسمی + مصرف ثبت‌شدهٔ پس از آن", "crit" if ST == "over" else "")
+        tiles += tile("پیش‌بینی در بازنشانی", P(at_reset, 1), f"ساعت {hm(we)} {jfull(we)}", "crit" if at_reset > 100 else "")
+        if ST == "critical":
+            gm = (we - hit).total_seconds() / 60
+            tiles += tile("رسیدن به ۱۰۰٪", hm(hit), f"{jfull(hit)} | حدود {dur(gm)} پیش از بازنشانی", "crit")
+        elif ST == "over":
+            tiles += tile("رسیدن به ۱۰۰٪", "رسیده است", "برآورد اکنون بالاتر از سقف است", "crit")
+        else:
+            tiles += tile("رسیدن به ۱۰۰٪", "تا بازنشانی نمی‌رسد", "با آهنگ فعلی")
+        tiles += tile("آهنگ مصرف", f"{fa(burn, 1)}٪ در روز", "میانگین ۲۴ ساعت گذشته" + (f" | حداکثر مجاز {fa(need, 1)}٪" if need and ST == "critical" else ""))
+    if ST != "past":
+        tiles += tile("زمان باقی‌مانده", f"{fa(hours_left, 1)} ساعت", f"تا بازنشانی، {jfull(we)} ساعت {hm(we)}")
+
+    # ---- projects
+    prows = ""
+    if not projects:
+        prows = '<p class="empty">در این پنجره هیچ پروژه‌ای مصرف ثبت نکرده است.</p>'
+    for p in projects:
+        c = pc[p["name"]]
+        rc = p.get("real_cost_usd")
+        sub_v = (f"{usd2(rc)} هزینهٔ واقعی" if rc is not None else f"{usd(p['cost_usd'])} ارزش API")
+        pv = (P(p["est_pct_points"], 1), sub_v) if rate and p.get("est_pct_points") is not None else (usd(p["cost_usd"]), "ارزش API")
+        tip = f"{p['name']}: {usd(p['cost_usd'])} ارزش API، {fa(p['sessions'])} نشست، {fa(p['responses'])} پاسخ، {tok(p['tokens']['total'])} توکن"
+        prows += f'''<div class="prow" data-tip="{esc(tip)}">
+ <div class="pn"><span class="dot {c}"></span><bdi class="lat">{esc(p["name"])}</bdi><span class="pm">{fa(p["sessions"])} نشست | {fa(p["responses"])} پاسخ</span></div>
+ <div class="pp" data-label="{esc(g["unit_col"])}"><b>{pv[0]}</b><span>{pv[1]}</span></div>
+ <div class="pb" data-label="سهم از هزینه"><div class="track"><i class="fill {c}" style="width:{max(p['cost_share'] * 100, 0.6):.2f}%"></i></div><em>{share(p["cost_share"])}</em></div>
+ <div class="pb" data-label="سهم از توکن"><div class="track"><i class="hatch {c}" style="width:{max(p['token_share'] * 100, 0.6):.2f}%"></i></div><em>{share(p["token_share"])}</em></div>
+ <div class="ps" data-label="سهم زیرعامل">{share(p["subagent_cost_share"])}</div>
+ <div class="pw" data-label="هفتهٔ قبل ← اکنون">{change_text(p)}</div>
+</div>'''
+    phead = ('<div class="phead"><span>پروژه</span><span>' + esc(g["unit_col"]) + '</span><span>سهم از هزینه</span><span>سهم از توکن</span><span>زیرعامل</span><span>هفتهٔ قبل ← اکنون</span></div>') if projects else ""
+    ptot = f'<p class="note">{esc(g["ptot_txt"])}</p>' if projects and g["ptot_txt"] else ""
+    RL = reset_lines(g)
+    if RL and projects:
+        ptot += f'<p class="note reset">{esc(RL["projects"])}</p>'
+
+    # ---- models, split by project (note 2 of the plan) and projects split by model (note 3)
+    mrows, mnote = models_by_project_html(models, projects, pc, rate, g["SYSV"])
+    pmsec = "" if g["SYSV"] else projects_by_model_html(projects, models, rate)
+
+    # ---- day and hour tables
+    drows = ""
+    for i, d in enumerate(days):
+        t0 = T(d["from"])
+        top_p = max(d["by_project_cost_usd"], key=d["by_project_cost_usd"].get) if d["by_project_cost_usd"] else "—"
+        drows += (f'<tr><td>{fa(i + 1)} | {jfull(t0)}{" (تا اکنون)" if i == len(days) - 1 and g["partial_last"] else ""}</td>'
+                  f'<td class="n">{P(day_v[i], 1) if rate else usd(d["cost_usd"])}</td><td class="n">{P(cum[i], 1) if rate else "—"}</td>'
+                  f'<td class="n">{usd(d["cost_usd"])}</td><td><bdi class="lat">{esc(top_p)}</bdi></td></tr>')
+    for k in range(len(days), 7):
+        t0 = (T(days[-1]["to"]) if days else ws) + dt.timedelta(days=k - len(days))
+        drows += f'<tr><td>{fa(k + 1)} | {jfull(t0)}</td><td colspan="4">هنوز نرسیده</td></tr>'
+    hrows = "".join(f'<tr><td class="n">{hlab(i)}:۰۰</td><td class="n">{P(h / rate, 1) if rate else "—"}</td><td class="n">{usd(h)}</td></tr>' for i, h in enumerate(hours_usd))
+
+    # ---- sessions
+    srows = ""
+    for i, s in enumerate(top):
+        f0, l0 = T(s["first_activity"]), T(s["last_activity"])
+        v = (P(s["est_pct_points"], 1), usd(s["cost_usd"])) if rate and s.get("est_pct_points") is not None else (usd(s["cost_usd"]), "")
+        title = s.get("title") or "بدون عنوان"
+        srows += f'''<div class="srow" data-tip="شناسهٔ کامل: {esc(s['session_id'])}">
+ <div class="sk"><span class="rk">{fa(i + 1)}</span><span class="dot {pc.get(s["project"], "so")}"></span><div class="sx"><bdi class="st" dir="auto">{esc(title)}</bdi><bdi class="lat sp">{esc(s["project"])}</bdi></div></div>
+ <div class="sv" data-label="{esc(g["unit_col"])}"><b>{v[0]}</b><span>{v[1]}</span></div>
+ <div class="sd" data-label="بازهٔ فعالیت">{jdm(f0)} {hm(f0)} ← {jdm(l0)} {hm(l0)}</div>
+ <div class="sr" data-label="پاسخ‌ها">{fa(s["responses"])}</div>
+ <div class="sa" data-label="سهم زیرعامل">{share(s["subagent_cost_share"])}</div>
+ <code class="sid" dir="ltr">{esc(s["session_id"].split("-")[0])}</code></div>'''
+
+    method = "".join(f"<li><b>{esc(k)}.</b> {esc(v)}</li>" for k, v in g["METHOD"])
+    files = "".join(f'<tr><td><a class="lat" dir="ltr" href="{esc(quote(n))}">{esc(n)}</a></td><td>{esc(d)}</td></tr>' for n, d in g["FILES"])
+    t = g["t"]
+    unk = "، ".join(f"<span class='lat'>{esc(k)}</span> ({fa(v)} مورد، هزینهٔ صفر)" for k, v in g["unknown"].items()) or "ندارد"
+    techh = f'''<dl>
+<dt>توکن‌ها (دقیق)</dt><dd>ورودی {fa(t["input"])} | خروجی {fa(t["output"])} | نوشتن در حافظهٔ نهان (۵ دقیقه) {fa(t["cache_write_5m"])} | نوشتن در حافظهٔ نهان (۱ ساعت) {fa(t["cache_write_1h"])} | خواندن از حافظهٔ نهان {fa(t["cache_read"])} | جمع {fa(t["total"])}</dd>
+<dt>شمار</dt><dd>{fa(tot["responses"])} پاسخ API | {fa(tot["sessions"])} نشست | {fa(tot["projects"])} پروژه</dd>
+<dt>پنجره</dt><dd><bdi class="lat">{esc(W["start"])}</bdi> تا <bdi class="lat">{esc(W["end"])}</bdi> ({esc(TZ)}) | منبع: <span class="lat">{esc(W.get("source", ""))}</span></dd>
+<dt>تهیهٔ گزارش</dt><dd><bdi class="lat">{esc(D["generated_at"])}</bdi>{(' | عدد رسمی: <bdi class="lat">' + esc(O["fetched_at"]) + "</bdi>") if O else ""}</dd>'''
+    if g["ledger"]:
+        techh += f"\n<dt>دفترچهٔ ثبت</dt><dd>{esc(g['ledger'])}" + (f" | {esc(g['scan'])}" if g["scan"] else "") + "</dd>"
+    if g["prices_src"]:
+        techh += f"\n<dt>قیمت‌ها</dt><dd><span class=\"lat\">{esc(g['prices_src'])}</span></dd>"
+    for k, v in g["extra_lines"]:
+        techh += f"\n<dt>{esc(k)}</dt><dd><span class=\"lat\">{esc(v)}</span></dd>"
+    techh += f"\n<dt>مدل ناشناخته</dt><dd>{unk}</dd>\n</dl>"
+
+    head_sub = (f'پنجرهٔ هفتگی سقف Claude | تهیه‌شده {jfull(gen)}، ساعت {hm(gen)}')
+    dayl = ((f"درصد از سقف هفتگی در هر روز. " if HAS else "ارزش معادل API (به دلار) در هر روز. ")
+            + f"هر ستون از ساعت بازنشانی ({hm(ws)}) تا همان ساعت روز بعد است و به تفکیک پروژه رنگ شده.")
+    hourl = (f"درصد از سقف هفتگی" if HAS else "ارزش معادل API (به دلار)") + f"، جمع {g['wk']} در هر ساعت از شبانه‌روز ({TZ})."
+    pbars = ("در هر پروژه، نوار پر سهم از هزینه و نوار هاشورخورده سهم از توکن را نشان می‌دهد. سهم هزینه معیار است، چون بیشتر توکن‌ها خواندن ارزان از حافظهٔ نهان است."
+             if projects else "")
+
+    page = TEMPLATE
+    keep = {"models": bool(models), "days": g["has_proj"], "hours": g["has_proj"] and sum(hours_usd) > 0, "sessions": bool(top),
+            "projects": not g["SYSV"], "files": not D.get("served")}
+    for sid, k in keep.items():
+        page = re.sub(rf"@@IF_{sid}@@(.*?)@@/IF@@", (lambda m: m.group(1)) if k else (lambda m: ""), page, flags=re.S)
+    cj = json.dumps(chart, ensure_ascii=False).replace("</", "<\\/")
+    rep = {"@@DATA@@": cj, "@@HEADSUB@@": head_sub, "@@WBAR@@": window_bar(ws, we, gen, "پنجره", "مانده تا بازنشانی", TZ), "@@ST@@": g["vclass"], "@@VICON@@": ICON, "@@VLABEL@@": g["vlabel"],
+           "@@VT@@": esc(g["VT"]), "@@VB@@": esc(g["VB"]), "@@TILES@@": tiles, "@@CALIB@@": esc(g["calib"]),
+           "@@PHEAD@@": phead, "@@PROJECTS@@": prows, "@@PTOT@@": ptot, "@@PREV@@": esc(g["prevline"]), "@@PBARS@@": esc(pbars), "@@MODELS@@": mrows,
+           "@@MODELNOTE@@": mnote, "@@DAYROWS@@": drows, "@@HOURROWS@@": hrows, "@@SESS@@": srows, "@@SESSNOTE@@": esc(g["sess_label"]),
+           "@@METHOD@@": method, "@@FILES@@": files, "@@TECH@@": techh, "@@PEAKTXT@@": esc(g["peak_txt"]),
+           "@@DAYLEDE@@": esc(dayl), "@@HOURLEDE@@": esc(hourl), "@@COLU@@": esc(g["unit_col"]),
+           "@@TITLE@@": esc(g["TITLE"]), "@@OLDBOX@@": oldbox_html(g["OLD"], rate),
+           "@@RESETNOTE@@": f'<p class="note reset">{esc(g["reset_txt"])}</p>' if g["reset_txt"] else "",
+           "@@COSTSEC@@": cost_section_html(g, past), "@@VALIDSEC@@": validity_html(g),
+           "@@HEATLEDE@@": esc(heat_lede(g)), "@@HEATROWS@@": heat_table_html(g),
+           "@@PROJMODELSEC@@": pmsec, "@@TOKENSEC@@": tokens_html(g["TB"], rate, pc, projects, models, g["SYSV"])}
+    if RL:
+        rep["@@DAYLEDE@@"] += " " + esc(RL["days"])
+        rep["@@HOURLEDE@@"] += " " + esc(RL["hours"])
+        rep["@@SESSNOTE@@"] += " " + esc(RL["sessions"])
+        rep["@@MODELNOTE@@"] += " " + esc(RL["share"])
+    rep["@@WBAR@@"] = window_bar(ws, we, gen, "پنجره", "مانده تا بازنشانی", TZ, reset=g["RS_AT"])
+    rep["@@OLDBOX@@"] = problems_box_html(D, rate)
+    rep["@@XLINKS@@"] = xlinks_html(D, "report")
+    rep["@@EFFCSS@@"] = EFF_CSS
+    rep["@@COPYJS@@"] = COPY_JS
+    for k, v in rep.items():
+        page = page.replace(k, v)
+    return page
+
+
+# ---------------------------------------------------------------- HTML pieces shared by the weekly and the monthly page
+def oldbox_html(OLD, rate):
+    if not OLD:
+        return ""
+    tot = sum(o.get("saving_pct_points") or 0 for o in OLD)
+    head = (f"با مدل‌های تازه‌تر، همین کار حدود {fa(tot)} درصد سقف هفتگی کمتر مصرف می‌کرد" if tot >= 1
+            else "بخشی از کار با مدلی انجام شده که نسخهٔ تازه‌ترش موجود است")
+    items = "".join(f"<li>{esc(old_text(o))}</li>" for o in OLD)
+    return (f'<div class="callout" role="note"><p class="vl">مدل قدیمی</p><h2>{esc(head)}</h2><ul>{items}</ul>'
+            f'<p class="note">{esc(OLD_NOTE)}</p></div>')
+
+
+def cost_section_html(g, past):
+    SB, lines = g["SB"], g["sub_lines"]
+    out = f'<section id="cost"><h2>هزینهٔ واقعی</h2><p class="lede">{esc(lines[0])}</p>'
+    if g["sub_ok"]:
+        cap, used, per = SB["capacity_pct"], SB["used_pct"], SB["per_pct_usd"]
+
+        def tile(label, value, sub):
+            return f'<div class="tile"><div class="tl">{label}</div><div class="tv">{value}</div><div class="ts">{sub}</div></div>'
+        wk = "پنجره" if past else "هفته"
+        tl = tile(f"هزینهٔ واقعی این {wk}", usd2(SB["period_cost_usd"]), "سهم این بازه از اشتراک")
+        tl += tile("مصرف‌شده", usd2(min(used, cap) * per if used <= cap else SB["period_cost_usd"]), f"{fa(used, 1)}٪ از سقف هفتگی")
+        tl += tile("مصرف‌نشده", usd2(SB["unused_usd"] or 0), f"{fa(SB['unused_pct'] or 0, 1)}٪ از سقف هفتگی")
+        if SB.get("value_multiple"):
+            tl += tile("ارزش معادل API", usd(SB["api_value_usd"]), f"{fa(SB['value_multiple'])} برابر هزینهٔ واقعی")
+        out += f'<div class="tiles">{tl}</div>'
+    if len(lines) > 1:
+        out += f'<p class="note">{esc(" ".join(lines[1:]))}</p>'
+    return out + "</section>"
+
+
+def validity_html(g):
+    items = "".join(f"<li><b>{esc(k)}.</b> {esc(v)}</li>" for k, v in g["val_items"])
+    rows = ""
+    for b in g["bt"]:
+        a0, b0 = T(b["from"]), T(b["to"])
+        if "error_pts" in b:
+            rows += (f'<tr><td>{jdm(a0)} {hm(a0)} ← {jdm(b0)} {hm(b0)}</td><td class="n">{P(b["start_percent"])}</td>'
+                     f'<td class="n">{P(b["predicted"], 1)}</td><td class="n">{P(b["actual"])}</td><td class="n">{fa(b["error_pts"], 2)}</td></tr>')
+        else:
+            rows += (f'<tr><td>{jdm(a0)} {hm(a0)} ← {jdm(b0)} {hm(b0)}</td><td class="n">{P(b["start_percent"])}</td>'
+                     f'<td colspan="3">{"بازنشانی میان دو اندازه؛ مقایسه نشد" if b.get("skipped") == "reset" else "ضریب نداشت"}</td></tr>')
+    tbl = (f'<details><summary>جدول آزمون پسین</summary><div class="inner"><table><thead><tr><th>بازه</th><th>عدد رسمی آغاز</th>'
+           f'<th>پیش‌بینی گزارش</th><th>عدد رسمی پایان</th><th>خطا (واحد درصد)</th></tr></thead><tbody>{rows}</tbody></table></div></details>') if rows else ""
+    return (f'<section id="validity"><h2>اعتبار این گزارش</h2><p class="lede">این بخش می‌سنجد عددهای گزارش چقدر با محاسبهٔ خود Claude می‌خوانند.</p>'
+            f'<ul class="method">{items}</ul>{tbl}</section>')
+
+
+def _row(name_html, bar, value_html, tip=""):
+    t = f' data-tip="{esc(tip)}"' if tip else ""
+    return f'<div class="mrow"{t}>{name_html}<div class="mb">{bar}</div><span class="mv">{value_html}</span></div>'
+
+
+def _val(cost, pts, share_):
+    if pts is not None:
+        return f"<b>{P(pts, 1)}</b> <small>{share(share_)} | {usd(cost)}</small>"
+    return f"<b>{share(share_)}</b> <small>{usd(cost)}</small>"
+
+
+def model_pts(m, rate):
+    if m.get("pct_points") is not None:
+        return m["pct_points"]
+    return m["cost_usd"] / rate if rate else None
+
+
+def models_by_project_html(models, projects, pc, rate, sysv):
+    if not models:
+        return "", ""
+    mx = max(m["cost_usd"] for m in models) or 1
+    rows = ""
+    for m in models:
+        split = m.get("projects_cost_usd") or {}
+        if sysv or not split:
+            segs = [("bar", m["cost_usd"], f"{m['model']}: {usd(m['cost_usd'])}")]
+        else:
+            segs = [(pc.get(n, "so"), c, f"{n} · {m['model']}: {usd(c)}" + (f" ({P(c / rate, 1)})" if rate else "")) for n, c in split.items()]
+        badge = ' <span class="badge">قدیمی</span>' if m.get("superseded_by") else ""
+        name = f'<span class="mn"><bdi class="lat">{esc(m["model"])}</bdi>{badge}</span>'
+        rows += _row(name, hbar(segs, m["cost_usd"] / mx * 100), _val(m["cost_usd"], model_pts(m, rate), m["cost_share"]),
+                     f"{m['model']}: {fa(m['responses'])} پاسخ")
+    lg = "" if sysv else legend_html([(pc[p["name"]], f'<bdi class="lat">{esc(p["name"])}</bdi>') for p in projects if pc.get(p["name"]) != "so"]
+                                     + ([("so", "سایر پروژه‌ها")] if any(pc.get(p["name"]) == "so" for p in projects) else []))
+    note = (f"{fa(len(models))} مدل مصرف داشته‌اند. طول هر نوار مصرف آن مدل است"
+            + ("" if sysv else " و رنگ‌ها سهم هر پروژه از آن را نشان می‌دهند") + ". برچسب «قدیمی» یعنی نسخهٔ تازه‌تری از همان مدل موجود است.")
+    return lg + rows, esc(note)
+
+
+def projects_by_model_html(projects, models, rate, title="مدل‌های هر پروژه"):
+    if not projects or not models:
+        return ""
+    old = {m["model"]: bool(m.get("superseded_by")) for m in models}
+    mx = max(p["cost_usd"] for p in projects) or 1
+    rows = ""
+    for p in projects:
+        segs = [(mcls(k, old.get(k)), v, f"{p['name']} · {k}: {usd(v)}" + (f" ({P(v / rate, 1)})" if rate else ""))
+                for k, v in (p.get("models_cost_usd") or {}).items()]
+        name = f'<span class="mn"><bdi class="lat">{esc(p["name"])}</bdi></span>'
+        rows += _row(name, hbar(segs, p["cost_usd"] / mx * 100), _val(p["cost_usd"], p.get("est_pct_points"), p["cost_share"]))
+    lg = legend_html([(mcls(m["model"], old.get(m["model"])), f'<bdi class="lat">{esc(m["model"])}</bdi>') for m in models])
+    lede = ("طول هر نوار مصرف آن پروژه است و رنگ‌ها سهم هر مدل از آن را نشان می‌دهند. رنگ هر مدل از خانوادهٔ آن می‌آید "
+            "(Opus بنفش، Sonnet سبز، Fable صورتی، بقیه خاکستری) و نسخهٔ قدیمی‌تر همان خانواده هاشورخورده است.")
+    return f'<section id="projmodels"><h2>{title}</h2><p class="lede">{esc(lede)}</p>{lg}{rows}</section>'
+
+
+def tokens_html(TB, rate, pc, projects, models, sysv):
+    if not TB or not TB.get("by_type"):
+        return ""
+    lines = token_lines(TB, rate)
+    trs = ""
+    for r in TB["by_type"]:
+        trs += (f'<tr><td>{TT_LABEL[r["type"]]}</td><td class="n">{tok(r["tokens"])}</td><td class="n">{share(r["token_share"])}</td>'
+                f'<td class="n">{usd(r["cost_usd"])}</td><td class="n">{share(r["cost_share"])}</td>'
+                f'<td class="n">{P(r["pct_points"], 1) if r.get("pct_points") is not None else "—"}</td></tr>')
+    table = (f'<table class="tt"><thead><tr><th>نوع توکن</th><th>توکن خام</th><th>سهم از توکن‌ها</th><th>ارزش معادل API</th>'
+             f'<th>سهم از مصرف وزن‌دار</th><th>از سقف هفتگی</th></tr></thead><tbody>{trs}</tbody></table>')
+    lg = legend_html([(c, n) for c, n, _ in TG])
+
+    def block(title, items):
+        if not items:
+            return ""
+        mx = max(sum(v["cost_usd"].values()) for _, v in items) or 1
+        rows = ""
+        for name, v in items:
+            gs = tb_groups(v["cost_usd"])
+            tot = sum(x for _, _, x in gs)
+            segs = [(c, x, f"{name} · {n}: {PR(x / tot) if tot else '۰٪'} ({usd(x)})") for c, n, x in gs]
+            rd = v["tokens"].get("cache_read", 0)
+            ttot = sum(v["tokens"].values())
+            rows += _row(f'<span class="mn"><bdi class="lat">{esc(name)}</bdi></span>', hbar(segs, tot / mx * 100),
+                         f"<b>{PR(gs[0][2] / tot) if tot else '—'}</b> <small>از خواندن | {PR(rd / ttot) if ttot else '—'} توکن‌ها</small>")
+        return f"<h3>{title}</h3>{rows}"
+    byp = [] if sysv else [x for x in (TB.get("by_project") or {}).items() if sum(x[1]["tokens"].values())]
+    bym = [x for x in (TB.get("by_model") or {}).items() if sum(x[1]["tokens"].values())]
+    return (f'<section id="tokens"><h2>توکن‌ها و حافظهٔ نهان</h2><p class="lede">{esc(" ".join(lines))}</p>'
+            f'<div class="inner">{table}</div>{lg}{block("به تفکیک پروژه", byp)}{block("به تفکیک مدل", bym)}'
+            f'<p class="note">ستون سمت چپ هر ردیف سهم خواندن از حافظهٔ نهان را در مصرف وزن‌دار آن ردیف نشان می‌دهد، و کنارش سهم همین نوع از توکن‌های خام. '
+            f'تفاوت این دو عدد نشان می‌دهد چرا شمار توکن معیار خوبی برای مصرف نیست.</p></section>')
+
+
+# ================================================================= Markdown pieces shared by the weekly and the monthly note
+def heat_lede(g):
+    pk = heat_peak(g["heat"])
+    t = ("هر خانه یک ساعت از یک روز است و هرچه پررنگ‌تر باشد، مصرف آن ساعت بیشتر بوده است. "
+         "خانه‌ای که رنگ ندارد بیرون از این پنجره است یا هنوز نرسیده است.")
+    if pk:
+        r, h, v = pk
+        t += f" پرمصرف‌ترین ساعت {r['label']}، ساعت {hlab(h)} تا {hlab(h + 1)} بود: {P(v, 1) if g['rate'] else usd(v)}."
+    return t
+
+
+def heat_table_html(g):
+    rows = ""
+    for r in g["heat"]:
+        cells = "".join(f"<td>{'' if v is None else (fa(v, 1) if v else '۰')}</td>" for v in r["v"])
+        rows += f"<tr><th>{esc(r['label'])}</th>{cells}<td>{fa(r['total'], 1)}</td></tr>"
+    return rows
+
+
+def _tzlabel():
+    off = int(dt.datetime.now().astimezone().utcoffset().total_seconds() // 60)
+    if off in (210, 270):
+        return "به وقت تهران"
+    sign = "+" if off >= 0 else "−"
+    return f"به وقت محلی این رایانه (UTC{sign}{('%02d' % (abs(off) // 60)).translate(FA)}:{('%02d' % (abs(off) % 60)).translate(FA)})"
+
+
+def _mweeks_rows(D):
+    lab = {"measured": "اندازهٔ رسمی همان هفته", "limit_hit": "لحظهٔ رسیدن به سقف در همان هفته", "borrowed": "از هفتهٔ دیگر (تقریبی)", None: "ندارد"}
+    rows = []
+    for w in D.get("weeks") or []:
+        a, b = T(w["start"]), T(w["end"])
+        oa, ob = T(w["overlap_from"]), T(w["overlap_to"])
+        part = "" if (oa.date() == a.date() and ob.date() == b.date()) else f" (در این دوره: {jdm(oa)} تا {jdm(ob)})"
+        rows.append((f"{jdm(a)} تا {jdm(b)}{part}", P(w["pct_points"], 1) if w.get("pct_points") is not None else "—", usd(w["cost_usd"]),
+                     usd2(w["usd_per_pct"]) if w.get("usd_per_pct") else "—", lab.get(w.get("calibration"), "—"),
+                     f"{fa(w['resets'])} بار" if w.get("resets") else "—"))
+    return rows
+
+
+PTYPE = {"billing": ("ماه اشتراک", "گزارش ماهانهٔ مصرف Claude Code"),
+         "shamsi_week": ("هفتهٔ شمسی", "گزارش هفتهٔ شمسی مصرف Claude Code"),
+         "shamsi_month": ("ماه شمسی", "گزارش ماه شمسی مصرف Claude Code"),
+         "custom": ("بازهٔ دلخواه", "گزارش مصرف Claude Code در بازهٔ دلخواه")}
+
+
+def jmonth_name(t):
+    jy, jm, _ = g2j(t.year, t.month, t.day)
+    return f"{JM[jm - 1]} {fa(jy, 0, False)}"
+
+
+def _mmake(D):
+    Pd, SB, tot = D["period"], D.get("subscription") or {}, D["totals"]
+    ps, pe, gen = T(Pd["start"]), T(Pd["end"]), T(D["generated_at"])
+    ptype = Pd.get("type", "billing")
+    plabel, ptitle = PTYPE.get(ptype, PTYPE["custom"])
+    SYSV = D.get("view") == "system"
+    sysname = (D.get("system") or {}).get("name") or ""
+    TITLE = (f"خلاصهٔ {plabel} مصرف Claude Code در سیستم {sysname}" if SYSV else ptitle)
+    if ptype == "shamsi_month":
+        TITLE += f": {jmonth_name(ps)}"
+    TZ = _tzlabel()
+    partial = Pd.get("partial")
+    weeks_eq = D.get("equivalent_full_weeks")
+    cap = SB.get("capacity_pct") or Pd["days_total"] / 7 * 100
+    projects = sorted(D.get("projects") or [], key=lambda p: -p["cost_usd"])
+    models = [m for m in (D.get("models") or []) if m["cost_usd"] > 0]
+    pc = {}
+    for i, p in enumerate(projects):
+        ci = p.get("color_index")
+        idx = ci if ci is not None else i
+        pc[p["name"]] = f"s{idx + 1}" if idx < 4 else "so"
+    last_day = pe - dt.timedelta(days=1)
+    if ptype == "billing":
+        span = f"دورهٔ اشتراک از {jfullyear(ps)}، {hm(ps)} تا {jfullyear(pe)}، {hm(pe)} ({TZ})"
+    else:
+        span = f"از {jfullyear(ps)} تا پایان {jfullyear(last_day)} ({TZ})"
+    head_sub = (f'{esc(plabel)} | تهیه‌شده {jfull(gen)}، ساعت {hm(gen)}')
+    wbar = window_bar(ps, pe, gen, "دوره" if ptype == "billing" else "بازه", "مانده تا پایان دوره" if ptype == "billing" else "مانده تا پایان بازه",
+                      TZ, day_end=ptype != "billing")
+    if weeks_eq is not None:
+        VT = (f"در این {plabel} تا اکنون معادل {fa(weeks_eq, 2)} هفتهٔ پر از سقف مصرف شده است" if partial
+              else f"در این {plabel} معادل {fa(weeks_eq, 2)} هفتهٔ پر از سقف مصرف شد")
+    else:
+        VT = f"ارزش معادل API مصرف این {plabel} {usd(tot['cost_usd'])} است"
+    vb = [f"ظرفیت کل این بازه {fa(cap / 100, 2)} هفتهٔ پر است ({fa(Pd['days_total'])} روز)."]
+    if partial:
+        vb.append(f"بازه هنوز تمام نشده است و {fa(Pd['days_elapsed'], 1)} روز از آن گذشته است.")
+    plans = SB.get("plans") or []
+    plan_txt = "؛ ".join(f"طرح {p['name']}" + (f"، {usd(p['monthly_usd'])} در ماه" if p.get("monthly_usd") else "") for p in plans)
+    if SB.get("period_cost_usd") is not None:
+        vb.append(f"هزینهٔ واقعی این بازه {usd2(SB['period_cost_usd'])} است ({plan_txt}). ارزش معادل API همین مصرف {usd(SB['api_value_usd'])} است، "
+                  f"یعنی {fa(SB['value_multiple'] or 0)} برابر هزینهٔ واقعی.")
+    if weeks_eq is None:
+        vb.append("برای بخشی از هفته‌ها ضریب تبدیلی در دسترس نبود، پس درصد سقف محاسبه نشد.")
+    PP = D.get("previous_period")
+    prev_txt = ""
+    if PP:
+        pa, pb = T(PP["start"]), T(PP["end"])
+        pspan = f"{jdm(pa)} تا {jdm(pb - dt.timedelta(days=1))}" if ptype != "billing" else f"{jdm(pa)} تا {jdm(pb)}"
+        if PP.get("pct_points") is not None and tot.get("pct_points") is not None:
+            prev_txt = f"در {plabel} قبل ({pspan}) {P(PP['pct_points'], 1)} از سقف هفتگی مصرف شده بود ({usd(PP['cost_usd'])})."
+        else:
+            prev_txt = f"ارزش معادل API {plabel} قبل ({pspan}) {usd(PP['cost_usd'])} بود."
+    notes = []
+    if Pd.get("anchor") == "calendar":
+        notes.append("تاریخ آغاز اشتراک هنوز ثبت نشده است، پس ماه تقویمی میلادی به کار رفت.")
+    if any(w.get("calibration") == "borrowed" for w in D.get("weeks") or []):
+        notes.append("برای هفته‌هایی که عدد رسمی ثبت نشده است (ثبت از ۱۳ مهر ۱۴۰۵ آغاز شد)، ضریب از نزدیک‌ترین اندازهٔ رسمی گرفته شده و درصد آن‌ها تقریبی است.")
+    if SB.get("plan_assumed_before_first_seen"):
+        notes.append("طرح اشتراک برای بخشی از این بازه ثبت نشده بود و همان طرحی فرض شده که نخستین بار دیده شد.")
+    lf = Pd.get("ledger_first")
+    if lf and T(lf) > ps:
+        notes.append(f"بایگانی از {jfullyear(T(lf))} داده دارد؛ روزهای پیش از آن در این گزارش خالی‌اند.")
+    first_kind = {
+        "billing": ("دورهٔ اشتراک", "هر ماه از روز و ساعت آغاز اشتراک تا همان روز و ساعت ماه بعد شمرده می‌شود، چون مبلغ اشتراک برای همین دوره پرداخت می‌شود."),
+        "shamsi_week": ("هفتهٔ شمسی", f"از شنبه ساعت ۰۰:۰۰ تا پایان جمعه، {TZ}."),
+        "shamsi_month": ("ماه شمسی", f"از روز اول ماه ساعت ۰۰:۰۰ تا پایان روز آخر همان ماه، {TZ}."),
+        "custom": ("بازهٔ دلخواه", f"از ساعت ۰۰:۰۰ روز اول تا پایان روز آخر، {TZ}."),
+    }[ptype if ptype in PTYPE else "custom"]
+    METHOD = [
+        first_kind,
+        ("درصد سقف در این بازه", "هر پاسخ با ضریب تبدیل هفتهٔ خودش به درصد سقف هفتگی تبدیل می‌شود و درصدها جمع می‌شوند؛ پس ۱۰۰ درصد یعنی مصرف یک هفتهٔ پر. "
+                                 "ظرفیت بازه شمار روزهای آن تقسیم بر ۷ است."),
+        ("هزینهٔ واقعی", ("مبلغ ماهانهٔ طرح به نسبت روزهایی که هر طرح فعال بوده است میان دوره تقسیم می‌شود. " if ptype == "billing" else
+                          "سهم هر روز از اشتراک برابر مبلغ ماهانه × ۱۲ ÷ ۳۶۵ است و سهم بازه جمع روزهای آن است. ")
+                         + "هر ۱ درصد سقف برابر هزینهٔ بازه تقسیم بر ظرفیت آن است؛ اگر بیش از ظرفیت مصرف شده باشد، هزینه به نسبت مصرف تقسیم می‌شود."),
+        ("ارزش معادل API", "قیمت همین توکن‌ها اگر از API خریده می‌شد. پرداخت واقعی نیست و فقط وزن نسبی مصرف را می‌سنجد."),
+        ("دستگاه‌های دیگر", "این گزارش فقط ثبت‌های همین سیستم را دارد."),
+    ]
+    return locals()
+
+
+def _days_html(D, g, unit_pct):
+    """Stacked day columns, oldest on the left; above 62 days the columns become 7-day blocks."""
+    days = D.get("days") or []
+    pc = g["pc"]
+    if len(days) > 62:
+        blocks = []
+        for i in range(0, len(days), 7):
+            ch = days[i:i + 7]
+            by = collections.Counter()
+            for d in ch:
+                by.update(d["by_project_cost_usd"])
+            blocks.append({"date": ch[0]["date"], "to": ch[-1]["date"], "future": all(d["future"] for d in ch),
+                           "cost_usd": sum(d["cost_usd"] for d in ch),
+                           "pct_points": sum(d["pct_points"] or 0 for d in ch) if unit_pct else None, "by_project_cost_usd": dict(by)})
+        days, step, kind = blocks, 2, "هر ستون ۷ روز است"
+    else:
+        step = 1 if len(days) <= 10 else 5
+        kind = "هر ستون یک روز تقویمی است"
+    vals = [(d["pct_points"] if unit_pct and d.get("pct_points") is not None else d["cost_usd"]) for d in days]
+    mx = max(vals + [0.0001])
+    cols = ""
+    for i, d in enumerate(days):
+        t0 = T(d["date"] + " 00:00")
+        lab = jdm(t0) if "to" not in d else f"{jdm(t0)} تا {jdm(T(d['to'] + ' 00:00'))}"
+        short = jdm(t0) if step == 1 or "to" in d else jdm(t0)
+        show = short if i % step == 0 else ""
+        if d["future"]:
+            cols += f'<div class="dcol fut" data-tip="{esc(lab)}: هنوز نرسیده"><span class="dl">{show}</span></div>'
+            continue
+        v = vals[i]
+        ratio = (v / d["cost_usd"]) if d["cost_usd"] else 0
+        segs = ([(pc.get(n, "so"), c) for n, c in sorted(d["by_project_cost_usd"].items(), key=lambda kv: -kv[1])] if not g["SYSV"] else [("bar", d["cost_usd"])])
+        inner = "".join(f'<i class="{c}" style="height:{c_ * ratio / mx * 100:.2f}%"></i>' for c, c_ in segs if c_ > 0)
+        tip = f"{lab}: " + (P(v, 1) if unit_pct else usd(v)) + f" ({usd(d['cost_usd'])})"
+        cols += f'<div class="dcol" data-tip="{esc(tip)}"><div class="dst">{inner}</div><span class="dl">{show}</span></div>'
+    return (f'<section id="days"><h2>مصرف روزانه</h2><p class="lede">{"درصد از سقف هفتگی" if unit_pct else "ارزش معادل API"}؛ {kind} '
+            f'(از نیمه‌شب تا نیمه‌شب، {g["TZ"]})' + ("، به تفکیک پروژه." if not g["SYSV"] else ".") + f'</p><div class="dchart">{cols}</div></section>')
+
+
+def _hours_html(D, g, unit_pct):
+    hv = D.get("hours_values") if unit_pct else D.get("hours_cost_usd")
+    if not hv or sum(hv) <= 0:
+        return ""
+    U = (lambda v: P(v, 1)) if unit_pct else usd
+    tot_ = sum(hv)
+    peak = sorted(range(24), key=lambda i: -hv[i])[:3]
+    mx = max(hv)
+    cols = ""
+    for i, v in enumerate(hv):
+        cls = "fi" if i in peak else "bar"
+        cols += (f'<div class="dcol" data-tip="ساعت {hlab(i)}: {U(v)}"><div class="dst"><i class="{cls}" style="height:{v / mx * 100:.2f}%"></i></div>'
+                 f'<span class="dl">{hlab(i) if i % 3 == 0 else ""}</span></div>')
+    peak_txt = "، ".join(hlab(i) for i in sorted(peak))
+    lede = (f"{'درصد از سقف هفتگی' if unit_pct else 'ارزش معادل API'}، جمع همهٔ روزهای بازه در هر ساعت ({g['TZ']}). "
+            f"بیشترین مصرف در ساعت‌های {peak_txt} بوده است ({PR(sum(hv[i] for i in peak) / tot_)} از کل).")
+    # heatmap: one row per day, or per weekday above 62 days
+    rows = D.get("day_hour_values") or []
+    long_ = len(rows) > 62
+    if long_:
+        agg = {k: [0.0] * 24 for k in range(7)}
+        for r in rows:
+            wd = (T(r["date"] + " 00:00").weekday() + 2) % 7  # Saturday first
+            for h, v in enumerate(r["hours"]):
+                agg[wd][h] += v
+        names = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنج‌شنبه", "جمعه"]
+        hrows = [(names[k], names[k], agg[k]) for k in range(7)]
+    else:
+        hrows = [(jfull(T(r["date"] + " 00:00")), jdm(T(r["date"] + " 00:00")), r["hours"]) for r in rows]
+    hm_ = max([v for _, _, hs in hrows for v in hs] + [0])
+    unit_h = unit_pct and D.get("day_hour_unit") == "pct_points"
+    UH = (lambda v: P(v, 2 if v < 1 else 1)) if unit_h else usd
+    cells = '<span></span>' + "".join(f'<span class="hh">{hlab(i) if i % 3 == 0 else ""}</span>' for i in range(24))
+    best = None
+    for lab, short_, hs in hrows:
+        cells += f'<span class="hl"><b class="lw">{esc(lab)}</b><b class="ln">{esc(short_)}</b></span>'
+        for h, v in enumerate(hs):
+            lv = heat_level(v, hm_)
+            if best is None or v > best[2]:
+                best = (lab, h, v)
+            tip = f"{lab}، ساعت {hlab(h)} تا {hlab(h + 1)}: " + (UH(v) if v > 0 else "بی‌مصرف")
+            cells += f'<i class="hc h{lv}" data-tip="{esc(tip)}"></i>'
+    heat_lede_ = ("هر خانه یک ساعت از یک روز است و هرچه پررنگ‌تر باشد، مصرف آن ساعت بیشتر بوده است."
+                  if not long_ else "بازه بلندتر از ۶۲ روز است، پس هر ردیف یک روز هفته است و هر خانه جمع همان ساعت در همهٔ آن روزهاست.")
+    if best and best[2] > 0:
+        heat_lede_ += f" پرمصرف‌ترین خانه {best[0]}، ساعت {hlab(best[1])} تا {hlab(best[1] + 1)} بود: {UH(best[2])}."
+    legend = ('<div class="legend hlg"><span>بی‌مصرف</span><i class="h0"></i><span class="gap">کم</span><i class="h1"></i><i class="h2"></i>'
+              '<i class="h3"></i><i class="h4"></i><i class="h5"></i><span>زیاد</span></div>')
+    return (f'<section id="hours"><h2>مصرف در ساعت‌های شبانه‌روز</h2><p class="lede">{esc(lede)}</p><div class="dchart hchart">{cols}</div>'
+            f'<h3>{"هر روز، ساعت به ساعت" if not long_ else "هر روز هفته، ساعت به ساعت"}</h3><p class="lede">{esc(heat_lede_)}</p>'
+            f'<div class="hgrid">{cells}</div>{legend}</section>')
+
+
+def _sessions_html(D, g, unit_pct):
+    top = D.get("top_sessions") or []
+    if not top or g["SYSV"]:
+        return ""
+    rows = ""
+    for i, s in enumerate(top):
+        f0, l0 = T(s["first_activity"]), T(s["last_activity"])
+        v = (P(s["est_pct_points"], 1), usd(s["cost_usd"])) if unit_pct and s.get("est_pct_points") is not None else (usd(s["cost_usd"]), "")
+        title = s.get("title") or "بدون عنوان"
+        rows += f'''<div class="srow" data-tip="شناسهٔ کامل: {esc(s['session_id'])}">
+ <div class="sk"><span class="rk">{fa(i + 1)}</span><span class="dot {g["pc"].get(s["project"], "so")}"></span><div class="sx"><bdi class="st" dir="auto">{esc(title)}</bdi><bdi class="lat sp">{esc(s["project"])}</bdi></div></div>
+ <div class="sv" data-label="از سقف هفتگی"><b>{v[0]}</b><span>{v[1]}</span></div>
+ <div class="sd" data-label="بازهٔ فعالیت">{jdm(f0)} {hm(f0)} ← {jdm(l0)} {hm(l0)}</div>
+ <div class="sr" data-label="پاسخ‌ها">{fa(s["responses"])}</div>
+ <div class="sa" data-label="سهم زیرعامل">{share(s["subagent_cost_share"])}</div>
+ <code class="sid" dir="ltr">{esc(s["session_id"].split("-")[0])}</code></div>'''
+    return (f'<section id="sessions"><h2>پرمصرف‌ترین نشست‌ها</h2><p class="lede">ده نشستی که در این بازه بیشترین مصرف را داشتند؛ فقط مصرف درون بازه شمرده شده است.</p>'
+            f'<div class="shead"><span>عنوان و پروژه</span><span>از سقف هفتگی</span><span>بازهٔ فعالیت</span><span>پاسخ‌ها</span><span>زیرعامل</span><span>شناسه</span></div>{rows}</section>')
+
+
+def _cur_window_html(D):
+    cw = D.get("current_window")
+    if not cw:
+        return ""
+    t = f"پنجرهٔ هفتگی جاری Claude (تا {jfull(T(cw['end']))}، {hm(T(cw['end']))}): برآورد اکنون {P(cw['now_pct'], 1) if cw.get('now_pct') is not None else '—'}"
+    if cw.get("at_reset_pct") is not None:
+        t += f"، پیش‌بینی در بازنشانی {P(cw['at_reset_pct'], 1)}"
+    if cw.get("hits_100_at"):
+        h = T(cw["hits_100_at"])
+        t += f"؛ با آهنگ فعلی حدود {jfull(h)}، {hm(h)} به سقف می‌رسد"
+    lk = f' <a href="{esc(cw["href"])}">گزارش کامل پنجرهٔ جاری</a>' if cw.get("href") else ""
+    return f'<p class="note cw">{esc(t)}.{lk}</p>'
+
+
+def render_monthly_html(D):
+    g = _mmake(D)
+    SB, tot, projects, models, pc = g["SB"], g["tot"], g["projects"], g["models"], g["pc"]
+
+    def tile(label, value, sub):
+        return f'<div class="tile"><div class="tl">{label}</div><div class="tv">{value}</div><div class="ts">{sub}</div></div>'
+    tiles = ""
+    if g["weeks_eq"] is not None:
+        tiles += tile(f"مصرف {g['plabel']}", f"{fa(g['weeks_eq'], 2)} هفته", f"{fa(tot['pct_points'], 1)}٪ سقف هفتگی، از ظرفیت {fa(g['cap'] / 100, 2)} هفته")
+    PP = g["PP"]
+    if PP and PP.get("pct_points") is not None and tot.get("pct_points") is not None:
+        ch = tot["pct_points"] - PP["pct_points"]
+        tiles += tile(f"{g['plabel']} قبل", P(PP["pct_points"], 1), ("این بازه " + ("+" if ch >= 0 else "−") + P(abs(ch), 1) + (" تا اکنون" if g["partial"] else "")))
+    if SB.get("period_cost_usd") is not None:
+        tiles += tile("هزینهٔ واقعی", usd2(SB["period_cost_usd"]), g["plan_txt"])
+        if SB.get("unused_usd") is not None:
+            tiles += tile("مانده از ظرفیت" if g["partial"] else "مصرف‌نشده", usd2(SB["unused_usd"]),
+                          f"{fa(SB['unused_pct'] / 100, 2)} هفته" + ("، تا پایان بازه" if g["partial"] else ""))
+    tiles += tile("ارزش معادل API", usd(tot["cost_usd"]), f"{fa(tot['responses'])} پاسخ، {fa(tot['sessions'])} نشست")
+    wrows = "".join("<tr>" + "".join(f'<td{" class=n" if i in (1, 2, 3) else ""}>{c}</td>' for i, c in enumerate(r)) + "</tr>" for r in _mweeks_rows(D))
+    weeks = (f'<section id="weeks"><h2>هفته‌های این بازه</h2><p class="lede">هفته‌ها همان پنجره‌های سقف هفتگی Claude‌اند؛ هفتهٔ اول و آخر ممکن است فقط بخشی در این بازه باشند.</p>'
+             f'<div class="inner"><table><thead><tr><th>هفته</th><th>از سقف هفتگی</th><th>ارزش معادل API</th><th>ضریب (هر ۱٪)</th><th>منبع ضریب</th><th>بازنشانی میانهٔ هفته</th></tr></thead>'
+             f'<tbody>{wrows}</tbody></table></div></section>')
+    unit_pct = g["weeks_eq"] is not None
+    proj = ""
+    if not g["SYSV"] and projects:
+        prow = ""
+        for p in projects:
+            pv = p.get("prev_pct_points") if unit_pct else p.get("prev_cost_usd")
+            cv = p.get("est_pct_points") if unit_pct else p.get("cost_usd")
+            prevc = "—" if pv is None or cv is None else (f"{P(pv, 1)} ← {P(cv, 1)}" if unit_pct else f"{usd(pv)} ← {usd(cv)}")
+            prow += (f'<tr><td><span class="dot {pc[p["name"]]}"></span><bdi class="lat">{esc(p["name"])}</bdi></td>'
+                     f'<td class="n">{P(p["est_pct_points"], 1) if p.get("est_pct_points") is not None else "—"}</td>'
+                     f'<td class="n">{usd2(p["real_cost_usd"]) if p.get("real_cost_usd") is not None else "—"}</td>'
+                     f'<td class="n">{usd(p["cost_usd"])}</td><td class="n">{share(p["cost_share"])}</td><td class="n">{share(p["subagent_cost_share"])}</td>'
+                     + (f'<td class="n">{prevc}</td>' if PP else "") + "</tr>")
+        proj = (f'<section id="projects"><h2>سهم پروژه‌ها</h2>' + (f'<p class="lede">{esc(g["prev_txt"])}</p>' if g["prev_txt"] else "")
+                + f'<div class="inner"><table><thead><tr><th>پروژه</th><th>از سقف هفتگی (جمع هفته‌ها)</th>'
+                f'<th>هزینهٔ واقعی</th><th>ارزش معادل API</th><th>سهم از مصرف</th><th>سهم زیرعامل</th>'
+                + (f'<th>{esc(g["plabel"])} قبل ← این بازه</th>' if PP else "") + f'</tr></thead><tbody>{prow}</tbody></table></div></section>')
+    mrows, mnote = models_by_project_html(models, projects, pc, None, g["SYSV"])
+    msec = f'<section id="models"><h2>سهم مدل‌ها</h2><p class="lede">{mnote}</p>{mrows}</section>' if models else ""
+    pmsec = "" if g["SYSV"] else projects_by_model_html(projects, models, None)
+    toks = tokens_html(D.get("tokens_breakdown"), None, pc, projects, models, g["SYSV"])
+    dsec = _days_html(D, g, unit_pct)
+    hsec = _hours_html(D, g, unit_pct)
+    ssec = _sessions_html(D, g, unit_pct)
+    evs = D.get("limit_events") or []
+    ev = ""
+    if evs:
+        kinds = {"weekly": "سقف هفتگی", "session": "سقف ۵ ساعته (session)", "scoped": "سقف یک مدل", "other": "محدودیت دیگر"}
+        lis = "".join(f"<li>{jfull(T(e['at']))}، {hm(T(e['at']))}: {kinds.get(e['kind'], e['kind'])}</li>" for e in evs)
+        ev = f'<section id="limits"><h2>پیام‌های رسیدن به سقف</h2><ul class="method">{lis}</ul></section>'
+    method = "".join(f"<li><b>{esc(k)}.</b> {esc(v)}</li>" for k, v in g["METHOD"])
+    files = "".join(f'<tr><td><a class="lat" dir="ltr" href="{esc(quote(n))}">{esc(n)}</a></td></tr>' for n in (D.get("files") or []))
+    fsec = "" if D.get("served") or not files else f'<section id="files"><h2>فایل‌های تولیدشده</h2><table><tbody>{files}</tbody></table></section>'
+    notes = "".join(f'<p class="note">{esc(n)}</p>' for n in g["notes"]) + _cur_window_html(D)
+    css = re.search(r"<style>.*?</style>", TEMPLATE, re.S).group(0)
+    js = re.search(r'var tip=document.getElementById\("tip"\);.*?document.addEventListener\("scroll",hideTip,\{passive:true\}\);', TEMPLATE, re.S).group(0)
+    extra_css = ("<style>.dchart{display:flex;direction:ltr;align-items:flex-end;gap:2px;height:180px;margin:8px 0 22px;border-bottom:1px solid var(--axis)}"
+                 ".dcol{flex:1;min-width:0;height:100%;position:relative;display:flex;align-items:flex-end}.dst{display:flex;flex-direction:column-reverse;width:100%;height:100%;gap:1px}"
+                 ".dst i{display:block;width:100%}.dst i.bar{background:var(--bar)}.dst i.fi{background:var(--ink)}.dchart.hchart{height:150px}"
+                 ".dcol.fut{border-bottom:2px dashed var(--grid)}.dl{position:absolute;top:100%;left:0;font-size:.7rem;color:var(--muted);white-space:nowrap}"
+                 ".hgrid{display:grid;grid-template-columns:auto repeat(24,minmax(0,1fr));gap:2px;direction:ltr;margin:8px 0 4px;align-items:center}"
+                 ".hgrid .hh{font-size:.68rem;color:var(--muted);text-align:center;overflow:visible;white-space:nowrap}"
+                 ".hgrid .hl{font-size:.72rem;color:var(--ink2);white-space:nowrap;padding-right:6px;text-align:right;direction:rtl}.hgrid .hl b{font-weight:400}.hgrid .ln{display:none}"
+                 ".hgrid .hc{display:block;height:20px;border-radius:2px}.hc.h0{background:var(--h0)}.hc.h1{background:var(--h1)}.hc.h2{background:var(--h2)}"
+                 ".hc.h3{background:var(--h3)}.hc.h4{background:var(--h4)}.hc.h5{background:var(--h5)}"
+                 "@media (max-width:560px){.hgrid .lw{display:none}.hgrid .ln{display:inline}.hgrid .hc{height:16px}}"
+                 "p.note.cw{border-inline-start:3px solid var(--ink2);padding-inline-start:10px}</style>" + EFF_CSS)
+    return f'''<!doctype html>
+<html lang="fa" dir="rtl">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark">
+<title>{esc(g["TITLE"])}</title>{css}{extra_css}</head>
+<body><div class="wrap">
+<header><h1>{esc(g["TITLE"])}</h1><p class="sub">{g["head_sub"]}</p>{xlinks_html(D, "report")}</header>
+{g["wbar"]}
+<div class="verdict ok" role="status">{ICON}<div><p class="vl">{esc(g["plabel"])}</p><h2>{esc(g["VT"])}</h2><p>{esc(" ".join(g["vb"]))}</p></div></div>
+{problems_box_html(D, None)}
+<section id="status"><h2>خلاصه</h2><div class="tiles">{tiles}</div>{notes}</section>
+{weeks}{proj}{msec}{pmsec}{toks}{dsec}{hsec}{ssec}{ev}
+<section id="method"><h2>این عددها چگونه ساخته می‌شوند</h2><ul class="method">{method}</ul></section>
+{fsec}
+</div><div id="tip"></div>
+<script>(function(){{"use strict";{js}}})();</script>{COPY_JS}
+</body></html>
+'''
+
+
+# ================================================================= efficiency: the problems box and the efficiency page (2026-10-06)
+EFF_CSS = """<style>
+.callout.pbox{border-inline-start-color:var(--s1);background:var(--surface)}
+.pbox>p.lede{color:var(--ink2);font-size:.88rem;margin:0 0 4px}
+ol.probs{margin:6px 0 0;padding:0;list-style:none}
+ol.probs>li{padding:10px 0;border-top:1px solid var(--grid)}
+ol.probs>li>p{margin:0 0 6px;color:var(--ink2);font-size:.9rem}
+ol.probs>li>p b{color:var(--ink)}
+.pact{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:flex-start}
+button.cp{font:inherit;font-size:.8rem;line-height:1.6;padding:3px 12px;border-radius:6px;border:1px solid var(--s1);background:transparent;color:var(--ink);cursor:pointer;white-space:nowrap}
+button.cp:hover{background:var(--s1);color:#fff}button.cp.done{border-color:var(--s3);background:var(--s3);color:#fff}
+.pact details{margin:0;flex:1;min-width:14em}.pact summary{font-size:.8rem}
+.pact pre{white-space:pre-wrap;overflow-wrap:anywhere;direction:ltr;text-align:left;font:12px/1.6 Consolas,"Cascadia Mono",monospace;color:var(--ink);
+ background:var(--page);border:1px solid var(--border);border-radius:6px;padding:8px 10px;margin:6px 0 0;max-height:18em;overflow:auto}
+.xlinks{margin:-10px 0 16px;font-size:.88rem}.xlinks a{color:var(--s1);font-weight:600;text-decoration:none}.xlinks a:hover{text-decoration:underline}
+.pfoot{font-size:.8rem;color:var(--muted);margin:8px 0 0}.pfoot a{color:var(--s1);font-weight:600}
+.k1{background:var(--h4)}.k2{background:var(--h2)}
+table.et td small,table.et td .d{display:block;color:var(--muted);font-size:.76rem;line-height:1.5}
+table.et td{line-height:1.5}table.et td small{text-align:right}
+.mn.rt{direction:rtl}
+.tiles.six{grid-template-columns:repeat(3,1fr)}
+</style>"""
+
+COPY_JS = r"""<script>(function(){document.querySelectorAll("button.cp").forEach(function(b){b.addEventListener("click",function(){
+var t=document.getElementById(b.getAttribute("data-for")).textContent,o=b.getAttribute("data-label")||b.textContent;
+function ok(){b.textContent="کپی شد";b.classList.add("done");setTimeout(function(){b.textContent=o;b.classList.remove("done")},1800)}
+function fb(){var a=document.createElement("textarea");a.value=t;a.setAttribute("readonly","");a.style.position="fixed";a.style.opacity="0";document.body.appendChild(a);a.select();
+try{document.execCommand("copy");ok()}catch(e){}document.body.removeChild(a)}
+if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(ok,fb)}else{fb()}})})})();</script>"""
+
+KIND_TITLE = {"old_model": "مدل قدیمی", "inherited_agents": "زیرعامل‌هایی که مدل گران را به ارث برده‌اند",
+              "long_context": "زمینهٔ بلند در نشست‌های اصلی", "cache_rebuilds": "ساخت دوبارهٔ حافظهٔ نهان پس از مکث", "tool_errors": "خطای ابزارها"}
+EFFORT_FA = {"low": "کم (low)", "medium": "متوسط (medium)", "high": "زیاد (high)", "xhigh": "خیلی زیاد (xhigh)", "max": "بیشینه (max)", "None": "ثبت‌نشده", None: "ثبت‌نشده"}
+
+
+def L(x):
+    return f'<bdi class="lat">{esc(x)}</bdi>'
+
+
+def amt(pct, usd_):
+    """'۴۵٫۹ درصد سقف هفتگی (۱٬۰۸۸ دلار ارزش API)', or only the dollars when there is no weight."""
+    if pct is not None:
+        return f"{fa(pct, 1)} درصد سقف هفتگی ({usd(usd_)} ارزش API)"
+    return f"{usd(usd_)} ارزش API"
+
+
+def ktok(n):
+    """A round threshold in thousands: '۳۰۰ هزار'."""
+    return f"{fa(n / 1000)} هزار" if n >= 1000 else fa(n)
+
+
+def ctx_label(lo, hi):
+    if not lo:
+        return f"زیر {fa(hi / 1000)} هزار توکن"
+    if hi is None:
+        return f"بیش از {fa(lo / 1000)} هزار توکن"
+    return f"{fa(lo / 1000)} تا {fa(hi / 1000)} هزار توکن"
+
+
+def problem_html(p, E):
+    """One problem as HTML: its Persian description from the numbers (names isolated as Latin)."""
+    k = p["kind"]
+    th = (E.get("thresholds") or {})
+    if k == "old_model":
+        cl = []
+        if p.get("inherited_runs"):
+            cl.append(f"{fa(p['inherited_runs'])} زیرعامل که مدلی تعیین نکرده و مدل نشست اصلی را به ارث برده‌اند")
+        if p.get("asked_runs"):
+            cl.append(f"{fa(p['asked_runs'])} زیرعامل که با نام کوتاه مدل همین نسخه را گرفته‌اند")
+        clause = f"، از جمله پاسخ‌های {' و '.join(cl)}" if cl else ""
+        return (f"{fa(p['responses'])} پاسخ با مدل {L(p['model'])} اجرا شده است{clause}. اگر همین کار با جانشین آن، {L(p['successor'])}، "
+                f"انجام می‌شد، حدود {amt(p.get('saving_pct_points'), p['saving_usd'])} کمتر مصرف می‌کرد.")
+    if k == "inherited_agents":
+        t = (f"{fa(p['runs'])} اجرای زیرعامل مدلی تعیین نکرده و مدل نشست اصلی ({' و '.join(L(m) for m in p['models'])}) را به ارث برده‌اند. "
+             f"این اجراها {amt(p.get('pct_points'), p['cost_usd'])} مصرف کرده‌اند، یعنی {PR(p['project_share'])} مصرف این پروژه.")
+        if p.get("cheap_model") and p.get("saving_usd"):
+            t += (f" اگر همین کار با {L(p['cheap_model'])} انجام می‌شد و شمار توکن‌ها تغییر نمی‌کرد، حدود "
+                  f"{amt(p.get('saving_pct_points'), p['saving_usd'])} کمتر مصرف می‌شد.")
+        return t
+    if k == "long_context":
+        lt = th.get("long_context_tokens", 300000)
+        return (f"{PR(p['long_share'])} مصرف نشست‌های اصلی، یعنی {amt(p.get('pct_points'), p['cost_usd'])}، از پاسخ‌هایی بوده که زمینه‌شان بیش از "
+                f"{ktok(lt)} توکن بوده است. میانهٔ زمینهٔ هر پاسخ {tok(p['median_context'])} توکن و بزرگ‌ترین آن {tok(p['max_context'])} توکن بود. "
+                "هر پاسخ کل زمینه را دوباره می‌خواند، پس نشست طولانی هر نوبت را گران‌تر می‌کند.")
+    if k == "cache_rebuilds":
+        return (f"{fa(p['count'])} بار پس از مکثی بیش از ۵ دقیقه میان دو فراخوانی مدل، بیشتر زمینه دوباره در حافظهٔ نهان نوشته شد. "
+                f"این نوشتن‌ها {amt(p.get('pct_points'), p['cost_usd'])} مصرف کردند، یعنی {PR(p['project_share'])} مصرف این پروژه؛ "
+                f"{fa(p['sub_count'])} مورد آن در زیرعامل‌ها بود.")
+    if k == "tool_errors":
+        tl = "، ".join(f"{L(t['name'] or '?')} ({fa(t['errors'])})" for t in p.get("tools") or [])
+        return (f"{fa(p['errors'])} فراخوانی از {fa(p['calls'])} فراخوانی ابزار ({PR(p['error_rate'], 1)}) خطا برگرداند"
+                + (f"؛ بیشترین خطاها در {tl}" if tl else "") + ". هر فراخوانی ناموفق یک نوبت کامل مدل را روی کل زمینه هزینه می‌کند.")
+    return ""
+
+
+def problem_public_html(p):
+    k, n = p["kind"], fa(p["projects"])
+    if k == "old_model":
+        return (f"در {n} پروژه بخشی از کار با مدل قدیمی ({' و '.join(L(m) for m in p.get('models') or [])}) انجام شده است؛ "
+                f"با مدل جانشین حدود {amt(p.get('saving_pct_points'), p.get('saving_usd') or 0)} کمتر مصرف می‌شد.")
+    if k == "inherited_agents":
+        return (f"در {n} پروژه، {fa(p.get('runs') or 0)} اجرای زیرعامل مدل گران نشست اصلی را به ارث برده‌اند و "
+                f"{amt(p.get('pct_points'), p.get('cost_usd') or 0)} مصرف کرده‌اند.")
+    if k == "long_context":
+        return f"در {n} پروژه بخش بزرگی از مصرف نشست‌های اصلی، یعنی {amt(p.get('pct_points'), p.get('cost_usd') or 0)}، از پاسخ‌هایی با زمینهٔ بسیار بلند بوده است."
+    if k == "cache_rebuilds":
+        return f"در {n} پروژه، {fa(p.get('count') or 0)} بار حافظهٔ نهان پس از مکث از نو ساخته شد و {amt(p.get('pct_points'), p.get('cost_usd') or 0)} مصرف کرد."
+    if k == "tool_errors":
+        return f"در {n} پروژه نرخ خطای ابزارها بالا بوده است ({fa(p.get('errors') or 0)} خطا در {fa(p.get('calls') or 0)} فراخوانی)."
+    return ""
+
+
+KIND_TAB = {"old_model": "projects", "inherited_agents": "sessions", "long_context": "context", "cache_rebuilds": "context", "tool_errors": "tools"}
+
+
+def problems_list_html(D, limit=None, prefix="p", start=0, tab_links=False):
+    E = D.get("efficiency") or {}
+    probs = (E.get("problems") or [])[start:]
+    sysv = D.get("view") == "system"
+    shown = probs[:limit] if limit else probs
+    lis = ""
+    for j, p in enumerate(shown):
+        i = start + j
+        tl = ""
+        if tab_links and KIND_TAB.get(p["kind"]):
+            t = KIND_TAB[p["kind"]]
+            tl = f' <a class="tlink" href="#tab-{t}">زبانهٔ «{TAB_TITLE[t]}» ←</a>'
+        if sysv or "prompt" not in p:
+            lis += f'<li><p><b>{KIND_TITLE.get(p["kind"], p["kind"])}.</b> {problem_public_html(p)}{tl}</p></li>'
+            continue
+        pid = f"{prefix}{i}"
+        lis += (f'<li><p><b>{KIND_TITLE.get(p["kind"], p["kind"])}، {L(p["project"])}.</b> {problem_html(p, E)}{tl}</p>'
+                f'<div class="pact"><button type="button" class="cp" data-for="{pid}" data-label="کپی دستور برای Claude Code">کپی دستور برای Claude Code</button>'
+                f'<details><summary>متن دستور (انگلیسی)</summary><pre id="{pid}" dir="ltr">{esc(p["prompt"])}</pre></details></div></li>')
+    return f'<ol class="probs" start="{start + 1}">{lis}</ol>', len(probs) - len(shown)
+
+
+def eff_link(D):
+    ln = D.get("links") or {}
+    return ln.get("efficiency")
+
+
+def problems_box_html(D, rate):
+    """Q1: the box «چه چیزی را می‌شود بهتر کرد» under the verdict; without efficiency data, the old-model callout as before."""
+    E = D.get("efficiency")
+    if not E:
+        return oldbox_html(old_rows(D), rate)
+    if not E.get("problems"):
+        return ""
+    sysv = D.get("view") == "system"
+    lst, more = problems_list_html(D, limit=4, prefix="pb", tab_links=True)
+    if more:
+        rest, _ = problems_list_html(D, prefix="pb", start=4, tab_links=True)
+        lst += f'<details class="pmore"><summary>{fa(more)} مورد دیگر</summary>{rest}</details>'
+    lede = ("این موارد از لاگ‌های همین سیستم پیدا شده و به ترتیب اندازه آمده‌اند. نام پروژه‌ها و دستورهای پیشنهادی در این خلاصه نمی‌آید." if sysv else
+            "این موارد از لاگ‌های همین بازه پیدا شده و به ترتیب اندازه آمده‌اند. دکمهٔ هر مورد دستوری انگلیسی کپی می‌کند که می‌توانید در Claude Code "
+            "همان پروژه بدهید تا علت را پیدا و رفع کند.")
+    foot = "اندازهٔ موردها روی هم می‌افتد (یک پاسخ ممکن است هم با مدل قدیمی باشد و هم زمینهٔ بلند داشته باشد)، پس جمع زدنشان درست نیست."
+    if not sysv:
+        foot += " اگر موردی عمدی است، نام پروژه را در report-settings.json زیر efficiency.ignore بنویسید."
+    lk = ""
+    return (f'<div class="callout pbox" role="note"><p class="vl">پیشنهاد</p><h2>چه چیزی را می‌شود بهتر کرد</h2><p class="lede">{esc(lede)}</p>'
+            f'{lst}<p class="pfoot">{esc(foot)}{lk}</p></div>')
+
+
+def xlinks_html(D, page):
+    """Static pages: a link from the report to its efficiency page and back (the viewer has its own tabs)."""
+    ln = D.get("links") or {}
+    if D.get("served") or not ln:
+        return ""
+    if page == "efficiency" and ln.get("report"):
+        return f'<p class="xlinks"><a href="{esc(ln["report"])}">→ گزارش مصرف همین بازه</a></p>'
+    return ""
+
+
+def _eff_frame(D):
+    """Title, subtitle, window bar and time zone of the efficiency page, from the report the data belongs to."""
+    if D.get("kind") in ("monthly", "period"):
+        g = _mmake(D)
+        base = "تحلیل کارایی " + g["ptitle"].replace("گزارش ", "")
+        title = f"تحلیل کارایی {g['plabel']} مصرف Claude Code در سیستم {g['sysname']}" if g["SYSV"] else base
+        if g["ptype"] == "shamsi_month" and not g["SYSV"]:
+            title += f": {jmonth_name(g['ps'])}"
+        return title, g["head_sub"], g["wbar"], g["TZ"], None
+    g = _make(D)
+    title = (f"تحلیل کارایی هفتگی مصرف Claude Code در سیستم {g['sysname']}" if g["SYSV"] else "تحلیل کارایی هفتگی مصرف Claude Code")
+    sub = f'پنجرهٔ هفتگی سقف Claude | تهیه‌شده {jfull(g["gen"])}، ساعت {hm(g["gen"])}'
+    return title, sub, window_bar(g["ws"], g["we"], g["gen"], "پنجره", "مانده تا بازنشانی", g["TZ"], reset=g["RS_AT"]), g["TZ"], reset_lines(g)
+
+
+def _tile(label, value, sub):
+    return f'<div class="tile"><div class="tl">{label}</div><div class="tv">{value}</div><div class="ts">{sub}</div></div>'
+
+
+def _table(head, rows, cls="et"):
+    if not rows:
+        return ""
+    th = "".join(f"<th>{h}</th>" for h in head)
+    return f'<div class="inner"><table class="{cls}"><thead><tr>{th}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+
+
+def _vcell(pts, usd_):
+    if pts is not None:
+        return f'<td class="n">{P(pts, 1)}<small>{usd(usd_)}</small></td>'
+    return f'<td class="n">{usd(usd_)}</td>'
+
+
+def _re_id(h):
+    m = re.match(r'<section[^>]*\bid="([^"]+)"', h)
+    return m.group(1) if m else ""
+
+
+def _eff_secs(D):
+    """The efficiency sections as [(id, html)], with the frame and the two notes that belong above them."""
+    E = D.get("efficiency") or {}
+    sysv = D.get("view") == "system"
+    title, sub, wbar, TZ, RL = _eff_frame(D)
+    A, C, CM, CR, EF, SK, TL, AC = (E.get(k) or {} for k in ("agents", "context", "compactions", "cache_rebuilds", "effort", "skills", "tools", "activity"))
+    th = E.get("thresholds") or {}
+    has_pts = E.get("pct_points") is not None
+    secs = []
+
+    def _add(h):
+        secs.append((_re_id(h), h))
+
+    # ---- summary
+    tiles = _tile("سهم زیرعامل‌ها", PR(A.get("share") or 0), f"{fa(A.get('runs') or 0)} اجرا، {amt(A.get('pct_points'), A.get('cost_usd') or 0)}")
+    tiles += _tile(f"زمینهٔ بیش از {ktok(C.get('long_threshold') or 300000)} توکن", PR(C.get("long_share") or 0), "سهم این پاسخ‌ها از کل مصرف")
+    tiles += _tile("ساخت دوبارهٔ حافظهٔ نهان", PR(CR.get("share") or 0), f"{fa(CR.get('count') or 0)} بار پس از مکثی بیش از ۵ دقیقه")
+    tiles += _tile("ساعت کار فعال", f"{fa(AC.get('active_hours') or 0, 1)} ساعت",
+                   (f"در هر ساعت {fa(AC['pct_per_hour'], 2)}٪ سقف ({usd(AC['usd_per_hour'])})" if AC.get("pct_per_hour") is not None
+                    else f"در هر ساعت {usd(AC.get('usd_per_hour') or 0)} ارزش API"))
+    tiles += _tile("خطای ابزارها", PR(TL.get("error_rate") or 0, 1), f"{fa(TL.get('errors') or 0)} از {fa(TL.get('calls') or 0)} فراخوانی")
+    tiles += _tile("فشرده‌سازی زمینه", f"{fa(CM.get('count') or 0)} بار", f"{fa(CM.get('manual') or 0)} دستی، {fa(CM.get('auto') or 0)} خودکار")
+    dnote = rnote = ""
+    df, ef = E.get("detail_from"), E.get("from")
+    if df and ef and df > ef:
+        dnote = (f'<p class="note">فراخوانی ابزارها، فشرده‌سازی‌ها و خطاهای اتصال از {jfullyear(T(df))} ثبت شده‌اند؛ '
+                 "برای پیش از آن لاگی روی دیسک نمانده بود و آن بخش‌ها خالی‌اند.</p>")
+    if RL:
+        rnote = f'<p class="note reset">{esc(RL["share"])} عددهای این زبانه کل پنجره را در بر دارند.</p>'
+    notes = dnote + rnote.replace("این زبانه", "این صفحه")
+    _add(f'<section id="status"><h2>خلاصه</h2><p class="lede">این صفحه از همان لاگ‌های گزارش مصرف ساخته شده و نشان می‌دهد مصرف کجا رفته و کجا '
+                f'می‌شود کمترش کرد. هر سهم، سهمی از مصرف همین بازه است.</p><div class="tiles six">{tiles}</div>{notes}</section>')
+
+    # ---- problems
+    probs = E.get("problems") or []
+    if probs:
+        lst, _ = problems_list_html(D, prefix="pe")
+        lede = ("هر مورد از آستانه‌ای گذشته که در بخش «روش» آمده است و به ترتیب اندازه آمده‌اند." + (
+            "" if sysv else " دکمهٔ هر مورد دستوری انگلیسی کپی می‌کند که می‌توانید در Claude Code همان پروژه بدهید تا علت را پیدا و رفع کند؛ "
+                            "متن دستور هم زیر هر مورد باز می‌شود."))
+        foot = "اندازهٔ موردها روی هم می‌افتد، پس جمع زدنشان درست نیست."
+        if not sysv:
+            foot += " اگر موردی عمدی است، نام پروژه (یا «پروژه/نوع مورد») را در report-settings.json زیر efficiency.ignore بنویسید."
+        _add(f'<section id="problems"><h2>چه چیزی را می‌شود بهتر کرد</h2><p class="lede">{esc(lede)}</p>{lst}<p class="pfoot">{esc(foot)}</p></section>')
+    else:
+        _add('<section id="problems"><h2>چه چیزی را می‌شود بهتر کرد</h2><p class="lede">در این بازه موردی پیدا نشد که از آستانه‌های بخش «روش» بگذرد.</p></section>')
+
+    # ---- agents
+    if A.get("runs"):
+        lede = (f"{fa(A['runs'])} اجرای زیرعامل {amt(A.get('pct_points'), A['cost_usd'])} مصرف کرده‌اند، یعنی {PR(A['share'])} کل مصرف؛ "
+                f"{fa(A.get('background') or 0)} اجرا در پس‌زمینه بود. میانهٔ مدت هر اجرا {dur(A['median_span_min'] or 0)} بود، "
+                f"ده درصد اجراها بیش از {dur(A['p90_span_min'] or 0)} طول کشیدند و طولانی‌ترین {dur_dhm(A['max_span_min'] or 0)}. "
+                f"هر زیرعامل با میانهٔ {tok(A['median_ctx_start'])} توکن زمینه آغاز کرده و به {tok(A['median_ctx_peak'])} رسیده است")
+        lede += (f"؛ زمینهٔ نشست اصلی در لحظهٔ ساختن زیرعامل میانهٔ {tok(A['median_parent_ctx'])} توکن داشت." if A.get("median_parent_ctx") else ".")
+        IE = A.get("inherited_expensive") or {}
+        inh = ""
+        if IE.get("runs"):
+            inh = (f"{fa(IE['runs'])} اجرا مدلی تعیین نکرده و مدل گران نشست اصلی را به ارث برده‌اند ({usd(IE['cost_usd'])} ارزش API)."
+                   + (f" اگر همین کار با {IE['cheap_model']} انجام می‌شد و شمار توکن‌ها تغییر نمی‌کرد، حدود {amt(IE.get('saving_pct_points'), IE['saving_usd'])} کمتر مصرف می‌شد."
+                      if IE.get("cheap_model") and IE.get("saving_usd") else ""))
+        rows = []
+        for x in A.get("by_type") or []:
+            name = (f"سایر ({fa(x.get('groups') or 0)} گروه)" if x["type"] == "_other" else L(x["type"] or "نامعلوم"))
+            rows.append(f'<tr><td>{name}</td><td>{L(x["model"]) if x.get("model") else "—"}</td><td class="n">{fa(x["runs"])}</td>{_vcell(x.get("pct_points"), x["cost_usd"])}'
+                        f'<td class="n">{share(x["share"])}</td><td class="n">{dur(x["median_span_min"]) if x.get("median_span_min") is not None else "—"}</td>'
+                        f'<td class="n">{dur(x["max_span_min"])}</td><td class="n">{tok(x["median_peak_ctx"]) if x.get("median_peak_ctx") else "—"}</td>'
+                        f'<td class="n">{fa(x["inherited"])}</td><td class="n">{fa(x["background"])}</td></tr>')
+        bt = _table(["نوع زیرعامل", "مدل", "اجرا", "مصرف", "سهم از کل", "میانهٔ مدت", "بیشترین مدت", "میانهٔ اوج زمینه", "به ارث برده", "پس‌زمینه"], rows)
+
+        def run_rows(xs):
+            out = []
+            for x in xs:
+                mdl = L(x["model"]) + (f'<small>خواسته: {L(x["requested_model"])}</small>' if x.get("requested_model") else
+                                       ("<small>به ارث برده از نشست اصلی</small>" if x.get("meta") else ""))
+                out.append(f'<tr><td>{L(x["project"])}<small dir="auto">{esc(x.get("title") or x["session_id"][:8])}</small></td>'
+                           f'<td>{L(x.get("type") or "نامعلوم")}<small dir="auto">{esc(x.get("description") or "")}</small></td><td>{mdl}</td>'
+                           f'<td class="n">{dur(x["span_min"])}<small>{jdm(T(x["start"]))}، {hm(T(x["start"]))}</small></td>{_vcell(x.get("pct_points"), x["cost_usd"])}</tr>')
+            return out
+        tops = ""
+        if not sysv:
+            hd = ["پروژه و نشست", "نوع و کار", "مدل", "مدت", "مصرف"]
+            tops = (f'<h3>ده اجرای پرمصرف</h3>{_table(hd, run_rows(A.get("top_cost") or []))}'
+                    f'<h3>ده اجرای طولانی</h3>{_table(hd, run_rows(A.get("top_span") or []))}')
+            if "agents.csv" in (D.get("files") or []) and not D.get("served"):
+                tops += '<p class="note">فهرست همهٔ اجراها در فایل <a class="lat" href="agents.csv">agents.csv</a> کنار همین گزارش است.</p>'
+        _add(f'<section id="agents"><h2>زیرعامل‌ها</h2><p class="lede">{esc(lede)}</p>' + (f'<p class="note">{esc(inh)}</p>' if inh else "")
+                    + f'<h3>به تفکیک نوع و مدل</h3>{bt}{tops}</section>')
+
+    # ---- context, compactions, costliest responses
+    if C.get("buckets"):
+        lt = C.get("long_threshold") or 300000
+        lede = (f"هر پاسخ کل زمینهٔ گفت‌وگو را دوباره می‌خواند، پس زمینهٔ بزرگ هر نوبت را گران‌تر می‌کند. میانهٔ زمینهٔ پاسخ‌های نشست اصلی "
+                f"{tok(C['median_main'])} و زیرعامل‌ها {tok(C['median_sub'])} توکن بود و بزرگ‌ترین زمینه {tok(C['max'])} توکن. "
+                f"{PR(C['long_share'])} مصرف، یعنی {amt(C.get('long_pct_points'), (C['long_share'] or 0) * (E.get('cost_usd') or 0))}، از پاسخ‌هایی با زمینهٔ بیش از {ktok(lt)} توکن بوده است.")
+        mx = max((b["main_cost_usd"] + b["sub_cost_usd"]) for b in C["buckets"]) or 1
+        rows = ""
+        for b in C["buckets"]:
+            lab = ctx_label(b["from"], b["to"])
+            segs = [("k1", b["main_cost_usd"], f"{lab} · نشست اصلی: {usd(b['main_cost_usd'])}"), ("k2", b["sub_cost_usd"], f"{lab} · زیرعامل: {usd(b['sub_cost_usd'])}")]
+            rows += _row(f'<span class="mn rt">{lab}</span>', hbar(segs, (b["main_cost_usd"] + b["sub_cost_usd"]) / mx * 100),
+                         _val(b["main_cost_usd"] + b["sub_cost_usd"], b.get("pct_points"), b["share"]), f"{lab}: {fa(b['responses'])} پاسخ")
+        lg = legend_html([("k1", "نشست اصلی"), ("k2", "زیرعامل")])
+        hs = ""
+        if not sysv and C.get("sessions_high_rows"):
+            hr = [f'<tr><td><span dir="auto">{esc(x.get("title") or x["session_id"][:8])}</span><small>{L(x["project"])}</small></td>'
+                  f'<td class="n">{tok(x["median_context"])}</td><td class="n">{tok(x["max_context"])}</td><td class="n">{fa(x["responses"])}</td>{_vcell(x.get("pct_points"), x["cost_usd"])}</tr>'
+                  for x in C["sessions_high_rows"]]
+            hs = (f'<h3>نشست‌های با زمینهٔ بلند</h3><p class="lede">{fa(C["sessions_high"])} نشست از {fa(C["sessions"])} نشست، میانهٔ زمینه‌شان بیش از {ktok(lt)} توکن بود؛ '
+                  f'پرمصرف‌ترین‌ها:</p>' + _table(["نشست و پروژه", "میانهٔ زمینه", "بیشترین", "پاسخ", "مصرف"], hr))
+        elif C.get("sessions"):
+            hs = f'<p class="note">{fa(C["sessions_high"])} نشست از {fa(C["sessions"])} نشست، میانهٔ زمینه‌شان بیش از {ktok(lt)} توکن بود.</p>'
+        if CM.get("count"):
+            cm = (f"در این بازه {fa(CM['count'])} بار زمینه فشرده شد ({fa(CM['manual'])} بار با ‎/compact و {fa(CM['auto'])} بار خودکار). "
+                  f"میانهٔ زمینه پیش از فشرده‌سازی {tok(CM['median_pre'])} و پس از آن {tok(CM['median_post'])} توکن بود و هر فشرده‌سازی میانهٔ "
+                  f"{fa(CM['median_seconds'])} ثانیه طول کشید.")
+            if not sysv and CM.get("by_project"):
+                cm += " به تفکیک پروژه: " + "، ".join(f"{x['project']} {fa(x['count'])}" for x in CM["by_project"]) + "."
+        else:
+            cm = "در این بازه زمینه فشرده نشد."
+        trs = []
+        for r in E.get("top_responses") or []:
+            who = "" if sysv else f'<td>{L(r["project"])}<small dir="auto">{esc(r.get("title") or r["session_id"][:8])}</small></td>'
+            kind = ("زیرعامل" + (f" {L(r['agent_type'])}" if r.get("agent_type") else "")) if r["sub"] else "نشست اصلی"
+            trs.append(f'<tr><td class="n">{jdm(T(r["at"]))}، {hm(T(r["at"]))}</td>{who}<td>{L(r["model"])}<small>{kind}{"، سریع" if r.get("fast") else ""}</small></td>'
+                       f'<td class="n">{tok(r["context"])}</td><td class="n">{tok(r["output"])}</td>{_vcell(r.get("pct_points"), r["cost_usd"])}</tr>')
+        tr = _table(["زمان"] + ([] if sysv else ["پروژه و نشست"]) + ["مدل", "زمینه", "خروجی", "مصرف"], trs)
+        _add(f'<section id="context"><h2>اندازهٔ زمینه</h2><p class="lede">{esc(lede)}</p>{lg}{rows}{hs}'
+                    f'<h3>فشرده‌سازی زمینه</h3><p class="lede">{esc(cm)}</p><h3>گران‌ترین پاسخ‌ها</h3>{tr}</section>')
+
+    # ---- cache rebuilds
+    if CR:
+        lede = ("حافظهٔ نهان پیش‌فرض Claude پنج دقیقه زنده می‌ماند. اگر میان دو فراخوانی یک نشست یا زیرعامل بیش از پنج دقیقه فاصله بیفتد، "
+                "زمینه باید دوباره در حافظهٔ نهان نوشته شود، و نوشتن از خواندن بسیار گران‌تر است. ")
+        if CR.get("count"):
+            lede += (f"در این بازه {fa(CR['count'])} بار چنین شد و این نوشتن‌ها {amt(CR.get('pct_points'), CR['cost_usd'])} مصرف کردند ({PR(CR['share'])} کل). "
+                     f"{fa(CR['main']['count'])} مورد در نشست‌های اصلی ({usd(CR['main']['cost_usd'])}) و {fa(CR['sub']['count'])} مورد در زیرعامل‌ها "
+                     f"({usd(CR['sub']['cost_usd'])}) بود. {fa(CR['gap_5_60']['count'])} مورد پس از مکث ۵ تا ۶۰ دقیقه و {fa(CR['gap_over_60']['count'])} "
+                     f"مورد پس از مکثی بیش از یک ساعت بود؛ میانهٔ مکث {dur(CR.get('median_gap_min') or 0)}.")
+        else:
+            lede += "در این بازه چنین موردی پیدا نشد."
+        rows = [] if sysv else [f'<tr><td>{L(x["project"])}</td><td class="n">{fa(x["count"])}</td>{_vcell(x.get("pct_points"), x["cost_usd"])}'
+                                f'<td class="n">{share(x["project_share"])}</td><td class="n">{fa(x["sub_count"])}<small>{usd(x["sub_cost_usd"])}</small></td></tr>'
+                                for x in CR.get("by_project") or []]
+        _add(f'<section id="cache"><h2>ساخت دوبارهٔ حافظهٔ نهان پس از مکث</h2><p class="lede">{esc(lede)}</p>'
+                    + _table(["پروژه", "دفعه", "مصرف", "سهم از مصرف پروژه", "در زیرعامل‌ها"], rows) + "</section>")
+
+    # ---- effort and thinking
+    if EF.get("levels"):
+        mx = max(x["cost_usd"] for x in EF["levels"]) or 1
+        rows = ""
+        for x in EF["levels"]:
+            lab = EFFORT_FA.get(x["effort"], x["effort"])
+            rows += _row(f'<span class="mn rt">{esc(lab)}</span>', hbar([("bar", x["cost_usd"], f"{lab}: {usd(x['cost_usd'])}")], x["cost_usd"] / mx * 100),
+                         f"<b>{share(x['share'])}</b> <small>{usd(x['cost_usd'])} | {fa(x['responses'])} پاسخ</small>")
+        th_txt = (f"توکن‌های تفکر {PR(EF['thinking_share_of_output'])} توکن‌های خروجی بود ({tok(EF['thinking_tokens'])} توکن) و "
+                  f"{usd(EF['thinking_cost_usd'])} ارزش API داشت، یعنی {PR(EF['thinking_share_of_cost'], 1)} کل مصرف.")
+        bp = ""
+        if not sysv and EF.get("by_project"):
+            keys = [x["effort"] for x in EF["levels"]]
+            hr = [f'<tr><td>{L(x["project"])}</td>' + "".join(f'<td class="n">{share(x["shares"].get(str(k), 0))}</td>' for k in keys) + "</tr>" for x in EF["by_project"]]
+            bp = "<h3>به تفکیک پروژه (سهم از مصرف پروژه)</h3>" + _table(["پروژه"] + [esc(EFFORT_FA.get(k, k)) for k in keys], hr)
+        _add(f'<section id="effort"><h2>سطح تلاش و تفکر</h2><p class="lede">Claude Code برای هر پاسخ سطح تلاش (effort) را ثبت می‌کند؛ سطح بالاتر یعنی تفکر '
+                    f'بیشتر و معمولاً پاسخ گران‌تر. نوارها سهم هر سطح از مصرف را نشان می‌دهند.</p>{rows}<p class="note">{esc(th_txt)}</p>{bp}</section>')
+
+    # ---- skills
+    if SK.get("count"):
+        mx = max([x["cost_usd"] for x in SK["rows"]] + [0.01])
+        rows = "".join(_row(f'<span class="mn">{L(x["skill"])}</span>', hbar([("bar", x["cost_usd"], f"{x['skill']}: {usd(x['cost_usd'])}")], x["cost_usd"] / mx * 100),
+                            _val(x["cost_usd"], x.get("pct_points"), x["share"]), f"{x['skill']}: {fa(x['responses'])} پاسخ") for x in SK["rows"])
+        _add(f'<section id="skills"><h2>مهارت‌ها</h2><p class="lede">{PR(SK["none_share"])} مصرف بیرون از هر مهارت (skill) بوده است. '
+                    f'{fa(SK["count"])} مهارت در این بازه به کار رفته است؛ مصرف هر کدام، از جمله زیرعامل‌هایی که در آن ساخته شده‌اند:</p>{rows}</section>')
+
+    # ---- tools and errors
+    if TL.get("calls") is not None:
+        api = TL.get("api_errors") or {}
+        lede = (f"{fa(TL['calls'])} بار ابزار فراخوانی شد و {fa(TL['errors'])} فراخوانی ({PR(TL['error_rate'], 1)}) خطا برگرداند. "
+                "هر فراخوانی ناموفق یک نوبت کامل مدل را روی کل زمینه هزینه می‌کند. ")
+        if api.get("count"):
+            lede += (f"Claude Code {fa(api['count'])} بار نتوانست به API برسد" + (f"، {fa(api['network'])} بار به علت قطع شبکه" if api.get("network") else "")
+                     + f"، در {fa(api['sessions'])} نشست" + ("؛ پیام‌ها: " + "، ".join(f"«{m['text']}» ({fa(m['count'])} بار)" for m in api.get("messages") or []) if api.get("messages") else "") + ".")
+        else:
+            lede += "خطای اتصال به API ثبت نشده است."
+        rows = [f'<tr><td>{L(x["name"])}</td><td class="n">{fa(x["calls"])}</td><td class="n">{fa(x["errors"])}</td>'
+                f'<td class="n">{PR(x["errors"] / x["calls"], 1) if x["calls"] else "—"}</td></tr>' for x in TL.get("by_name") or []]
+        bp = "" if sysv else "<h3>به تفکیک پروژه</h3>" + _table(["پروژه", "فراخوانی", "خطا", "نرخ خطا"], [
+            f'<tr><td>{L(x["project"])}</td><td class="n">{fa(x["calls"])}</td><td class="n">{fa(x["errors"])}</td><td class="n">{PR(x["error_rate"], 1)}</td></tr>'
+            for x in TL.get("by_project") or []])
+        _add(f'<section id="tools"><h2>ابزارها و خطاها</h2><p class="lede">{esc(lede)}</p><h3>به تفکیک ابزار</h3>'
+                    + _table(["ابزار", "فراخوانی", "خطا", "نرخ خطا"], rows) + bp + "</section>")
+
+    # ---- active time and output
+    if AC:
+        per = (f"{fa(AC['pct_per_hour'], 2)} درصد سقف هفتگی ({usd(AC['usd_per_hour'])} ارزش API)" if AC.get("pct_per_hour") is not None
+               else f"{usd(AC.get('usd_per_hour') or 0)} ارزش API")
+        lede = (f"زمان فعال جمع فاصله‌های کمتر از ۵ دقیقه میان پاسخ‌هاست، چه در نشست اصلی و چه در زیرعامل‌ها: {fa(AC.get('active_hours') or 0, 1)} ساعت. "
+                f"در هر ساعت فعال {per} مصرف شد. در فایل‌ها {fa(AC.get('lines_added') or 0)} خط افزوده و {fa(AC.get('lines_removed') or 0)} خط حذف شد"
+                + (f"؛ {fa(AC['lines_in_new_files'])} خط از افزوده‌ها در فایل‌های تازه بود." if AC.get("lines_in_new_files") else "."))
+        rows = [] if sysv else [
+            f'<tr><td>{L(x["project"])}</td><td class="n">{fa(x["active_hours"], 1)}</td>{_vcell(x.get("pct_points"), x["cost_usd"])}'
+            f'<td class="n">{(fa(x["pct_per_hour"], 2) + "٪") if x.get("pct_per_hour") is not None else (usd(x["usd_per_hour"]) if x.get("usd_per_hour") else "—")}</td>'
+            f'<td class="n">{fa(x["lines_added"])}</td><td class="n">{fa(x["lines_removed"])}</td></tr>' for x in AC.get("by_project") or []]
+        _add(f'<section id="activity"><h2>زمان کار فعال و خروجی</h2><p class="lede">{esc(lede)}</p>'
+                    + _table(["پروژه", "ساعت فعال", "مصرف", "مصرف در هر ساعت", "خط افزوده", "خط حذف‌شده"], rows) + "</section>")
+
+    # ---- method
+    cheap = (A.get("inherited_expensive") or {}).get("cheap_model") or th.get("cheap_agent_model")
+    M = [
+        ("ارزش معادل API و درصد سقف", "همان روش گزارش مصرف: هر پاسخ با قیمت API به دلار تبدیل می‌شود و با ضریب تبدیل هفتهٔ خودش به درصد سقف هفتگی."),
+        ("اجرای زیرعامل", "هر فایل لاگ زیرعامل یک اجراست. نوع، کار و مدل خواسته‌شده از فایل meta.json کنار آن می‌آید؛ اگر مدلی خواسته نشده باشد، زیرعامل مدل نشست اصلی را به ارث برده است. "
+                           "مدت از نخستین تا آخرین پاسخ همان اجراست."),
+        ("زمینه", "زمینهٔ هر پاسخ جمع ورودی، نوشتن در حافظهٔ نهان و خواندن از آن است، یعنی همهٔ متنی که مدل در آن نوبت خوانده است."),
+        ("ساخت دوبارهٔ حافظهٔ نهان", "پاسخی که پس از مکثی بیش از ۵ دقیقه در همان نشست یا زیرعامل آمده، زمینه‌اش بیش از ۳۰ هزار توکن بوده و بیش از نیمی از آن را "
+                                     "دوباره در حافظهٔ نهان نوشته است. فقط هزینهٔ همین نوشتن شمرده می‌شود."),
+        ("صرفه‌جویی با مدل دیگر", f"همان توکن‌ها با قیمت مدل جانشین یا {cheap or 'مدل ارزان‌تر'} دوباره قیمت‌گذاری شده‌اند. مدل دیگر ممکن است توکن بیشتر یا کمتری مصرف کند، "
+                                  "پس این عدد برآورد است، نه پیش‌بینی دقیق."),
+        ("زمان فعال", "فاصله‌های تا ۵ دقیقه میان دو پاسخ پیاپی (در همهٔ نشست‌ها و زیرعامل‌ها با هم) جمع می‌شوند؛ مکث‌های بلندتر کار فعال شمرده نمی‌شوند."),
+        ("خط‌های تغییرکرده", "از نتیجهٔ ابزارهای Edit و Write در لاگ شمرده می‌شوند. فایلی که با Write ساخته شده، همهٔ خط‌هایش افزوده شمرده می‌شود."),
+    ]
+    if th:
+        M.append(("آستانهٔ موردها", f"یک مورد فقط برای پروژه‌ای می‌آید که دست‌کم {PR(th.get('min_project_share', 0.03))} مصرف بازه را داشته باشد. زمینهٔ بلند: بیش از "
+                                    f"{PR(th.get('long_context_share', 0.4))} مصرف نشست‌های اصلی پروژه با زمینهٔ بیش از {ktok(th.get('long_context_tokens', 300000))} توکن. "
+                                    f"زیرعامل‌های بی‌مدل: دست‌کم {PR(th.get('inherited_share', 0.1))} مصرف پروژه و {usd(th.get('inherited_min_usd', 20))}. "
+                                    f"حافظهٔ نهان: دست‌کم {PR(th.get('cache_rebuild_share', 0.05))} مصرف پروژه و {usd(th.get('cache_rebuild_min_usd', 10))}. "
+                                    f"خطای ابزار: نرخ دست‌کم {PR(th.get('tool_error_rate', 0.08))} در {fa(th.get('tool_error_min_calls', 100))} فراخوانی یا بیشتر. "
+                                    "مدل قدیمی: همان قاعدهٔ گزارش مصرف. همهٔ این آستانه‌ها در report-settings.json زیر efficiency قابل تغییرند."))
+    _add('<section id="method"><h2>این عددها چگونه ساخته می‌شوند</h2><ul class="method">'
+                + "".join(f"<li><b>{esc(k)}.</b> {esc(v)}</li>" for k, v in M) + "</ul></section>")
+
+    return title, sub, wbar, secs, dnote, rnote
+
+
+def render_efficiency_html(D):
+    """The efficiency analysis as a page of its own (the static folders had one until the topic tabs of 2026-10-06; the report
+    now carries these sections in its tabs)."""
+    title, sub, wbar, secs, dnote, rnote = _eff_secs(D)
+    css = re.search(r"<style>.*?</style>", TEMPLATE, re.S).group(0)
+    js = re.search(r'var tip=document.getElementById\("tip"\);.*?document.addEventListener\("scroll",hideTip,\{passive:true\}\);', TEMPLATE, re.S).group(0)
+    return f'''<!doctype html>
+<html lang="fa" dir="rtl">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark">
+<title>{esc(title)}</title>{css}{EFF_CSS}</head>
+<body><div class="wrap">
+<header><h1>{esc(title)}</h1><p class="sub">{sub}</p>{xlinks_html(D, "efficiency")}</header>
+{wbar}
+{"".join(h for _, h in secs)}
+</div><div id="tip"></div>
+<script>(function(){{"use strict";{js}}})();</script>{COPY_JS}
+</body></html>
+'''
+
+
+
+# ================================================================= topic tabs (2026-10-06, docs/report-pages-split-design.md)
+TABS = [
+    ("summary", "خلاصه", ["verdict", "callout", "status", "limits", "cost"]),
+    ("projects", "پروژه‌ها و مدل‌ها", ["projects", "models", "projmodels"]),
+    ("time", "زمان", ["days", "hours", "activity", "weeks"]),
+    ("sessions", "نشست‌ها و زیرعامل‌ها", ["sessions", "agents"]),
+    ("context", "زمینه و حافظهٔ نهان", ["tokens", "context", "cache"]),
+    ("tools", "تلاش، مهارت‌ها و ابزارها", ["effort", "skills", "tools"]),
+    ("method", "روش و اعتبار", ["validity", "method", "eff-method", "files", "tech"]),
+]
+TAB_TITLE = {k: t for k, t, _ in TABS}
+TAB_OF = {sid: k for k, _, ids in TABS for sid in ids}
+COMMON = ("header", "wbar", "cw", "script", "style")
+
+TAB_CSS = """<style>
+.tabbar{position:sticky;top:0;z-index:5;display:flex;gap:2px;overflow-x:auto;scrollbar-width:thin;background:var(--page);
+ border-bottom:1px solid var(--border);margin:0 0 16px;padding:6px 0 0}
+.tabbar a{flex:none;padding:8px 14px 9px;color:var(--muted);text-decoration:none;font-weight:600;white-space:nowrap;
+ border-bottom:3px solid transparent;margin-bottom:-1px;border-radius:8px 8px 0 0}
+.tabbar a:hover{color:var(--ink);background:var(--surface)}
+.tabbar a.on{color:var(--ink);border-bottom-color:var(--s1);background:var(--surface)}
+.tabbar a.all{margin-inline-start:auto}
+.tabp[hidden]{display:none}
+.tabp>.tabh{display:none;font-size:1.05rem;color:var(--muted);margin:26px 0 10px;border-bottom:1px solid var(--border);padding-bottom:6px}
+body.tab-all .tabp>.tabh{display:block}
+.tlink{white-space:nowrap;font-weight:600;color:var(--s1);text-decoration:none}.tlink:hover{text-decoration:underline}
+details.pmore{margin:4px 0 10px}details.pmore>summary{cursor:pointer;font-weight:600;color:var(--s1)}
+@media (max-width:560px){.tabbar a{padding:7px 11px 8px;font-size:.92rem}}
+@media print{.tabbar{display:none}}
+</style>"""
+
+TAB_JS = r"""<script>(function(){
+var bar=document.querySelector(".tabbar");if(!bar)return;
+var tabs=[].slice.call(bar.querySelectorAll("a[data-tab]")),panes=[].slice.call(document.querySelectorAll(".tabp"));
+function cur(){var m=location.hash.match(/^#tab-([a-z]+)$/);var t=m?m[1]:"summary";
+ return tabs.some(function(a){return a.getAttribute("data-tab")===t})?t:"summary"}
+function show(){var t=cur(),all=t==="all";
+ panes.forEach(function(p){p.hidden=!(all||p.getAttribute("data-tab")===t)});
+ tabs.forEach(function(a){var on=a.getAttribute("data-tab")===t;a.classList.toggle("on",on);a.setAttribute("aria-selected",on?"true":"false");
+  if(on&&a.scrollIntoView&&bar.scrollWidth>bar.clientWidth)a.scrollIntoView({block:"nearest",inline:"nearest"})});
+ document.body.classList.toggle("tab-all",all);
+ try{window.dispatchEvent(new Event("resize"))}catch(e){}
+ try{document.dispatchEvent(new CustomEvent("tabchange",{detail:t}))}catch(e){}}
+window.addEventListener("hashchange",function(){show();if(bar.getBoundingClientRect().top<0)window.scrollTo(0,bar.offsetTop)});
+show();
+})();</script>"""
+
+
+class _TopLevel(HTMLParser):
+    """Offsets of the direct children of <div class="wrap"> in a rendered page."""
+    VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+
+    def __init__(self, text):
+        super().__init__(convert_charrefs=False)
+        self.text = text
+        self.lines = [0]
+        for m in re.finditer("\n", text):
+            self.lines.append(m.end())
+        self.depth = None   # None until the wrap opens; then depth inside it
+        self.kids = []      # (start, end, tag, attrs)
+        self.cur = None
+        self.inner = None   # (start, end) of the wrap's content
+
+    def off(self):
+        ln, col = self.getpos()
+        return self.lines[ln - 1] + col
+
+    def handle_starttag(self, tag, attrs):
+        if self.inner and self.inner[1] is not None:
+            return
+        a = dict(attrs)
+        if self.depth is None:
+            if tag == "div" and "wrap" in (a.get("class") or "").split():
+                self.depth = 0
+                self.inner = [self.text.index(">", self.off()) + 1, None]
+            return
+        if tag in self.VOID:
+            return
+        if self.depth == 0:
+            self.cur = (self.off(), tag, a)
+        self.depth += 1
+
+    def handle_endtag(self, tag):
+        if self.depth is None or (self.inner and self.inner[1] is not None) or tag in self.VOID:
+            return
+        if self.depth == 0:
+            self.inner[1] = self.off()
+            return
+        self.depth -= 1
+        if self.depth == 0 and self.cur:
+            start, t, a = self.cur
+            self.kids.append((start, self.text.index(">", self.off()) + 1, t, a))
+            self.cur = None
+
+
+def _kid_key(tag, a):
+    cls = (a.get("class") or "").split()
+    if tag in ("header", "script", "style"):
+        return tag
+    if "wbar" in cls:
+        return "wbar"
+    if "cw" in cls:
+        return "cw"
+    if "verdict" in cls:
+        return "verdict"
+    if "callout" in cls:
+        return "callout"
+    return a.get("id") or "callout"
+
+
+def tabify(page, D):
+    """Split a rendered report page into the topic tabs: the header and the window bar stay above the tab bar, every other
+    block goes to the tab of its section, and the efficiency sections join the tabs they belong to."""
+    tp = _TopLevel(page)
+    tp.feed(page)
+    if not tp.inner or tp.inner[1] is None:
+        return page
+    common, blocks = [], {}
+    for start, end, tag, a in tp.kids:
+        k = _kid_key(tag, a)
+        h = page[start:end]
+        if k in COMMON:
+            common.append(h)
+        else:
+            blocks.setdefault(k, []).append(h)
+    pre = {}
+    if D.get("efficiency"):
+        title, sub, wbar, secs, dnote, rnote = _eff_secs(D)
+        for sid, h in secs:
+            if sid in ("status", "problems"):
+                continue  # the tiles are the report's own tabs now; the problems are all in the box of the summary tab
+            if sid == "method":
+                sid = "eff-method"
+                h = h.replace('<section id="method"><h2>این عددها چگونه ساخته می‌شوند</h2>', '<section id="eff-method"><h2>روش تحلیل کارایی</h2>', 1)
+            blocks.setdefault(sid, []).append(h)
+        for t in ("sessions", "context", "tools"):
+            pre[t] = rnote
+        pre["context"] += dnote
+        pre["tools"] += dnote
+    panes, bar = [], []
+    for k, title, ids in TABS:
+        body = "".join(h for sid in ids for h in blocks.pop(sid, []))
+        if k == "method":
+            body += "".join(h for hs in blocks.values() for h in hs)  # anything not placed above
+        if not body.strip():
+            continue
+        bar.append(f'<a href="#tab-{k}" data-tab="{k}" role="tab">{esc(title)}</a>')
+        panes.append(f'<div class="tabp" id="pane-{k}" data-tab="{k}" role="tabpanel"><h2 class="tabh">{esc(title)}</h2>{pre.get(k, "")}{body}</div>')
+    bar.append('<a href="#tab-all" data-tab="all" role="tab" class="all" title="همهٔ زبانه‌ها در یک صفحه، برای چاپ یا جست‌وجو">همه</a>')
+    tabs = f'<nav class="tabbar" role="tablist" aria-label="موضوع‌های گزارش">{"".join(bar)}</nav>{"".join(panes)}{TAB_JS}'
+    a, b = tp.inner
+    out = page[:a] + "\n" + "\n".join(common) + "\n" + tabs + "\n" + page[b:]
+    return out.replace("</head>", TAB_CSS + "</head>", 1)
+
+
+TEMPLATE = r'''
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>@@TITLE@@</title>
+<style>
+:root{
+  color-scheme:light;
+  --page:#f9f9f7; --surface:#fcfcfb; --ink:#0b0b0b; --ink2:#52514e; --muted:#6e6c66; --grid:#e1e0d9; --axis:#c3c2b7; --border:rgba(11,11,11,.10);
+  --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --so:#898781; --bar:#6f6e69;
+  --crit:#d03b3b; --crit-bg:#fbeaea; --crit-ink:#8f1f1f; --warn-bg:#fdf3dc; --ok-bg:#e8f4ea; --neutral-bg:#efeeea;
+  --hatch:rgba(11,11,11,.0);
+  --font:"Segoe UI",Tahoma,"Noto Sans Arabic","Noto Naskh Arabic",system-ui,-apple-system,sans-serif;
+}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){
+  color-scheme:dark;
+  --page:#0d0d0d; --surface:#1a1a19; --ink:#ffffff; --ink2:#c3c2b7; --muted:#a09f96; --grid:#2c2c2a; --axis:#383835; --border:rgba(255,255,255,.10);
+  --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --so:#898781; --bar:#a8a79c;
+  --crit:#e25d5d; --crit-bg:#2b1717; --crit-ink:#ffb4b4; --warn-bg:#2b2412; --ok-bg:#14261a; --neutral-bg:#222221;
+}}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --page:#0d0d0d; --surface:#1a1a19; --ink:#ffffff; --ink2:#c3c2b7; --muted:#a09f96; --grid:#2c2c2a; --axis:#383835; --border:rgba(255,255,255,.10);
+  --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --so:#898781; --bar:#a8a79c;
+  --crit:#e25d5d; --crit-bg:#2b1717; --crit-ink:#ffb4b4; --warn-bg:#2b2412; --ok-bg:#14261a; --neutral-bg:#222221;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--page);color:var(--ink);font:15px/1.75 var(--font);}
+.wrap{max-width:1100px;margin:0 auto;padding:20px 16px 56px}
+.lat{font-family:"Segoe UI",Consolas,system-ui,sans-serif;unicode-bidi:isolate;direction:ltr}
+h1{font-size:1.45rem;line-height:1.4;margin:0 0 4px}
+h2{font-size:1.15rem;margin:0 0 4px;line-height:1.5}
+.sub{color:var(--ink2);font-size:.86rem;margin:0 0 18px}
+section{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:18px 18px 16px;margin:0 0 16px}
+section>.lede{color:var(--ink2);font-size:.9rem;margin:0 0 12px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-inline-end:8px;flex:none}
+.s1{background:var(--s1)}.s2{background:var(--s2)}.s3{background:var(--s3)}.s4{background:var(--s4)}.so{background:var(--so)}.bar{background:var(--bar)}
+
+/* verdict */
+.verdict{display:flex;gap:14px;align-items:flex-start;border-radius:12px;padding:16px 18px;margin:0 0 16px;border:1px solid var(--border);border-inline-start:6px solid var(--muted);background:var(--neutral-bg)}
+.verdict.critical{background:var(--crit-bg);border-inline-start-color:var(--crit)}
+.verdict.warning{background:var(--warn-bg);border-inline-start-color:var(--s4)}
+.verdict.ok{background:var(--ok-bg);border-inline-start-color:var(--s3)}
+.verdict .vi{width:30px;height:30px;flex:none;color:var(--crit);margin-top:2px}
+.verdict.warning .vi{color:var(--s4)}.verdict.ok .vi,.verdict.none .vi,.verdict.past .vi{color:var(--muted)}
+.verdict .vl{font-size:.78rem;font-weight:700;letter-spacing:0;color:var(--crit-ink);margin:0}
+.verdict:not(.critical) .vl{color:var(--ink2)}
+.verdict h2{font-size:1.2rem;line-height:1.6;margin:0 0 6px}
+.verdict p{margin:0;color:var(--ink2);font-size:.93rem}
+
+/* tiles */
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:0 0 12px}
+.tile{border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:var(--page)}
+.tile .tl{font-size:.8rem;color:var(--ink2)}
+.tile .tv{font-size:1.5rem;font-weight:700;line-height:1.35;margin:2px 0}
+.tile .ts{font-size:.78rem;color:var(--muted);line-height:1.55}
+.tile.crit .tv{color:var(--crit)}
+.tile.aging .ts{color:var(--ink2)} .tile.stale .tv{color:var(--ink2)}
+.chartbox{position:relative;width:100%;margin:6px 0 4px}
+.chartbox svg{display:block;width:100%;height:auto;overflow:visible}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:.8rem;color:var(--ink2);margin:6px 0 0}
+.legend span{display:inline-flex;align-items:center}
+.legend i{display:inline-block;width:18px;height:0;border-top:2px solid var(--ink);margin-inline-end:6px}
+.legend i.dash{border-top-style:dashed}.legend i.crit{border-top-color:var(--crit)}
+.legend b.band{display:inline-block;width:14px;height:12px;background:var(--crit);opacity:.2;margin-inline-end:6px;border-radius:2px}
+.note{font-size:.84rem;color:var(--ink2);margin:10px 0 0}
+.empty{color:var(--ink2)}
+
+/* svg text */
+svg text{font-family:var(--font);fill:var(--ink2);font-size:11.5px}
+svg .t-ink{fill:var(--ink);font-weight:600}
+svg .grid{stroke:var(--grid);stroke-width:1}
+svg .axis{stroke:var(--axis);stroke-width:1}
+svg .line{stroke:var(--ink);stroke-width:2;fill:none;stroke-linejoin:round;stroke-linecap:round}
+svg .fc{stroke:var(--ink2);stroke-width:2;fill:none;stroke-dasharray:6 5}
+svg .fc.over{stroke:var(--crit)}
+svg .lim{stroke:var(--crit);stroke-width:1.5}
+svg .band{fill:var(--crit);opacity:.14}
+svg .mk{fill:var(--ink);stroke:var(--surface);stroke-width:2}
+svg .mkc{fill:var(--crit);stroke:var(--surface);stroke-width:2}
+svg .far{fill:var(--bar)}svg .f1{fill:var(--s1)}svg .f2{fill:var(--s2)}svg .f3{fill:var(--s3)}svg .f4{fill:var(--s4)}svg .fo{fill:var(--so)}svg .fb{fill:var(--bar)}svg .fi{fill:var(--ink)}
+svg .seg{stroke:var(--surface);stroke-width:2}
+svg .future{fill:none;stroke:var(--axis);stroke-dasharray:4 4}
+svg .hit{fill:transparent}
+svg .line.pre{stroke:var(--muted);stroke-dasharray:5 4}
+svg .preband{fill:var(--muted);opacity:.08}
+svg .rsl{stroke:var(--ink2);stroke-width:1.5;stroke-dasharray:3 3}
+svg .mkp{fill:var(--muted);stroke:var(--surface);stroke-width:2}
+svg .dpre{opacity:.38}
+.legend i.pre{border-top-color:var(--muted)}
+
+/* project rows */
+.phead,.prow{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr) minmax(0,1.6fr) minmax(0,1.6fr) minmax(0,.8fr) minmax(0,1.25fr);gap:6px 16px;align-items:center}
+.phead{font-size:.78rem;color:var(--muted);border-bottom:1px solid var(--grid);padding:0 0 6px}
+.prow{padding:11px 0;border-bottom:1px solid var(--grid)}
+.prow:last-of-type{border-bottom:0}
+.pn{display:flex;flex-wrap:wrap;align-items:center;gap:0 0;line-height:1.5}
+.pn .lat{font-weight:600}
+.pn .pm{flex-basis:100%;font-size:.76rem;color:var(--muted);padding-inline-start:18px}
+.pp b{display:block;font-size:1.15rem;line-height:1.35}.pp span{font-size:.78rem;color:var(--muted)}
+.pb{display:flex;align-items:center;gap:8px}
+.pb em{font-style:normal;font-size:.88rem;min-width:3.2em}
+.track{flex:1;height:10px;background:var(--grid);border-radius:3px;overflow:hidden;position:relative}
+.track i{display:block;height:100%;border-radius:0 3px 3px 0}
+html[dir=rtl] .track i{border-radius:3px 0 0 3px}
+.track i.hatch{background-color:transparent;position:relative;box-shadow:inset 0 0 0 1.5px var(--hc,var(--ink2))}
+.track i.hatch.s1{--hc:var(--s1);background-image:repeating-linear-gradient(45deg,var(--s1) 0 2px,transparent 2px 5px)}
+.track i.hatch.s2{--hc:var(--s2);background-image:repeating-linear-gradient(45deg,var(--s2) 0 2px,transparent 2px 5px)}
+.track i.hatch.s3{--hc:var(--s3);background-image:repeating-linear-gradient(45deg,var(--s3) 0 2px,transparent 2px 5px)}
+.track i.hatch.s4{--hc:var(--s4);background-image:repeating-linear-gradient(45deg,var(--s4) 0 2px,transparent 2px 5px)}
+.track i.hatch.so{--hc:var(--so);background-image:repeating-linear-gradient(45deg,var(--so) 0 2px,transparent 2px 5px)}
+.track i.hatch{background-color:transparent}
+.ps,.pw{font-size:.9rem}
+.pw{color:var(--ink2)}
+
+/* models */
+.mrow{display:grid;grid-template-columns:minmax(120px,190px) 1fr minmax(0,16em);gap:8px 14px;align-items:center;padding:7px 0}
+.mn{font-size:.86rem;direction:ltr;text-align:right}
+.mv b{font-size:.95rem;font-weight:600}.mv small{display:block;color:var(--muted);font-size:.76rem;line-height:1.4}
+
+/* tables */
+table{border-collapse:collapse;width:100%;font-size:.86rem}
+th,td{padding:6px 8px;text-align:start;border-bottom:1px solid var(--grid);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:.78rem}
+td.n{font-variant-numeric:tabular-nums}
+details{margin:10px 0 0}
+summary{cursor:pointer;color:var(--ink2);font-size:.84rem}
+details>.inner{margin-top:8px;overflow-x:auto}
+div.inner{overflow-x:auto;max-width:100%}
+a{color:inherit}
+
+/* sessions */
+.shead,.srow{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,1.1fr) minmax(0,2.2fr) minmax(0,.9fr) minmax(0,.9fr) 5.5em;gap:4px 14px;align-items:center}
+.shead{font-size:.78rem;color:var(--muted);border-bottom:1px solid var(--grid);padding:0 0 6px}
+.srow{padding:9px 0;border-bottom:1px solid var(--grid);font-size:.88rem}
+.srow:last-of-type{border-bottom:0}
+.sk{display:flex;align-items:flex-start;gap:0}
+.sk .rk{min-width:1.8em;color:var(--muted);font-size:.8rem;padding-top:1px}
+.sk .dot{margin-top:7px}
+.sk .sx{display:flex;flex-direction:column;align-items:flex-start;min-width:0}
+.sk .st{font-weight:600;display:block}.sk .sp{color:var(--muted);font-size:.78rem;display:block;line-height:1.5}
+.sv b{display:block;line-height:1.35}.sv span{font-size:.76rem;color:var(--muted)}
+.sd,.sr,.sa{color:var(--ink2);font-size:.84rem}
+.sid{font-family:Consolas,monospace;font-size:.78rem;color:var(--muted);text-align:left}
+
+ul.method{margin:0;padding-inline-start:1.2em}
+ul.method li{margin:0 0 6px;font-size:.9rem;color:var(--ink2)}
+ul.method b{color:var(--ink);font-weight:600}
+.tech{background:transparent;border-style:dashed;padding:12px 18px}
+.tech h2{font-size:.9rem;color:var(--muted);font-weight:600}
+.tech,.tech *{font-size:.78rem}
+.tech dl{margin:8px 0 0;color:var(--muted)}
+.tech dt{float:right;clear:right;width:8.5em;font-weight:600}
+.tech dd{margin:0 0 6px;padding-inline-start:9em;line-height:1.7;overflow-wrap:anywhere}
+.tech details{margin:0}.tech summary{color:var(--muted)}
+
+/* stacked bars (models by project, projects by model, token types) */
+:root{--m1:#e87ba4;--m2:#008300;--m3:#4a3aa7;--mo:#a8a79c;--t1:#86b6ef;--t2:#3987e5;--t3:#104281}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){--m1:#d55181;--m2:#008300;--m3:#9085e9;--mo:#6f6e69;--t1:#86b6ef;--t2:#3987e5;--t3:#184f95}}
+:root[data-theme="dark"]{--m1:#d55181;--m2:#008300;--m3:#9085e9;--mo:#6f6e69;--t1:#86b6ef;--t2:#3987e5;--t3:#184f95}
+.m1{background:var(--m1)}.m2{background:var(--m2)}.m3{background:var(--m3)}.mo{background:var(--mo)}
+.t1{background:var(--t1)}.t2{background:var(--t2)}.t3{background:var(--t3)}
+.old{background-image:repeating-linear-gradient(45deg,var(--surface) 0 2px,transparent 2px 6px)}
+.hb{height:14px;width:100%}
+.hbt{display:flex;gap:2px;height:100%}
+.hbt i{display:block;height:100%;min-width:3px}
+.hbt i:first-child{border-radius:0 4px 4px 0}.hbt i:last-child{border-radius:4px 0 0 4px}.hbt i:only-child{border-radius:4px}
+.legend.sw{margin:0 0 8px}
+.badge{display:inline-block;font-size:.7rem;line-height:1.5;padding:0 6px;margin-inline-start:6px;border-radius:4px;background:var(--warn-bg);color:var(--ink2);border:1px solid var(--border)}
+.callout{border-radius:12px;padding:14px 18px;margin:0 0 16px;border:1px solid var(--border);border-inline-start:6px solid var(--s4);background:var(--warn-bg)}
+.callout h2{font-size:1.05rem;margin:0 0 6px}.callout ul{margin:0;padding-inline-start:1.2em;color:var(--ink2);font-size:.9rem}
+.callout .vl{font-size:.78rem;font-weight:700;color:var(--ink2);margin:0}
+h3{font-size:.95rem;margin:14px 0 4px;color:var(--ink2)}
+table.tt{margin:0 0 12px}
+.note.reset{border-inline-start:3px solid var(--s4);padding-inline-start:10px}
+/* day x hour heatmap: one blue hue, light to dark (dark mode: dark to light) */
+:root{--h0:#ecebe5;--h1:#c4daf5;--h2:#86b6ef;--h3:#3987e5;--h4:#1f63b8;--h5:#104281}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){--h0:#262624;--h1:#173a63;--h2:#1f5596;--h3:#2f74c9;--h4:#5b9ae6;--h5:#a9cdf5}}
+:root[data-theme="dark"]{--h0:#262624;--h1:#173a63;--h2:#1f5596;--h3:#2f74c9;--h4:#5b9ae6;--h5:#a9cdf5}
+svg .hm.h0{fill:var(--h0)}svg .hm.h1{fill:var(--h1)}svg .hm.h2{fill:var(--h2)}svg .hm.h3{fill:var(--h3)}svg .hm.h4{fill:var(--h4)}svg .hm.h5{fill:var(--h5)}
+.legend.hlg{gap:6px 4px;align-items:center}.legend.hlg i{width:16px;height:12px;border:0;border-radius:2px;margin:0}
+.legend.hlg i.h0{background:var(--h0)}.legend.hlg i.h1{background:var(--h1)}.legend.hlg i.h2{background:var(--h2)}.legend.hlg i.h3{background:var(--h3)}.legend.hlg i.h4{background:var(--h4)}.legend.hlg i.h5{background:var(--h5)}
+.legend.hlg .gap{margin-inline-start:14px}
+table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;white-space:nowrap}
+#tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--surface);border-radius:6px;padding:6px 9px;font-size:.78rem;line-height:1.55;max-width:280px;display:none}
+
+@media (max-width:760px){
+  .phead,.shead{display:none}
+  .prow{grid-template-columns:1fr 1fr;gap:8px 14px;padding:14px 0}
+  .prow .pn{grid-column:1/2}.prow .pp{grid-column:2/3;text-align:end}
+  .prow .pb{grid-column:1/-1}
+  .prow [data-label]::before,.srow [data-label]::before{content:attr(data-label);display:block;font-size:.72rem;color:var(--muted);line-height:1.4}
+  .prow .pb[data-label]{flex-wrap:wrap}.prow .pb[data-label]::before{flex-basis:100%}
+  .prow .ps,.prow .pw{grid-column:auto}
+  .srow{grid-template-columns:1fr 1fr;padding:12px 0}
+  .srow .sk{grid-column:1/-1}
+  .srow .sd{grid-column:1/-1}
+  .srow .sid{grid-column:1/-1;text-align:right;direction:ltr}
+  .srow .sv{grid-column:auto}
+  .mrow{grid-template-columns:1fr auto;gap:2px 10px}
+  .mrow .mn{grid-column:1/2;text-align:right}.mrow .mb{grid-column:1/-1;grid-row:2}.mrow .mv{grid-column:2/3;grid-row:1;text-align:end}
+  .tech dt{float:none;width:auto}.tech dd{padding-inline-start:0}
+  section{padding:14px 14px 12px}
+  .verdict{padding:14px}.verdict .vi{width:24px;height:24px}
+}
+@media (max-width:640px){.tiles{grid-template-columns:1fr 1fr}.verdict h2{font-size:1.02rem}.verdict p{font-size:.88rem}}
+@media (max-width:460px){
+  .tiles{grid-template-columns:1fr 1fr;gap:8px}
+  .tile .tv{font-size:1.2rem}
+  h1{font-size:1.25rem}
+}
+@media print{body{background:#fff}section{break-inside:avoid}}
+</style>
+@@EFFCSS@@
+</head>
+<body>
+<div class="wrap">
+<header>
+<h1>@@TITLE@@</h1>
+<p class="sub">@@HEADSUB@@</p>
+@@XLINKS@@
+</header>
+@@WBAR@@
+
+<div class="verdict @@ST@@" role="status">
+  @@VICON@@
+  <div><p class="vl">@@VLABEL@@</p><h2>@@VT@@</h2><p>@@VB@@</p></div>
+</div>
+@@OLDBOX@@
+
+<section id="status">
+<h2>وضعیت و پیش‌بینی</h2>
+<div class="tiles">@@TILES@@</div>
+<div class="chartbox" id="c-fc" role="img" aria-label="نمودار مصرف انباشتهٔ هفته و پیش‌بینی تا بازنشانی"></div>
+<div class="legend" id="lg-fc"><span><i></i>مصرف انباشته (ثبت‌های همین رایانه)</span><span id="lg-dash"><i class="dash crit"></i>پیش‌بینی با آهنگ ۲۴ ساعت گذشته</span><span><i class="crit"></i>سقف ۱۰۰٪</span><span id="lg-band"><b class="band"></b>پس از رسیدن به سقف تا بازنشانی</span><span id="lg-pre"><i class="dash pre"></i>پیش از بازنشانی رایگان؛ دیگر حساب نمی‌شود</span></div>
+<p class="note">@@CALIB@@</p>
+@@RESETNOTE@@
+</section>
+
+@@VALIDSEC@@
+
+@@IF_projects@@<section id="projects">
+<h2>سهم پروژه‌ها</h2>
+<p class="lede">@@PREV@@ @@PBARS@@</p>
+@@PHEAD@@
+@@PROJECTS@@
+@@PTOT@@
+</section>@@/IF@@
+
+@@IF_models@@<section id="models">
+<h2>سهم مدل‌ها</h2>
+<p class="lede">@@MODELNOTE@@</p>
+@@MODELS@@
+</section>@@/IF@@
+
+@@PROJMODELSEC@@
+
+@@TOKENSEC@@
+
+@@IF_days@@<section id="days">
+<h2>مصرف روزانه</h2>
+<p class="lede">@@DAYLEDE@@</p>
+<div class="chartbox" id="c-days" role="img" aria-label="مصرف هر روز از پنجره، به درصد سقف و به تفکیک پروژه"></div>
+<div class="legend" id="lg-proj"></div>
+<details><summary>جدول روزها</summary><div class="inner"><table><thead><tr><th>روز</th><th>@@COLU@@</th><th>انباشته</th><th>ارزش معادل API</th><th>پرمصرف‌ترین پروژه</th></tr></thead><tbody>@@DAYROWS@@</tbody></table></div></details>
+</section>@@/IF@@
+
+@@IF_hours@@<section id="hours">
+<h2>مصرف در ساعت‌های شبانه‌روز</h2>
+<p class="lede">@@HOURLEDE@@ @@PEAKTXT@@</p>
+<div class="chartbox" id="c-hours" role="img" aria-label="مصرف هفته به تفکیک ساعت شبانه‌روز"></div>
+<details><summary>جدول ساعت‌ها</summary><div class="inner"><table><thead><tr><th>ساعت</th><th>@@COLU@@</th><th>ارزش معادل API</th></tr></thead><tbody>@@HOURROWS@@</tbody></table></div></details>
+<h3>هر روز، ساعت به ساعت</h3>
+<p class="lede">@@HEATLEDE@@</p>
+<div class="chartbox" id="c-heat" role="img" aria-label="نقشهٔ حرارتی مصرف به تفکیک روز و ساعت"></div>
+<div class="legend hlg"><span>بی‌مصرف</span><i class="h0"></i><span class="gap">کم</span><i class="h1"></i><i class="h2"></i><i class="h3"></i><i class="h4"></i><i class="h5"></i><span>زیاد</span></div>
+<details><summary>جدول روز و ساعت (@@COLU@@)</summary><div class="inner"><table class="heat"><thead><tr><th>روز</th><th>۰۰</th><th>۰۱</th><th>۰۲</th><th>۰۳</th><th>۰۴</th><th>۰۵</th><th>۰۶</th><th>۰۷</th><th>۰۸</th><th>۰۹</th><th>۱۰</th><th>۱۱</th><th>۱۲</th><th>۱۳</th><th>۱۴</th><th>۱۵</th><th>۱۶</th><th>۱۷</th><th>۱۸</th><th>۱۹</th><th>۲۰</th><th>۲۱</th><th>۲۲</th><th>۲۳</th><th>جمع</th></tr></thead><tbody>@@HEATROWS@@</tbody></table></div></details>
+</section>@@/IF@@
+
+@@IF_sessions@@<section id="sessions">
+<h2>پرمصرف‌ترین نشست‌ها</h2>
+<p class="lede">@@SESSNOTE@@</p>
+<div class="shead"><span>عنوان و پروژه</span><span>@@COLU@@</span><span>بازهٔ فعالیت</span><span>پاسخ‌ها</span><span>زیرعامل</span><span>شناسه</span></div>
+@@SESS@@
+</section>@@/IF@@
+
+@@COSTSEC@@
+
+<section id="method">
+<h2>این عددها چگونه ساخته می‌شوند</h2>
+<ul class="method">@@METHOD@@</ul>
+</section>
+
+@@IF_files@@<section id="files">
+<h2>فایل‌های تولیدشده</h2>
+<p class="lede">همهٔ فایل‌ها کنار همین گزارش، در پوشهٔ همین هفته هستند.</p>
+<table><thead><tr><th>فایل</th><th>محتوا</th></tr></thead><tbody>@@FILES@@</tbody></table>
+</section>@@/IF@@
+
+<section class="tech" id="tech">
+<h2>جزئیات فنی</h2>
+@@TECH@@
+</section>
+</div>
+<div id="tip"></div>
+
+<script type="application/json" id="data">@@DATA@@</script>
+<script>
+(function(){
+"use strict";
+var D=JSON.parse(document.getElementById("data").textContent);
+var FAD="۰۱۲۳۴۵۶۷۸۹";
+function fa(n,d){d=d||0;var s=Number(n).toFixed(d);var neg=s[0]==="-";if(neg)s=s.slice(1);var p=s.split(".");
+ p[0]=p[0].replace(/\B(?=(\d{3})+(?!\d))/g,"٬");s=p.join("٫").replace(/\d/g,function(c){return FAD[+c]});return (neg?"−":"")+s}
+var HAS=D.rate!==null&&D.rate!==undefined;
+function val(p){return HAS?p/D.rate:p} // usd -> chart unit
+function unit(v,d){return HAS?fa(v,d===undefined?1:d)+"٪":fa(v,0)+" دلار"}
+function lab(v){return HAS?fa(v,1):fa(v,0)}
+function nice(m){var raw=m/4;if(!(raw>0))return 1;var p=Math.pow(10,Math.floor(Math.log(raw)/Math.LN10)),c=[1,2,5,10],i;for(i=0;i<4;i++){if(c[i]*p>=raw*0.999)return c[i]*p}return 10*p}
+function ticks(ymax,step){var a=[],n=Math.round(ymax/step),i;for(i=0;i<=n;i++)a.push(Math.round(i*step*1e6)/1e6);return a}
+function tf(v,step){return fa(v,step<1?1:0)}
+var NS="http://www.w3.org/2000/svg";
+function el(t,a,txt){var e=document.createElementNS(NS,t);var rtl=t==="text"&&txt!==undefined&&/[؀-ۿ]/.test(txt);
+ for(var k in a){var v=a[k];if(rtl&&k==="text-anchor")v=v==="end"?"start":(v==="start"?"end":v);e.setAttribute(k,v)}
+ if(rtl){e.style.direction="rtl";if(!a["text-anchor"])e.setAttribute("text-anchor","end")}if(txt!==undefined)e.textContent=txt;return e}
+var tip=document.getElementById("tip");
+function showTip(e,t){tip.textContent=t;tip.style.display="block";var x=e.clientX,y=e.clientY;var w=tip.offsetWidth;
+ var left=Math.min(Math.max(8,x-w/2),window.innerWidth-w-8);tip.style.left=left+"px";tip.style.top=Math.max(8,y-tip.offsetHeight-14)+"px"}
+function hideTip(){tip.style.display="none"}
+function bind(n,t){n.addEventListener("pointermove",function(e){e.stopPropagation();showTip(e,t)});n.addEventListener("pointerdown",function(e){e.stopPropagation();showTip(e,t)});n.addEventListener("pointerleave",hideTip)}
+document.querySelectorAll("[data-tip]").forEach(function(n){bind(n,n.getAttribute("data-tip"))});
+document.addEventListener("scroll",hideTip,{passive:true});
+
+function mount(id,h,build){var box=document.getElementById(id);var w=box.clientWidth||320;var svg=el("svg",{viewBox:"0 0 "+w+" "+h,width:w,height:h,"direction":"ltr"});
+ box.innerHTML="";box.appendChild(svg);build(svg,w,h)}
+
+/* ---------- forecast chart ---------- */
+function drawForecast(){
+ var fcOn=D.state!=="past";
+ if(D.state==="none"||!HAS){document.getElementById("c-fc").style.display="none";document.getElementById("lg-fc").style.display="none";return}
+ document.getElementById("lg-band").style.display=(D.hit&&fcOn)?"":"none";document.getElementById("lg-dash").style.display=fcOn?"":"none";
+ document.getElementById("lg-pre").style.display=D.resetAt?"":"none";
+ var w=document.getElementById("c-fc").clientWidth||320,narrow=w<520,h=narrow?250:290;
+ mount("c-fc",h,function(svg,w,h){
+  if(D.state==="none"){return}
+  var ml=narrow?34:40,mr=narrow?10:16,mt=14,mb=narrow?28:30;
+  var lastv=D.line[D.line.length-1][1];var top=fcOn?Math.max(D.atReset,D.nowEst,lastv):lastv;var ymax=Math.max(110,Math.ceil((top+4)/10)*10);
+  var X=function(t){return ml+(t-D.start)/(D.end-D.start)*(w-ml-mr)},Y=function(v){return mt+(1-v/ymax)*(h-mt-mb)};
+  [0,25,50,75].forEach(function(v){svg.appendChild(el("line",{x1:ml,x2:w-mr,y1:Y(v),y2:Y(v),class:v?"grid":"axis"}));
+    svg.appendChild(el("text",{x:ml-6,y:Y(v)+4,"text-anchor":"end"},fa(v)))});
+  svg.appendChild(el("text",{x:ml-6,y:Y(100)+4,"text-anchor":"end",class:"t-ink"},fa(100)));
+  D.ticks.forEach(function(t,i){var x=X(t.ms);svg.appendChild(el("line",{x1:x,x2:x,y1:h-mb,y2:h-mb+4,class:"axis"}));
+    if(narrow&&i%2===1)return;if(true){svg.appendChild(el("text",{x:x,y:h-mb+17,"text-anchor":i===0?"start":(i===D.ticks.length-1?"end":"middle")},t.label))}});
+  if(D.hit){svg.appendChild(el("rect",{x:X(D.hit),y:mt,width:X(D.end)-X(D.hit),height:h-mt-mb,class:"band"}))}
+  svg.appendChild(el("line",{x1:ml,x2:w-mr,y1:Y(100),y2:Y(100),class:"lim"}));
+  svg.appendChild(el("text",{x:ml+6,y:Y(100)-6,class:"t-ink"},"سقف ۱۰۰٪"));
+  var RA=D.resetAt,pre=[],post=[];D.line.forEach(function(p){(RA&&p[0]<RA?pre:post).push(p)});
+  function pth(a){var d="";a.forEach(function(p,i){d+=(i?"L":"M")+X(p[0]).toFixed(1)+" "+Y(p[1]).toFixed(1)});return d}
+  if(RA){var rx=X(RA);svg.appendChild(el("rect",{x:X(D.start),y:mt,width:Math.max(rx-X(D.start),0),height:h-mt-mb,class:"preband"}));
+   if(pre.length>1)svg.appendChild(el("path",{d:pth(pre),class:"line pre"}));
+   svg.appendChild(el("line",{x1:rx,x2:rx,y1:mt,y2:h-mb,class:"rsl"}));
+   svg.appendChild(el("text",{x:rx+5,y:mt+12,"text-anchor":"start",class:"t-ink"},"بازنشانی "+D.resetLabel))}
+  if(post.length>1)svg.appendChild(el("path",{d:pth(post),class:"line"}));
+  var last=D.line[D.line.length-1];
+  if(fcOn)svg.appendChild(el("path",{d:"M"+X(last[0]).toFixed(1)+" "+Y(last[1]).toFixed(1)+"L"+X(D.now).toFixed(1)+" "+Y(D.nowEst).toFixed(1)+"L"+X(D.end).toFixed(1)+" "+Y(D.atReset).toFixed(1),class:D.hit?"fc over":"fc"}));
+  D.line.forEach(function(p,i){if(i===0||(RA&&p[0]===RA))return;var isPre=RA&&p[0]<RA;var c=el("circle",{cx:X(p[0]),cy:Y(p[1]),r:3.5,class:isPre?"mkp":"mk"});svg.appendChild(c);
+    var hit=el("circle",{cx:X(p[0]),cy:Y(p[1]),r:14,class:"hit"});svg.appendChild(hit);bind(hit,(isPre?"پیش از بازنشانی، دیگر حساب نمی‌شود: ":"مصرف انباشته: ")+fa(p[1],1)+"٪")});
+  if(!fcOn)return;
+  var nx=X(D.now),ny=Y(D.nowEst);
+  svg.appendChild(el("circle",{cx:nx,cy:ny,r:5,class:"mk"}));
+  svg.appendChild(el("text",{x:nx-8,y:ny+24,"text-anchor":"end",class:"t-ink"},"اکنون "+fa(D.nowEst,1)+"٪"));
+  if(D.hit){var hx=X(D.hit);svg.appendChild(el("circle",{cx:hx,cy:Y(100),r:5,class:"mkc"}));
+    svg.appendChild(el("text",{x:hx-8,y:Y(100)-8,"text-anchor":"end",class:"t-ink"},narrow?D.hitLabel:D.hitLabel+" — ۱۰۰٪"))}
+  svg.appendChild(el("circle",{cx:X(D.end),cy:Y(D.atReset),r:4.5,class:D.atReset>100?"mkc":"mk"}));
+  if(!narrow)svg.appendChild(el("text",{x:w-mr,y:Y(D.atReset)+34,"text-anchor":"end"},"پایان "+fa(D.atReset,1)+"٪"));
+ });
+}
+
+/* ---------- days chart ---------- */
+function drawDays(){
+ var w=document.getElementById("c-days").clientWidth||320,narrow=w<520,h=narrow?230:270;
+ mount("c-days",h,function(svg,w,h){
+  var ml=narrow?30:40,mr=8,mt=22,mb=narrow?44:44;var n=D.days.length;
+  var vals=D.days.map(function(d){return d.future?0:d.v});var ymax=Math.max.apply(null,vals.concat([0.0001]));
+  var step=nice(ymax);ymax=Math.ceil(ymax/step-1e-9)*step;
+  var Y=function(v){return mt+(1-v/ymax)*(h-mt-mb)},bw=(w-ml-mr)/n,bar=Math.min(52,bw*.62);
+  ticks(ymax,step).forEach(function(v){svg.appendChild(el("line",{x1:ml,x2:w-mr,y1:Y(v),y2:Y(v),class:v?"grid":"axis"}));svg.appendChild(el("text",{x:ml-6,y:Y(v)+4,"text-anchor":"end"},tf(v,step)))});
+  if(!HAS)svg.appendChild(el("text",{x:ml-6,y:mt-10,"text-anchor":"end"},"دلار"));
+  D.days.forEach(function(d,i){var cx=ml+bw*(i+.5),x0=cx-bar/2;
+   if(d.future){svg.appendChild(el("rect",{x:x0,y:Y(ymax*.12),width:bar,height:Y(0)-Y(ymax*.12),rx:3,class:"future"}));
+     svg.appendChild(el("text",{x:cx,y:h-mb+16,"text-anchor":"middle"},d.label));svg.appendChild(el("text",{x:cx,y:h-mb+31,"text-anchor":"middle"},"هنوز نرسیده"));return}
+   var acc=0,tot=d.v;
+   d.by.forEach(function(v,k){if(!v)return;var vv=v;var y1=Y(acc),y2=Y(acc+vv);acc+=vv;
+     var r=el("rect",{x:x0,y:y2,width:bar,height:Math.max(y1-y2,1),class:"seg f"+(D.proj[k].c==="so"?"o":D.proj[k].c.slice(1))+(d.pre?" dpre":"")});svg.appendChild(r);
+     bind(r,D.proj[k].name+" · "+d.label+": "+unit(vv)+(d.pre?" (پیش از بازنشانی رایگان)":""))});
+   svg.appendChild(el("text",{x:cx,y:Y(acc)-6,"text-anchor":"middle",class:"t-ink"},lab(tot)));
+   svg.appendChild(el("text",{x:cx,y:h-mb+16,"text-anchor":"middle"},d.label));
+   if(d.partial)svg.appendChild(el("text",{x:cx,y:h-mb+31,"text-anchor":"middle"},"تا اکنون"));
+   else if(d.pre&&!narrow)svg.appendChild(el("text",{x:cx,y:h-mb+31,"text-anchor":"middle"},"پیش از بازنشانی"));
+  });
+ });
+ var lg=document.getElementById("lg-proj");if(!lg.children.length){var oth=0;D.proj.forEach(function(p){if(p.c==="so"){oth++;return}var s=document.createElement("span");s.innerHTML='<span class="dot '+p.c+'"></span>';var b=document.createElement("bdi");b.className="lat";b.textContent=p.name;s.appendChild(b);lg.appendChild(s)});if(oth){var so=document.createElement("span");so.innerHTML='<span class="dot so"></span>';so.appendChild(document.createTextNode("سایر ("+fa(oth)+" پروژه)"));lg.appendChild(so)}}
+}
+
+/* ---------- hours chart ---------- */
+function drawHours(){
+ var w=document.getElementById("c-hours").clientWidth||320,narrow=w<520,h=narrow?200:230;
+ mount("c-hours",h,function(svg,w,h){
+  var ml=narrow?30:40,mr=8,mt=22,mb=26;var vals=D.hours.map(function(v){return HAS?v:v});var m=Math.max.apply(null,vals);
+  m=Math.max(m,0.0001);var step=nice(m);var ymax=Math.ceil(m/step-1e-9)*step;var Y=function(v){return mt+(1-v/ymax)*(h-mt-mb)},bw=(w-ml-mr)/24,bar=Math.max(bw*.64,4);
+  ticks(ymax,step).forEach(function(v){svg.appendChild(el("line",{x1:ml,x2:w-mr,y1:Y(v),y2:Y(v),class:v?"grid":"axis"}));svg.appendChild(el("text",{x:ml-6,y:Y(v)+4,"text-anchor":"end"},tf(v,step)))});
+  if(!HAS)svg.appendChild(el("text",{x:ml-6,y:mt-10,"text-anchor":"end"},"دلار"));
+  vals.forEach(function(v,i){var cx=ml+bw*(i+.5);var peak=D.peak.indexOf(i)>=0;
+   var r=el("rect",{x:cx-bar/2,y:Y(v),width:bar,height:Math.max(Y(0)-Y(v),1),rx:2,class:peak?"fi":"fb"});svg.appendChild(r);
+   bind(r,"ساعت "+fa(i,0)+": "+unit(v));
+   if(peak)svg.appendChild(el("text",{x:cx,y:Y(v)-5,"text-anchor":"middle",class:"t-ink"},lab(v)));
+   if(!narrow||i%3===0)svg.appendChild(el("text",{x:cx,y:h-mb+16,"text-anchor":"middle"},fa(i)))});
+ });
+}
+/* ---------- day x hour heatmap ---------- */
+function drawHeat(){
+ if(!D.heat||!D.heat.length)return;
+ var w=document.getElementById("c-heat").clientWidth||320,narrow=w<560,n=D.heat.length,ch=narrow?18:22,mt=20,mb=4,h=mt+n*ch+mb;
+ mount("c-heat",h,function(svg,w,h){
+  var ml=narrow?50:118,mr=4,cw=(w-ml-mr)/24,m=D.heatMax||1;
+  for(var i=0;i<24;i++){if(narrow?i%3:i%2)continue;svg.appendChild(el("text",{x:ml+cw*(i+.5),y:mt-7,"text-anchor":"middle"},fa(i)))}
+  D.heat.forEach(function(r,j){var y=mt+j*ch;
+   svg.appendChild(el("text",{x:ml-6,y:y+ch/2+4,"text-anchor":"end"},narrow?r.short:r.label));
+   r.v.forEach(function(v,i){if(v===null)return;var lv=v>0?Math.max(1,Math.min(5,Math.ceil(Math.sqrt(v/m)*5))):0;
+    var c=el("rect",{x:ml+cw*i+1,y:y+1,width:Math.max(cw-2,1),height:ch-2,rx:2,class:"hm h"+lv});svg.appendChild(c);
+    bind(c,r.label+"، ساعت "+fa(i)+" تا "+fa(i+1)+": "+(v>0?unit(v,v<1?2:1)+(HAS?" ("+fa(r.usd[i],0)+" دلار)":""):"بی‌مصرف"))});
+  });
+ });
+}
+function all(){drawForecast();if(document.getElementById("c-days"))drawDays();if(document.getElementById("c-hours"))drawHours();if(document.getElementById("c-heat"))drawHeat()}
+all();var t0=0;window.addEventListener("resize",function(){clearTimeout(t0);t0=setTimeout(all,80)});
+if(window.ResizeObserver){}
+})();
+</script>
+@@COPYJS@@
+</body>
+</html>
+'''

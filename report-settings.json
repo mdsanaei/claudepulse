@@ -1,0 +1,29 @@
+{
+  "alerts_enabled": true,
+  "thresholds": [80, 95],
+  "forecast_alert": true,
+  "fallback_reset": {"weekday": "Tuesday", "hour": 17, "minute": 30},
+  "system_name": "",
+  "plans": [
+    {"match": "max_20x", "name": "Max 20x", "monthly_usd": 200},
+    {"match": "max_5x", "name": "Max 5x", "monthly_usd": 100},
+    {"match": "pro", "name": "Pro", "monthly_usd": 20}
+  ],
+  "old_model_alerts": true,
+  "old_model_min_pct_points": 1.0,
+  "old_model_ignore": [],
+  "viewer_port": 8765,
+  "efficiency": {
+    "cheap_agent_model": "claude-sonnet-5-5",
+    "long_context_tokens": 300000,
+    "long_context_share": 0.40,
+    "min_project_share": 0.03,
+    "cache_rebuild_share": 0.05,
+    "cache_rebuild_min_usd": 10,
+    "inherited_share": 0.10,
+    "inherited_min_usd": 20,
+    "tool_error_rate": 0.08,
+    "tool_error_min_calls": 100,
+    "ignore": []
+  }
+}

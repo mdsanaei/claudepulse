@@ -1,0 +1,437 @@
+"""Local report viewer: the same report pages, for any period, chosen at the top of the page.
+
+  pythonw report_server.py            (started at logon by the scheduled task; see install-scheduled-task.ps1)
+  python report_server.py --open      (start it by hand and open the browser)
+
+Listens on 127.0.0.1 only (port `viewer_port` in report-settings.json, default 8765), so nothing outside this computer can
+reach it. Paths: / (the report, in topic tabs chosen by the #tab-… fragment), /download (the same page as a standalone file,
+without the picker), /status (what the cache holds, as JSON); /efficiency, the separate efficiency page until the topic tabs,
+now redirects to /. Query string: type = claude_week (default) | billing | shamsi_week | shamsi_month | custom; offset =
+periods back (0 = current); from / to = Jalali dates for custom; view = full | system.
+
+Built periods are kept in memory (CACHE). A past period stays until prices.json or report-settings.json changes; a current
+one is rebuilt when new log lines reach it or the official number changes, and at least every few minutes so its clock
+stays right. A background thread reads new log lines every minute while the viewer is being used (every ten minutes
+otherwise) and rebuilds the current and previous period of every type, so a page usually comes from memory.
+"""
+import argparse
+import html
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+import webbrowser
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import jalali  # noqa: E402
+import report_render  # noqa: E402
+import usage_engine as eng  # noqa: E402
+
+LOCK = threading.RLock()  # one ledger read or build at a time: the ledger is one SQLite file and a build takes 1-3 s
+LEDGER = [eng.LEDGER]
+TYPES = [("claude_week", "پنجرهٔ هفتگی Claude"), ("billing", "ماه اشتراک"), ("shamsi_week", "هفتهٔ شمسی"),
+         ("shamsi_month", "ماه شمسی"), ("custom", "بازهٔ دلخواه")]
+
+CACHE = {}           # key -> {"data", "end", "current", "anchor", "built", "used", "dirty"}
+CACHE_MAX = 40       # entries; a month's data dict is a few MB
+STATE = {"refreshed": 0.0, "stamp": None, "live_ms": None, "used": 0.0}
+ACTIVE_FOR = 30 * 60  # the viewer counts as in use for this long after a request
+MAX_AGE = 5 * 60      # a current period older than this is rebuilt in the background ...
+MAX_AGE_SYNC = 10 * 60  # ... and older than this before it is served
+
+NAV_CSS = """<style>
+:root{--nav-bg:#1d4f91;--nav-ink:#ffffff;--nav-ctl:rgba(255,255,255,.14);--nav-line:rgba(255,255,255,.38);--nav-hover:rgba(255,255,255,.26)}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){--nav-bg:#1b3f6b;--nav-line:rgba(255,255,255,.32)}}
+:root[data-theme="dark"]{--nav-bg:#1b3f6b;--nav-line:rgba(255,255,255,.32)}
+nav.pick{display:flex;flex-wrap:wrap;gap:10px 12px;align-items:center;background:var(--nav-bg);color:var(--nav-ink);border-radius:14px;
+ padding:12px 16px;margin:0 0 18px;font-size:.98rem;box-shadow:0 2px 10px rgba(0,0,0,.18)}
+nav.pick form{display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center;margin:0}
+nav.pick .lab{font-weight:700;white-space:nowrap}
+nav.pick select,nav.pick input,nav.pick button,nav.pick a{font:inherit;font-size:.95rem;border-radius:9px;padding:7px 13px;line-height:1.4}
+nav.pick select{color:#0b0b0b;background:#ffffff;border:0;font-weight:700;padding-inline-end:30px;cursor:pointer}
+nav.pick input{width:7.5em;direction:ltr;text-align:center;color:#0b0b0b;background:#ffffff;border:0}
+nav.pick label{white-space:nowrap}
+nav.pick button{cursor:pointer;color:#0b0b0b;background:#ffffff;border:0;font-weight:700}
+nav.pick a{color:var(--nav-ink);text-decoration:none;border:1px solid var(--nav-line);background:var(--nav-ctl);white-space:nowrap;font-weight:600}
+nav.pick a:hover{background:var(--nav-hover)}
+nav.pick a.off{opacity:.38;pointer-events:none}
+nav.pick a.tog{background:transparent}
+nav.pick .sp{flex:1}
+nav.pick .err{flex-basis:100%;background:#fbeaea;color:#8f1f1f;border-radius:8px;padding:6px 10px;font-size:.88rem}
+.dlmsg{position:relative;background:var(--surface,#fff);color:var(--ink,#000);border:1px solid var(--border,#ccc);border-inline-start:4px solid var(--nav-bg);border-radius:10px;
+ padding:12px 16px;padding-inline-end:46px;margin:-6px 0 18px;line-height:1.9;font-size:.93rem}
+.dlmsg[hidden]{display:none}
+.dlmsg p{margin:0 0 6px}.dlmsg ul{margin:0;padding-inline-start:20px}
+.dlmsg bdi{direction:ltr;unicode-bidi:isolate;font-family:Consolas,monospace;font-size:.86rem;overflow-wrap:anywhere}
+.dlmsg button.x{position:absolute;top:8px;inset-inline-end:8px;width:30px;height:30px;border:0;border-radius:8px;background:transparent;
+ color:inherit;font-size:1.25rem;line-height:1;cursor:pointer}
+.dlmsg button.x:hover{background:rgba(127,127,127,.18)}
+@media (max-width:560px){nav.pick{padding:10px 12px;gap:8px}nav.pick .lab{display:none}nav.pick select{flex:1}}
+</style>"""
+
+DL_JS = """<script>
+(function(){
+  var a=document.getElementById('dl'),m=document.getElementById('dlmsg');
+  if(!a||!m)return;
+  a.addEventListener('click',function(){m.hidden=false;});
+  function keep(){var h=/^#tab-[a-z]+$/.test(location.hash)?location.hash:"";
+   document.querySelectorAll("nav.pick a[href^='/?'],nav.pick a[href='/']").forEach(function(x){x.setAttribute("href",x.getAttribute("href").split("#")[0]+h)});
+   document.querySelectorAll("nav.pick form").forEach(function(f){f.action=f.getAttribute("action").split("#")[0]+h});}
+  keep();window.addEventListener("hashchange",keep);
+  m.querySelector('button.x').addEventListener('click',function(){m.hidden=true;});
+})();
+</script>"""
+
+
+def q(params, path="/", **kw):
+    d = {k: v for k, v in params.items() if v not in (None, "")}
+    d.update({k: v for k, v in kw.items()})
+    d = {k: v for k, v in d.items() if v not in (None, "")}
+    return path + "?" + urllib.parse.urlencode(d)
+
+
+def resolved(params, now):
+    """The period the request names, with custom dates filled in: (type, offset, from, to)."""
+    t = params.get("type") or "claude_week"
+    if t not in eng.VIEW_TYPES:
+        t = "claude_week"
+    try:
+        off = max(0, int(params.get("offset") or 0))
+    except ValueError:
+        off = 0
+    if t == "custom":
+        return t, 0, params.get("from") or jalali.fmt_jdate(now - timedelta(days=6)), params.get("to") or jalali.fmt_jdate(now)
+    return t, off, None, None
+
+
+def same_period(key, view):
+    """The query string of a period, as the nav links and tabs use it."""
+    t, off, fj, tj = key
+    return {"type": t, "offset": off or None, "from": fj, "to": tj, "view": "system" if view == "system" else None}
+
+
+def downloads_dir():
+    """The user's Downloads folder as Windows knows it (it can be moved), or ~/Downloads."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+            v, _ = winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")
+            return os.path.expandvars(v)
+    except Exception:
+        return os.path.join(os.path.expanduser("~"), "Downloads")
+
+
+def file_name(data, key, view):
+    w = data.get("window") or data.get("period") or {}
+    stamp = lambda s: (s or "")[:16].replace(" ", "_").replace(":", "")
+    name = f"claude-usage-{key[0]}-{stamp(w.get('start'))}_to_{stamp(w.get('end'))}"
+    return name + ("-system" if view == "system" else "") + ".html"
+
+
+def nav_html(params, key, now, fname, error=None):
+    t, off, fj, tj = key
+    view = params.get("view") or "full"
+    path = "/"
+    base = {"type": t, "view": view if view == "system" else None}
+    opts = "".join(f'<option value="{k}"{" selected" if k == t else ""}>{lab}</option>' for k, lab in TYPES)
+    today = jalali.fmt_jdate(now)
+    if t == "custom":
+        dates = (f'<label>از <input name="from" value="{html.escape(fj)}" placeholder="1405-07-01" inputmode="numeric"></label>'
+                 f'<label>تا <input name="to" value="{html.escape(tj)}" placeholder="1405-07-14" inputmode="numeric"></label>'
+                 '<button type="submit">نمایش</button>')
+        try:
+            a, b, _ = eng.custom_bounds(fj, tj)
+            n = (b - a).days
+            prev_l = q(base, path, **{"from": jalali.fmt_jdate(a - timedelta(days=n)), "to": jalali.fmt_jdate(a - timedelta(days=1))})
+            nxt_ok = b <= now.replace(hour=0, minute=0, second=0, microsecond=0)
+            next_l = q(base, path, **{"from": jalali.fmt_jdate(b), "to": jalali.fmt_jdate(b + timedelta(days=n - 1))})
+            now_l = q(base, path, **{"from": jalali.fmt_jdate(now - timedelta(days=n - 1)), "to": today})
+        except ValueError:
+            prev_l = next_l = now_l = q(base, path)
+            nxt_ok = False
+    else:
+        dates = ""
+        prev_l = q(base, path, offset=off + 1)
+        next_l = q(base, path, offset=off - 1 if off > 1 else None)
+        now_l = q(base, path)
+        nxt_ok = off > 0
+    cur = same_period(key, view)
+    toggle = q({**cur, "view": None if view == "system" else "system"}, path)
+    hidden = '<input type="hidden" name="view" value="system">' if view == "system" else ""
+    err = f'<span class="err">{html.escape(error)}</span>' if error else ""
+    dl = q(cur, "/download")
+    save = (f'<a class="save" id="dl" href="{html.escape(dl)}" download="{html.escape(fname)}" '
+            f'title="همین گزارش با همهٔ زبانه‌ها، بی‌این نوار، در یک فایل HTML مستقل">ذخیرهٔ HTML</a>')
+    return (f'{NAV_CSS}<nav class="pick" aria-label="انتخاب بازه">'
+            f'<form method="get" action="{path}"><span class="lab">بازهٔ گزارش</span><select name="type" onchange="this.form.submit()" aria-label="نوع بازه">{opts}</select>{dates}{hidden}</form>'
+            f'<a href="{html.escape(prev_l)}">→ قبلی</a><a class="{"" if nxt_ok else "off"}" href="{html.escape(next_l)}">بعدی ←</a>'
+            f'<a href="{html.escape(now_l)}">اکنون</a><span class="sp"></span>'
+            f'<a class="tog" href="{html.escape(toggle)}">{"گزارش کامل" if view == "system" else "خلاصهٔ سیستم (بی‌نام پروژه‌ها)"}</a>{save}{err}</nav>'
+            + dl_message(fname))
+
+
+def dl_message(fname):
+    """Q3: where the saved file goes and where the hourly reports are written; hidden until «ذخیرهٔ HTML» is clicked."""
+    reports = os.path.join(eng.ROOT, "reports")
+    e = html.escape
+    return (f'<div class="dlmsg" id="dlmsg" role="status" hidden><button type="button" class="x" aria-label="بستن پیام" title="بستن">×</button>'
+            '<p>این گزارش، با همهٔ زبانه‌ها و بی‌نوار بالا، در یک فایل HTML مستقل ذخیره می‌شود که بی‌این سرور هم باز می‌شود. جای فایل‌ها:</p><ul>'
+            f'<li>فایل <bdi>{e(fname)}</bdi> در پوشهٔ دانلود مرورگر، که در این ویندوز <bdi>{e(downloads_dir())}</bdi> است '
+            'مگر آنکه مرورگر جای دیگری بپرسد.</li>'
+            f'<li>گزارش خودکار هر ساعت برای پنجرهٔ هفتگی Claude در <bdi>{e(os.path.join(reports, "weekly"))}</bdi>.</li>'
+            f'<li>گزارش خودکار ماه اشتراک در <bdi>{e(os.path.join(reports, "monthly"))}</bdi>.</li></ul>'
+            '<p>هر بازه در پوشه‌ای جدا به نام آغاز و پایانش است.</p></div>')
+
+
+# ---------------------------------------------------------------- the cache
+def settings_stamp():
+    st = []
+    for p in (eng.PRICES_FILE, eng.SETTINGS_FILE):
+        try:
+            st.append(os.path.getmtime(p))
+        except OSError:
+            st.append(None)
+    return tuple(st)
+
+
+def parse_t(s):
+    return datetime.strptime(s, eng.FMT) if s else None
+
+
+def refresh(force=False):
+    """Read new log lines and the official number; mark the cached periods they reach. Caller holds LOCK."""
+    stamp = settings_stamp()
+    if stamp != STATE["stamp"]:
+        CACHE.clear()  # a price or setting changed: every period is weighted differently now
+        STATE["stamp"] = stamp
+    if not force and time.time() - STATE["refreshed"] < 60:
+        return
+    live = eng.read_live_snapshot()
+    conn = eng.open_ledger(LEDGER[0])
+    try:
+        stats = eng.refresh_ledger(conn, live)
+    finally:
+        conn.close()
+    STATE["refreshed"] = time.time()
+    ms = (live or {}).get("fetched_ms")
+    if ms != STATE["live_ms"]:
+        if STATE["live_ms"] is not None:
+            for k, e in CACHE.items():  # a new official number recalibrates the Claude windows and every current period
+                if k[0] == "claude_week" or e["current"]:
+                    e["dirty"] = True
+        STATE["live_ms"] = ms
+    first = stats.get("min_new_ts")
+    if first:
+        t = eng.local(first)
+        for e in CACHE.values():
+            if e["end"] and e["end"] > t:
+                e["dirty"] = True
+
+
+def build(key, now):
+    """Build one period from the ledger into the cache. Caller holds LOCK."""
+    t, off, fj, tj = key
+    settings = eng.load_settings()
+    pricer = eng.Pricer(eng.load_prices())
+    live = eng.read_live_snapshot()
+    conn = eng.open_ledger(LEDGER[0])
+    try:
+        data = eng.view_data(conn, t, now, live, settings, pricer, offset=off, from_j=fj, to_j=tj)
+    finally:
+        conn.close()
+    w = data.get("window") or data.get("period") or {}
+    end = parse_t(w.get("end"))
+    anchor = None
+    if t != "custom":
+        anchor = end if off == 0 else get((t, 0, None, None), now, touch=False)["end"]
+    e = {"data": data, "end": end, "current": bool(end and end > now), "anchor": anchor, "built": time.time(),
+         "used": time.time(), "dirty": False}
+    CACHE[key] = e
+    if len(CACHE) > CACHE_MAX:
+        for k in sorted(CACHE, key=lambda k: CACHE[k]["used"])[:len(CACHE) - CACHE_MAX]:
+            CACHE.pop(k, None)
+    return e
+
+
+def usable(e, now, max_age):
+    if e is None or e["dirty"]:
+        return False
+    if e["anchor"] and now >= e["anchor"]:
+        return False  # the current period of this type has ended, so "offset N" means another period now
+    return not (e["current"] and time.time() - e["built"] > max_age)
+
+
+def get(key, now, touch=True):
+    """The cached entry for a period, built first if it is missing or stale. Caller holds LOCK."""
+    e = CACHE.get(key)
+    if not usable(e, now, MAX_AGE_SYNC):
+        e = build(key, now)
+    if touch:
+        e["used"] = time.time()
+    return e
+
+
+def current_window_line(now):
+    try:
+        e = get(("claude_week", 0, None, None), now, touch=False)
+        d = e["data"]
+        est, w = d["estimate"], d["window"]
+        return {"end": w["end"], "now_pct": est["now_pct"], "at_reset_pct": est["at_reset_pct"], "hits_100_at": est["hits_100_at"]}
+    except Exception:
+        return None
+
+
+def page_data(params, now):
+    """(data for the renderer, its key, an error message or None)."""
+    key = resolved(params, now)
+    error = None
+    with LOCK:
+        STATE["used"] = time.time()
+        refresh()
+        try:
+            e = get(key, now)
+        except ValueError:
+            error = "تاریخ‌ها درست نیستند، پس گزارش پنجرهٔ جاری آمده است. تاریخ را به شکل 1405-07-14 بنویسید؛ بازه حداکثر ۴۰۰ روز است."
+            key = ("claude_week", 0, None, None)
+            e = get(key, now)
+        data = dict(e["data"])  # the renderer reads it; the few keys set below must not reach the cache
+        if data.get("kind") == "period":
+            data["current_window"] = current_window_line(now)
+    return data, key, error
+
+
+def render(params, download=False):
+    now = datetime.now()
+    data, key, error = page_data(params, now)
+    view = params.get("view") or "full"
+    data["served"] = True
+    if view == "system":
+        data = eng.system_view(data)
+        data["served"] = True
+    fname = file_name(data, key, view)
+    if not download and data.get("current_window"):
+        data["current_window"] = dict(data["current_window"], href="/")
+    out = report_render.render_html(data)
+    if not download:
+        out = out.replace('<div class="wrap">', '<div class="wrap">' + nav_html(params, key, now, fname, error), 1)
+        out = out.replace("</body>", DL_JS + "</body>", 1)
+    return out, fname
+
+
+# ---------------------------------------------------------------- background refresh and prewarm
+def prewarm_keys(now):
+    keys = [(t, off, None, None) for t in ("claude_week", "billing", "shamsi_week", "shamsi_month") for off in (0, 1)]
+    keys.append(resolved({"type": "custom"}, now))
+    return keys
+
+
+def background():
+    while True:
+        started = time.time()
+        active = started - STATE["used"] < ACTIVE_FOR
+        try:
+            now = datetime.now()
+            with LOCK:
+                refresh(force=True)
+                keys = prewarm_keys(now) + [k for k, e in CACHE.items() if started - e["used"] < ACTIVE_FOR]
+            done = set()
+            for k in keys:
+                if k in done:
+                    continue
+                done.add(k)
+                with LOCK:  # one period per hold, so a request waits for at most one build
+                    if not usable(CACHE.get(k), now, MAX_AGE if active else MAX_AGE_SYNC):
+                        build(k, now)
+        except Exception:
+            eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} viewer background FAILED\n{traceback.format_exc()}")
+        time.sleep(max(5.0, (60 if active else 600) - (time.time() - started)))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        params = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query).items()}
+        if u.path == "/status":  # what is in memory, for checking the cache
+            with LOCK:
+                st = {"refreshed": time.ctime(STATE["refreshed"]), "used": time.ctime(STATE["used"]), "live_ms": STATE["live_ms"],
+                      "entries": [{"key": list(k), "end": str(e["end"]), "current": e["current"], "dirty": e["dirty"],
+                                   "built": time.ctime(e["built"]), "used": time.ctime(e["used"])} for k, e in CACHE.items()]}
+            body = json.dumps(st, ensure_ascii=False, indent=1).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        download = u.path == "/download"
+        if u.path == "/efficiency":  # the separate efficiency page before the topic tabs: its sections are in the tabs now
+            self.send_response(302)
+            self.send_header("Location", "/" + ("?" + u.query if u.query else "") + "#tab-sessions")
+            self.end_headers()
+            return
+        if not download and u.path not in ("/", "/index.html"):
+            self.send_response(204 if u.path == "/favicon.ico" else 404)
+            self.end_headers()
+            return
+        headers = {}
+        try:
+            out, fname = render(params, download)
+            body = out.encode("utf-8")
+            code = 200
+            if download:
+                headers["Content-Disposition"] = f"attachment; filename=\"{fname}\""
+        except Exception:
+            tb = traceback.format_exc()
+            eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} viewer FAILED {self.path}\n{tb}")
+            body = ("<!doctype html><meta charset=utf-8><title>خطا</title><pre dir=ltr>" + html.escape(tb) + "</pre>").encode("utf-8")
+            code = 500
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):  # pythonw has no stderr
+        pass
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--open", action="store_true", help="open the browser once the server is up")
+    ap.add_argument("--port", type=int)
+    ap.add_argument("--ledger", help=argparse.SUPPRESS)
+    ap.add_argument("--no-prewarm", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.ledger:
+        LEDGER[0] = a.ledger
+    port = a.port or int(eng.load_settings().get("viewer_port") or 8765)
+    url = f"http://127.0.0.1:{port}/"
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError:
+        # already running (or the port is taken): just open what is there
+        if a.open:
+            webbrowser.open(url)
+        return 0
+    eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} viewer listening on {url}")
+    if not a.no_prewarm:
+        threading.Thread(target=background, name="prewarm", daemon=True).start()
+    if a.open:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

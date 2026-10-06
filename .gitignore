@@ -1,0 +1,9 @@
+# Personal data and generated output: the ledger is the only copy of history and holds every project name, title and path, so it never leaves this computer.
+data/
+reports/
+Other systems reports/
+
+# Leftovers and caches
+.obsidian/
+__pycache__/
+*.pyc

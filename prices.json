@@ -1,0 +1,17 @@
+{
+  "source": "Anthropic pricing as cached 2026-09-25",
+  "unit": "USD per million tokens",
+  "superseded_by_note": "superseded_by names the newer model of the same family; the report warns when the older one is used and reprices it on the newer one",
+  "cache_write_5m_multiplier": 1.25,
+  "cache_write_1h_multiplier": 2.0,
+  "fast_multiplier": 2.0,
+  "models": {
+    "claude-fable-5-1": {"input": 10.0, "output": 50.0, "cache_read": 0.25},
+    "claude-fable-5": {"input": 10.0, "output": 50.0, "cache_read": 1.00, "superseded_by": "claude-fable-5-1"},
+    "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.20},
+    "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.50, "superseded_by": "claude-opus-5-5"},
+    "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.20},
+    "claude-sonnet-5": {"input": 2.0, "output": 10.0, "cache_read": 0.20, "superseded_by": "claude-sonnet-5-5"},
+    "claude-haiku-4-5": {"input": 1.0, "output": 5.0, "cache_read": 0.10}
+  }
+}
