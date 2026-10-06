@@ -878,8 +878,10 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                      "v": [i, o, w5, w1, rd], "cost": c, "ok": ok, "web": (wsr, wfr),
                      "tc": pricer.type_costs(model, (i, o, w5, w1, rd), speed), "src": src, "eff": eff, "th": th, "skill": skill})
     recs.sort(key=lambda r: r["ts"])
-    cur = [r for r in recs if start <= r["ts"] < end and r["ts"] <= now]
-    prev = [r for r in recs if prev_start <= r["ts"] < start]
+    hide = hidden_projects(settings)
+    cur_all = [r for r in recs if start <= r["ts"] < end and r["ts"] <= now]
+    cur = [r for r in cur_all if r["proj"] not in hide]  # what the report shows; the limit, the rate and the forecast use cur_all
+    prev = [r for r in recs if prev_start <= r["ts"] < start and r["proj"] not in hide]
     for r in cur + prev:
         # "<synthetic>" marks Claude Code's own placeholder messages (no API call, zero tokens).
         if not r["ok"] and r["model"] != "<synthetic>":
@@ -900,7 +902,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     usd_per_pct, spread, now_pct = cal["usd_per_pct"], cal["spread"], cal["now_pct"]
 
     total_cost = sum(r["cost"] for r in cur)
-    last24 = sum(r["cost"] for r in cur if r["ts"] >= now - timedelta(hours=24))
+    last24 = sum(r["cost"] for r in cur_all if r["ts"] >= now - timedelta(hours=24))
     burn = last24 / usd_per_pct if usd_per_pct else None
     hours_left = max(0.0, (end - now).total_seconds() / 3600)
     at_reset = now_pct + burn * hours_left / 24 if (burn is not None and now_pct is not None) else None
@@ -1018,7 +1020,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         comp["cache_read"] += rd_ * pm["cache_read"] * f / 1e6
     local_tz = real_now.astimezone()
     elapsed_h = max((now - start).total_seconds() / 3600, 0.0)
-    burn_avg = (total_cost / usd_per_pct) / (elapsed_h / 24) if (usd_per_pct and elapsed_h > 0) else None
+    burn_avg = (sum(r["cost"] for r in cur_all) / usd_per_pct) / (elapsed_h / 24) if (usd_per_pct and elapsed_h > 0) else None
     prev_has = conn.execute("SELECT 1 FROM responses WHERE ts<? LIMIT 1", (to_utc_str(prev_start),)).fetchone() is not None
 
     # ---- additions of 2026-10 (phase 1 of docs/central-usage-and-budgets-plan.md)
@@ -1103,7 +1105,36 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     data["calibration"]["resets"] = resets_public(cal["resets"])
     data["calibration"]["observations"] = cal["observations"]
     data["estimate"]["window_consumed_pct"] = round(cal["consumed_pct"], 1) if cal["consumed_pct"] is not None else None
+    data["hidden"] = hidden_block(cur_all, hide, names, (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
     return data
+
+
+def hidden_projects(settings):
+    """Projects (ledger slugs) left out of what a report shows, though not out of the limit: the central server sets this
+    for the projects a system marked as unrelated (central_exclude_projects); a system's own report sets nothing."""
+    return set(settings.get("hide_projects") or ())
+
+
+def hidden_block(rows, hide, names, wfun):
+    """What the report left out (hidden_projects), so the page can say so: None when nothing in the span was left out."""
+    hs = [r for r in rows if r["proj"] in hide]
+    if not hs:
+        return None
+    by = collections.defaultdict(list)
+    for r in hs:
+        by[r["proj"]].append(r)
+    have_w = wfun is not None and all(wfun(r) is not None for r in hs)
+
+    def part(rs):
+        c = sum(r["cost"] for r in rs)
+        return {"cost_usd": round(c, 2), "pct_points": round(sum(r["cost"] * wfun(r) for r in rs), 2) if have_w else None,
+                "responses": len(rs)}
+
+    total = sum(r["cost"] for r in rows)
+    out = part(hs)
+    out["share_of_cost"] = round(out["cost_usd"] / total, 4) if total else 0
+    out["projects"] = [dict(part(rs), name=names.get(p, short(p))) for p, rs in sorted(by.items(), key=lambda kv: -sum(r["cost"] for r in kv[1]))]
+    return out
 
 
 def meter_line(start, upto, day_ends, resets, cost_range, upp):
@@ -1328,8 +1359,10 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         return cum[bisect.bisect_left(tss, b)] - cum[bisect.bisect_left(tss, a)]
 
     events = load_limit_events(conn, lo, max(pe, now) + timedelta(days=1))
-    cur = [r for r in recs if ps <= r["ts"] < upto]
-    before = [r for r in recs if pps <= r["ts"] < min(ppe, now)]
+    hide = hidden_projects(settings)
+    cur_all = [r for r in recs if ps <= r["ts"] < upto]
+    cur = [r for r in cur_all if r["proj"] not in hide]
+    before = [r for r in recs if pps <= r["ts"] < min(ppe, now) and r["proj"] not in hide]
     weeks = []
     for a, b in windows:
         if b <= lo_need:
@@ -1475,6 +1508,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         "prices": {"source": pricer.source},
         "unknown_models": dict(collections.Counter(r["model"] for r in cur if not r["ok"] and r["model"] != "<synthetic>")),
         "files": [], "technical": {},
+        "hidden": hidden_block(cur_all, hide, names, lambda r: r.get("w")),
     }
 
 

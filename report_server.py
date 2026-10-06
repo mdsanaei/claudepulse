@@ -7,7 +7,7 @@ Listens on 127.0.0.1 only (port `viewer_port` in report-settings.json, default 8
 reach it. Paths: / (the report, in topic tabs chosen by the #tab-… fragment), /download (the same page as a standalone file,
 without the picker), /status (what the cache holds, as JSON); /efficiency, the separate efficiency page until the topic tabs,
 now redirects to /. Query string: type = claude_week (default) | billing | shamsi_week | shamsi_month | custom; offset =
-periods back (0 = current); from / to = Jalali dates for custom; view = full | system.
+periods back (0 = current); from / to = Jalali dates for custom; view = full | system. /font/vazirmatn.woff2 is the page font.
 
 Built periods are kept in memory (CACHE). A past period stays until prices.json or report-settings.json changes; a current
 one is rebuilt when new log lines reach it or the official number changes, and at least every few minutes so its clock
@@ -43,6 +43,7 @@ STATE = {"refreshed": 0.0, "stamp": None, "live_ms": None, "used": 0.0}
 ACTIVE_FOR = 30 * 60  # the viewer counts as in use for this long after a request
 MAX_AGE = 5 * 60      # a current period older than this is rebuilt in the background ...
 MAX_AGE_SYNC = 10 * 60  # ... and older than this before it is served
+FONT_URL = "/font/vazirmatn.woff2"  # served pages load the font from here; a saved page embeds it
 
 NAV_CSS = """<style>
 :root{--nav-bg:#1d4f91;--nav-ink:#ffffff;--nav-ctl:rgba(255,255,255,.14);--nav-line:rgba(255,255,255,.38);--nav-hover:rgba(255,255,255,.26)}
@@ -95,8 +96,19 @@ def q(params, path="/", **kw):
     return path + "?" + urllib.parse.urlencode(d)
 
 
+def variant(params):
+    """A second dimension of the cache key besides the period: None here; the central server uses it for whether the
+    projects a system marked as unrelated are left out (central_server.py)."""
+    return None
+
+
+def settings_for(var):
+    """The settings a build of this variant uses."""
+    return eng.load_settings()
+
+
 def resolved(params, now):
-    """The period the request names, with custom dates filled in: (type, offset, from, to)."""
+    """The period the request names, with custom dates filled in: (type, offset, from, to, variant)."""
     t = params.get("type") or "claude_week"
     if t not in eng.VIEW_TYPES:
         t = "claude_week"
@@ -104,15 +116,16 @@ def resolved(params, now):
         off = max(0, int(params.get("offset") or 0))
     except ValueError:
         off = 0
+    var = variant(params)
     if t == "custom":
-        return t, 0, params.get("from") or jalali.fmt_jdate(now - timedelta(days=6)), params.get("to") or jalali.fmt_jdate(now)
-    return t, off, None, None
+        return t, 0, params.get("from") or jalali.fmt_jdate(now - timedelta(days=6)), params.get("to") or jalali.fmt_jdate(now), var
+    return t, off, None, None, var
 
 
 def same_period(key, view):
     """The query string of a period, as the nav links and tabs use it."""
-    t, off, fj, tj = key
-    return {"type": t, "offset": off or None, "from": fj, "to": tj, "view": "system" if view == "system" else None}
+    t, off, fj, tj, var = key
+    return {"type": t, "offset": off or None, "from": fj, "to": tj, "view": "system" if view == "system" else None, "x": var}
 
 
 def downloads_dir():
@@ -134,10 +147,10 @@ def file_name(data, key, view):
 
 
 def nav_html(params, key, now, fname, error=None):
-    t, off, fj, tj = key
+    t, off, fj, tj, var = key
     view = params.get("view") or "full"
     path = "/"
-    base = {"type": t, "view": view if view == "system" else None}
+    base = {"type": t, "view": view if view == "system" else None, "x": var}
     opts = "".join(f'<option value="{k}"{" selected" if k == t else ""}>{lab}</option>' for k, lab in TYPES)
     today = jalali.fmt_jdate(now)
     if t == "custom":
@@ -162,7 +175,8 @@ def nav_html(params, key, now, fname, error=None):
         nxt_ok = off > 0
     cur = same_period(key, view)
     toggle = q({**cur, "view": None if view == "system" else "system"}, path)
-    hidden = '<input type="hidden" name="view" value="system">' if view == "system" else ""
+    hidden = ('<input type="hidden" name="view" value="system">' if view == "system" else "") + (
+        f'<input type="hidden" name="x" value="{html.escape(var)}">' if var else "")
     err = f'<span class="err">{html.escape(error)}</span>' if error else ""
     dl = q(cur, "/download")
     save = (f'<a class="save" id="dl" href="{html.escape(dl)}" download="{html.escape(fname)}" '
@@ -235,8 +249,8 @@ def refresh(force=False):
 
 def build(key, now):
     """Build one period from the ledger into the cache. Caller holds LOCK."""
-    t, off, fj, tj = key
-    settings = eng.load_settings()
+    t, off, fj, tj, var = key
+    settings = settings_for(var)
     pricer = eng.Pricer(eng.load_prices())
     live = eng.read_live_snapshot()
     conn = eng.open_ledger(LEDGER[0])
@@ -248,7 +262,7 @@ def build(key, now):
     end = parse_t(w.get("end"))
     anchor = None
     if t != "custom":
-        anchor = end if off == 0 else get((t, 0, None, None), now, touch=False)["end"]
+        anchor = end if off == 0 else get((t, 0, None, None, var), now, touch=False)["end"]
     e = {"data": data, "end": end, "current": bool(end and end > now), "anchor": anchor, "built": time.time(),
          "used": time.time(), "dirty": False}
     CACHE[key] = e
@@ -276,9 +290,9 @@ def get(key, now, touch=True):
     return e
 
 
-def current_window_line(now):
+def current_window_line(now, var=None):
     try:
-        e = get(("claude_week", 0, None, None), now, touch=False)
+        e = get(("claude_week", 0, None, None, var), now, touch=False)
         d = e["data"]
         est, w = d["estimate"], d["window"]
         return {"end": w["end"], "now_pct": est["now_pct"], "at_reset_pct": est["at_reset_pct"], "hits_100_at": est["hits_100_at"]}
@@ -297,11 +311,11 @@ def page_data(params, now):
             e = get(key, now)
         except ValueError:
             error = "تاریخ‌ها درست نیستند، پس گزارش پنجرهٔ جاری آمده است. تاریخ را به شکل 1405-07-14 بنویسید؛ بازه حداکثر ۴۰۰ روز است."
-            key = ("claude_week", 0, None, None)
+            key = ("claude_week", 0, None, None, key[4])
             e = get(key, now)
         data = dict(e["data"])  # the renderer reads it; the few keys set below must not reach the cache
         if data.get("kind") == "period":
-            data["current_window"] = current_window_line(now)
+            data["current_window"] = current_window_line(now, key[4])
     return data, key, error
 
 
@@ -316,7 +330,7 @@ def render(params, download=False):
     fname = file_name(data, key, view)
     if not download and data.get("current_window"):
         data["current_window"] = dict(data["current_window"], href="/")
-    out = report_render.render_html(data)
+    out = report_render.render_html(data, None if download else FONT_URL)
     if not download:
         out = out.replace('<div class="wrap">', '<div class="wrap">' + nav_html(params, key, now, fname, error), 1)
         out = out.replace("</body>", DL_JS + "</body>", 1)
@@ -325,7 +339,7 @@ def render(params, download=False):
 
 # ---------------------------------------------------------------- background refresh and prewarm
 def prewarm_keys(now):
-    keys = [(t, off, None, None) for t in ("claude_week", "billing", "shamsi_week", "shamsi_month") for off in (0, 1)]
+    keys = [(t, off, None, None, None) for t in ("claude_week", "billing", "shamsi_week", "shamsi_month") for off in (0, 1)]
     keys.append(resolved({"type": "custom"}, now))
     return keys
 
@@ -352,10 +366,29 @@ def background():
         time.sleep(max(5.0, (60 if active else 600) - (time.time() - started)))
 
 
+def send_font(handler):
+    """The page font, cached by the browser for a year (the file only changes with a new version of the project)."""
+    try:
+        with open(report_render.FONT_FILE, "rb") as f:
+            body = f.read()
+    except OSError:
+        handler.send_response(404)
+        handler.end_headers()
+        return
+    handler.send_response(200)
+    handler.send_header("Content-Type", "font/woff2")
+    handler.send_header("Cache-Control", "public, max-age=31536000, immutable")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
         params = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query).items()}
+        if u.path == FONT_URL:
+            return send_font(self)
         if u.path == "/status":  # what is in memory, for checking the cache
             with LOCK:
                 st = {"refreshed": time.ctime(STATE["refreshed"]), "used": time.ctime(STATE["used"]), "live_ms": STATE["live_ms"],

@@ -5,9 +5,12 @@
 
 Stdlib only. Every number shown comes from the data dict or is derived from it here (see the formatting rules in the design notes).
 """
+import base64
 import collections
 import datetime as dt
+import functools
 import math
+import os
 import html
 import json
 import re
@@ -121,11 +124,22 @@ def dur_dhm(minutes):
 
 
 WBAR_CSS = """<style>
-.wbar{display:grid;grid-template-columns:auto minmax(120px,1fr) auto auto;grid-template-areas:"a m b r";gap:10px 22px;align-items:center;
- background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 20px;margin:0 0 16px}
-.wb-a{grid-area:a}.wb-b{grid-area:b}.wb-m{grid-area:m}.wb-r{grid-area:r}
+.wbar{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px 20px 14px;margin:0 0 16px}
+.wb-hero{display:flex;flex-wrap:wrap;gap:12px 18px;margin:0 0 14px;padding:0 0 14px;border-bottom:1px solid var(--grid)}
+.wb-hero>div{flex:1 1 15em;display:flex;flex-direction:column;line-height:1.35;min-width:0}
+.wb-big{font-size:2.15rem;font-weight:800;white-space:nowrap;font-variant-numeric:tabular-nums}
+.wb-sub{font-size:.84rem;color:var(--ink2);margin-top:2px}
+.wb-use .wb-big{color:var(--ink)}.wb-use.ok .wb-big{color:var(--s3)}.wb-use.warning .wb-big{color:var(--s4)}.wb-use.critical .wb-big{color:var(--crit)}
+.wb-meter{position:relative;display:block;height:6px;border-radius:3px;background:var(--grid);margin:6px 0 2px;max-width:22em}
+.wb-meter i{position:absolute;top:0;bottom:0;inset-inline-start:0;border-radius:3px;background:var(--ink2)}
+.wb-use.ok .wb-meter i{background:var(--s3)}.wb-use.warning .wb-meter i{background:var(--s4)}.wb-use.critical .wb-meter i{background:var(--crit)}
+.wb-use+.wb-cd{border-inline-start:1px solid var(--grid);padding-inline-start:18px}
+.wb-cd .wb-big{color:var(--h5)}.wbar.done .wb-cd .wb-big{color:var(--ink2)}
+.wb-cd bdi{direction:ltr;unicode-bidi:isolate}
+.wb-row{display:grid;grid-template-columns:auto minmax(120px,1fr) auto;grid-template-areas:"a m b";gap:10px 22px;align-items:center}
+.wb-a{grid-area:a}.wb-b{grid-area:b}.wb-m{grid-area:m}
 .wb-pt{display:flex;flex-direction:column;line-height:1.45;white-space:nowrap}
-.wb-k{font-size:.74rem;color:var(--muted)}
+.wb-k{font-size:.78rem;color:var(--muted)}
 .wb-d{font-weight:700;font-size:.98rem}
 .wb-t{font-size:.86rem;color:var(--ink2)}.wb-t b{font-weight:600;color:var(--ink);font-size:.98rem}
 .wb-b{text-align:end;align-items:flex-end}
@@ -134,40 +148,83 @@ WBAR_CSS = """<style>
 .wb-now{position:absolute;top:50%;width:16px;height:16px;margin-inline-start:-8px;border-radius:50%;background:var(--h4);border:3px solid var(--surface);
  transform:translateY(-50%);box-shadow:0 0 0 1px var(--h4)}
 .wb-cap{font-size:.76rem;color:var(--muted);text-align:center;margin-top:6px;white-space:nowrap}
-.wb-r{border-inline-start:1px solid var(--grid);padding-inline-start:22px;display:flex;flex-direction:column;line-height:1.4;min-width:12.5em}
-.wb-v{font-size:1.18rem;font-weight:700;white-space:nowrap}
-.wbar.live .wb-v{color:var(--h5)}.wbar.done .wb-fill{background:var(--muted);opacity:.45}.wbar.done .wb-now{display:none}.wbar.done .wb-v{color:var(--ink2)}
+.wbar.done .wb-fill{background:var(--muted);opacity:.45}.wbar.done .wb-now{display:none}
 .wbar.wait .wb-now{display:none}
 .wb-pre{position:absolute;top:0;bottom:0;inset-inline-start:0;border-radius:4px;background:repeating-linear-gradient(45deg,var(--muted) 0 2px,transparent 2px 5px);opacity:.6}
 .wb-rs{position:absolute;top:-5px;bottom:-5px;width:2px;margin-inline-start:-1px;background:var(--ink2);border-radius:1px}
 .wb-rc{font-size:.76rem;color:var(--ink2);text-align:center;white-space:nowrap;margin-top:1px}
 @media (max-width:760px){
- .wbar{grid-template-columns:1fr 1fr;grid-template-areas:"a b" "m m" "r r";padding:12px 14px;gap:8px 14px}
- .wb-r{border-inline-start:0;border-top:1px solid var(--grid);padding:8px 0 0;min-width:0;flex-direction:row;flex-wrap:wrap;align-items:baseline;gap:0 10px}
- .wb-d{font-size:.9rem}.wb-v{font-size:1.06rem;white-space:normal}
+ .wbar{padding:12px 14px}
+ .wb-big{font-size:1.75rem}
+ .wb-use+.wb-cd{border-inline-start:0;padding-inline-start:0}
+ .wb-row{grid-template-columns:1fr 1fr;grid-template-areas:"a b" "m m";gap:8px 14px}
+ .wb-d{font-size:.9rem}
 }
 </style>"""
 
-WBAR_JS = r"""<script>(function(){var b=document.querySelector(".wbar.live");if(!b)return;var F="۰۱۲۳۴۵۶۷۸۹";
+WBAR_JS = r"""<script>(function(){var b=document.querySelector(".wbar.live,.wbar.wait");if(!b)return;var F="۰۱۲۳۴۵۶۷۸۹";
 function fa(n){return String(n).replace(/\d/g,function(d){return F[d]})}
-function P(s){var m=s.match(/(\d+)-(\d+)-(\d+)T(\d+):(\d+)/);return new Date(+m[1],m[2]-1,+m[3],+m[4],+m[5])}
+function P(s){var m=s.match(/(\d+)-(\d+)-(\d+)T(\d+):(\d+)(?::(\d+))?/);return new Date(+m[1],m[2]-1,+m[3],+m[4],+m[5],+(m[6]||0))}
 function dhm(x){x=Math.max(0,Math.floor(x));var d=Math.floor(x/1440),h=Math.floor(x%1440/60),m=x%60,p=[];if(d)p.push(fa(d)+" روز");if(h)p.push(fa(h)+" ساعت");if(m)p.push(fa(m)+" دقیقه");return p.length?p.join(" و "):"کمتر از ۱ دقیقه"}
+function z(n){return (n<10?"0":"")+n}
+function cd(x){x=Math.max(0,Math.floor(x/1000));var d=Math.floor(x/86400),h=Math.floor(x%86400/3600),m=Math.floor(x%3600/60),s=x%60;
+ return (d?fa(d)+" روز و ":"")+"<bdi>"+fa(z(h)+":"+z(m)+":"+z(s))+"</bdi>"}
 var a=P(b.getAttribute("data-s")),e=P(b.getAttribute("data-e")),tot=(e-a)/6e4,q=function(c){return b.querySelector(c)};
 function up(){var now=new Date(),el=Math.min(Math.max((now-a)/6e4,0),tot),f=tot?el/tot:1,pc=(f*100).toFixed(2)+"%";
 q(".wb-fill").style.width=pc;q(".wb-now").style.insetInlineStart=pc;
-if(now>=e){b.classList.add("done");q(".wb-r .wb-k").textContent="وضعیت";q(".wb-v").textContent="پایان یافته";q(".wb-cap").textContent=dhm(tot)+"، کامل گذشته است";clearInterval(t);return}
-q(".wb-v").textContent=dhm((e-now)/6e4);q(".wb-cap").textContent=dhm(el)+" از "+dhm(tot)+" گذشته ("+fa(Math.floor(f*100))+"٪)"}
-var t=setInterval(up,30000);up()})();</script>"""
+if(now>=e){b.classList.remove("live","wait");b.classList.add("done");q(".wb-cd .wb-k").textContent="وضعیت";q(".wb-cd .wb-big").textContent="پایان یافته";
+ q(".wb-cap").textContent=dhm(tot)+"، کامل گذشته است";clearInterval(t);return}
+if(now<a){q(".wb-cd .wb-big").innerHTML=cd(a-now);return}
+if(b.classList.contains("wait")){b.classList.remove("wait");b.classList.add("live");q(".wb-cd .wb-k").textContent=b.getAttribute("data-until")}
+q(".wb-cd .wb-big").innerHTML=cd(e-now);q(".wb-cap").textContent=dhm(el)+" از "+dhm(tot)+" گذشته ("+fa(Math.floor(f*100))+"٪)"}
+var t=setInterval(up,1000);up()})();</script>"""
 
 
-def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None):
-    """The bar at the top of every page: start and end (date and time) of the window or period, how far through it we are,
-    and how long is left. `day_end`: the period ends at midnight, so the end is shown as the last day at 24:00. A small script
-    keeps the remaining time current while the page stays open (static files are opened long after they were written).
-    `reset`: the moment the weekly meter was restarted mid-window; the part before it is hatched and a marker shows the moment."""
+def week_usage(g, D):
+    """The large usage figure of a Claude window page: the estimate now (or at the end of a past window)."""
+    O, now_pct, at_reset, past, fetched = g["O"], g["now_pct"], g["at_reset"], g["past"], g["fetched"]
+    if now_pct is None:
+        return {"label": "ارزش معادل API تا اکنون", "value": usd(D["totals"]["cost_usd"]),
+                "sub": "درصد سقف برآورد نشد، چون عدد رسمی‌ای برای سنجش در دست نیست."}
+    sub = []
+    if O and fetched:
+        sub.append(f"عدد رسمی {fa(O['percent'])}٪، ساعت {hm(fetched)}")
+    if at_reset is not None and not past:
+        sub.append(f"پیش‌بینی تا بازنشانی {fa(at_reset, 1)}٪")
+    return {"label": "مصرف پایان پنجره (برآورد)" if past else "مصرف کنونی (برآورد)", "value": f"{fa(now_pct, 1)}٪",
+            "meter": now_pct, "cls": g["vclass"] if g["vclass"] in ("ok", "warning", "critical") else "", "sub": " · ".join(sub)}
+
+
+def period_usage(D, plabel, cap):
+    """The large usage figure of a period page: the share of the period's capacity used so far."""
+    t = D["totals"]
+    pts = t.get("pct_points")
+    if pts is None or not cap:
+        return {"label": f"ارزش معادل API این {plabel}", "value": usd(t["cost_usd"])}
+    weeks = D.get("equivalent_full_weeks")
+    return {"label": f"مصرف از ظرفیت این {plabel}", "value": f"{fa(pts / cap * 100, 1)}٪", "meter": pts / cap * 100,
+            "sub": f"معادل {fa(weeks or 0, 2)} هفتهٔ پر، از ظرفیت {fa(cap / 100, 2)} هفته"}
+
+
+def cd_text(seconds):
+    """'۲ روز و ۰۳:۲۳:۴۵': the countdown, as the page's script writes it."""
+    x = max(0, int(seconds))
+    d, r = divmod(x, 86400)
+    h, r = divmod(r, 3600)
+    m, s_ = divmod(r, 60)
+    return (f"{fa(d)} روز و " if d else "") + "<bdi>" + ("%02d:%02d:%02d" % (h, m, s_)).translate(FA) + "</bdi>"
+
+
+def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None, usage=None, b_exact=None):
+    """The bar at the top of every page. Its first row, in large type: the usage so far (`usage`: label, value, sub, meter
+    percent, status class) and the time left, counting down by the second while the page is open. Its second row: start and
+    end (date and time) of the window or period and how far through it we are. `day_end`: the period ends at midnight, so the
+    end is shown as the last day at 24:00. `reset`: the moment the weekly meter was restarted mid-window; the part before it
+    is hatched and a marker shows the moment. `b_exact`: the end to the second, for the countdown (a window ends at :59)."""
     total = max((b - a).total_seconds() / 60, 1)
     el = min(max((gen - a).total_seconds() / 60, 0), total)
     frac = el / total
+    be = b_exact or b
     if day_end and b.hour == 0 and b.minute == 0:
         bd, bt = b - dt.timedelta(days=1), "۲۴:۰۰"
     else:
@@ -175,9 +232,9 @@ def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None):
     if gen >= b:
         state, key, val, cap = "done", "وضعیت", "پایان یافته", f"{dur_dhm(total)}، کامل گذشته است"
     elif gen < a:
-        state, key, val, cap = "wait", "مانده تا آغاز", dur_dhm((a - gen).total_seconds() / 60), f"{dur_dhm(total)}، هنوز آغاز نشده است"
+        state, key, val, cap = "wait", "مانده تا آغاز", cd_text((a - gen).total_seconds()), f"{dur_dhm(total)}، هنوز آغاز نشده است"
     else:
-        state, key, val = "live", until, dur_dhm((b - gen).total_seconds() / 60)
+        state, key, val = "live", until, cd_text((be - gen).total_seconds())
         cap = f"{dur_dhm(el)} از {dur_dhm(total)} گذشته ({fa(int(frac * 100))}٪)"
     pc = f"{frac * 100:.2f}%"
     rs, rc = "", ""
@@ -186,13 +243,24 @@ def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None):
         rs = (f'<i class="wb-pre" style="width:{rp}"></i><b class="wb-rs" style="inset-inline-start:{rp}" '
               f'data-tip="بازنشانی رایگان {jfull(reset)}، ساعت {hm(reset)}؛ مصرف پیش از آن دیگر حساب نمی‌شود"></b>')
         rc = f'<div class="wb-rc">شمارش از {jdm(reset)}، {hm(reset)}</div>'
-    return (f'{WBAR_CSS}<div class="wbar {state}" data-s="{a:%Y-%m-%dT%H:%M}" data-e="{b:%Y-%m-%dT%H:%M}" role="group" aria-label="بازهٔ زمانی گزارش">'
+    use = ""
+    if usage:
+        meter = ""
+        if usage.get("meter") is not None:
+            meter = f'<span class="wb-meter"><i style="width:{min(max(usage["meter"], 0), 100):.1f}%"></i></span>'
+        use = (f'<div class="wb-use {esc(usage.get("cls") or "")}"><span class="wb-k">{esc(usage["label"])}</span>'
+               f'<span class="wb-big">{esc(usage["value"])}</span>{meter}'
+               + (f'<span class="wb-sub">{esc(usage["sub"])}</span>' if usage.get("sub") else "") + '</div>')
+    return (f'{WBAR_CSS}<div class="wbar {state}" data-s="{a:%Y-%m-%dT%H:%M:%S}" data-e="{be:%Y-%m-%dT%H:%M:%S}" data-until="{esc(until)}" '
+            f'role="group" aria-label="مصرف و زمان مانده">'
+            f'<div class="wb-hero">{use}<div class="wb-cd"><span class="wb-k">{key}</span><span class="wb-big">{val}</span>'
+            f'<span class="wb-sub">به وقت {esc(tz)}</span></div></div>'
+            f'<div class="wb-row">'
             f'<div class="wb-pt wb-a"><span class="wb-k">آغاز {word}</span><span class="wb-d">{jfullyear(a)}</span><span class="wb-t">ساعت <b>{hm(a)}</b></span></div>'
             f'<div class="wb-m"><div class="wb-track"><i class="wb-fill" style="width:{pc}"></i>{rs}<b class="wb-now" style="inset-inline-start:{pc}"></b></div>'
             f'<div class="wb-cap">{cap}</div>{rc}</div>'
             f'<div class="wb-pt wb-b"><span class="wb-k">پایان {word}</span><span class="wb-d">{jfullyear(bd)}</span><span class="wb-t">ساعت <b>{bt}</b></span></div>'
-            f'<div class="wb-r"><span class="wb-k">{key}</span><span class="wb-v">{val}</span><span class="wb-k">{esc(tz)}</span></div>'
-            f'</div>' + (WBAR_JS if state == "live" else ""))
+            f'</div></div>' + (WBAR_JS if state in ("live", "wait") else ""))
 
 
 def hlab(i):
@@ -740,10 +808,27 @@ def reset_lines(g):
 
 
 # ================================================================= HTML
-def render_html(D):
-    """The report page, in topic tabs, the efficiency analysis included (2026-10-06)."""
+FONT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "Vazirmatn-wght.woff2")
+
+
+@functools.lru_cache(maxsize=4)
+def font_css(url=None):
+    """@font-face for Vazirmatn (SIL OFL, fonts/OFL.txt), one variable file for every weight. `url`: where a server serves the
+    file; without it the file is embedded, so a saved page needs nothing else. No font file: the system fonts stay."""
+    if not url:
+        try:
+            with open(FONT_FILE, "rb") as f:
+                url = "data:font/woff2;base64," + base64.b64encode(f.read()).decode("ascii")
+        except OSError:
+            return ""
+    return (f'<style>@font-face{{font-family:Vazirmatn;src:url("{url}") format("woff2");font-weight:100 900;font-style:normal;'
+            'font-display:swap}</style>')
+
+
+def render_html(D, font_url=None):
+    """The report page, in topic tabs, the efficiency analysis included (2026-10-06). `font_url`: see font_css."""
     page = render_monthly_html(D) if D.get("kind") in ("monthly", "period") else _report_page(D)
-    return tabify(page, D)
+    return tabify(page, D).replace("</head>", font_css(font_url) + "</head>", 1)
 
 
 def _report_page(D):
@@ -902,7 +987,7 @@ def _report_page(D):
     for sid, k in keep.items():
         page = re.sub(rf"@@IF_{sid}@@(.*?)@@/IF@@", (lambda m: m.group(1)) if k else (lambda m: ""), page, flags=re.S)
     cj = json.dumps(chart, ensure_ascii=False).replace("</", "<\\/")
-    rep = {"@@DATA@@": cj, "@@HEADSUB@@": head_sub, "@@WBAR@@": window_bar(ws, we, gen, "پنجره", "مانده تا بازنشانی", TZ), "@@ST@@": g["vclass"], "@@VICON@@": ICON, "@@VLABEL@@": g["vlabel"],
+    rep = {"@@DATA@@": cj, "@@HEADSUB@@": head_sub, "@@ST@@": g["vclass"], "@@VICON@@": ICON, "@@VLABEL@@": g["vlabel"],
            "@@VT@@": esc(g["VT"]), "@@VB@@": esc(g["VB"]), "@@TILES@@": tiles, "@@CALIB@@": esc(g["calib"]),
            "@@PHEAD@@": phead, "@@PROJECTS@@": prows, "@@PTOT@@": ptot, "@@PREV@@": esc(g["prevline"]), "@@PBARS@@": esc(pbars), "@@MODELS@@": mrows,
            "@@MODELNOTE@@": mnote, "@@DAYROWS@@": drows, "@@HOURROWS@@": hrows, "@@SESS@@": srows, "@@SESSNOTE@@": esc(g["sess_label"]),
@@ -918,8 +1003,10 @@ def _report_page(D):
         rep["@@HOURLEDE@@"] += " " + esc(RL["hours"])
         rep["@@SESSNOTE@@"] += " " + esc(RL["sessions"])
         rep["@@MODELNOTE@@"] += " " + esc(RL["share"])
-    rep["@@WBAR@@"] = window_bar(ws, we, gen, "پنجره", "مانده تا بازنشانی", TZ, reset=g["RS_AT"])
+    rep["@@WBAR@@"] = window_bar(ws, we, gen, "پنجره", "مانده تا بازنشانی", TZ, reset=g["RS_AT"], usage=week_usage(g, D),
+                                 b_exact=dt.datetime.strptime(D["window"]["end"], "%Y-%m-%d %H:%M:%S"))
     rep["@@OLDBOX@@"] = problems_box_html(D, rate)
+    rep["@@HIDDEN@@"] = hidden_html(D)
     rep["@@XLINKS@@"] = xlinks_html(D, "report")
     rep["@@EFFCSS@@"] = EFF_CSS
     rep["@@COPYJS@@"] = COPY_JS
@@ -1147,7 +1234,7 @@ def _mmake(D):
         span = f"از {jfullyear(ps)} تا پایان {jfullyear(last_day)} ({TZ})"
     head_sub = (f'{esc(plabel)} | تهیه‌شده {jfull(gen)}، ساعت {hm(gen)}')
     wbar = window_bar(ps, pe, gen, "دوره" if ptype == "billing" else "بازه", "مانده تا پایان دوره" if ptype == "billing" else "مانده تا پایان بازه",
-                      TZ, day_end=ptype != "billing")
+                      TZ, day_end=ptype != "billing", usage=period_usage(D, plabel, cap))
     if weeks_eq is not None:
         VT = (f"در این {plabel} تا اکنون معادل {fa(weeks_eq, 2)} هفتهٔ پر از سقف مصرف شده است" if partial
               else f"در این {plabel} معادل {fa(weeks_eq, 2)} هفتهٔ پر از سقف مصرف شد")
@@ -1406,8 +1493,9 @@ def render_monthly_html(D):
 <header><h1>{esc(g["TITLE"])}</h1><p class="sub">{g["head_sub"]}</p>{xlinks_html(D, "report")}</header>
 {g["wbar"]}
 <div class="verdict ok" role="status">{ICON}<div><p class="vl">{esc(g["plabel"])}</p><h2>{esc(g["VT"])}</h2><p>{esc(" ".join(g["vb"]))}</p></div></div>
-{problems_box_html(D, None)}
+{hidden_html(D)}
 <section id="status"><h2>خلاصه</h2><div class="tiles">{tiles}</div>{notes}</section>
+{problems_box_html(D, None)}
 {weeks}{proj}{msec}{pmsec}{toks}{dsec}{hsec}{ssec}{ev}
 <section id="method"><h2>این عددها چگونه ساخته می‌شوند</h2><ul class="method">{method}</ul></section>
 {fsec}
@@ -1559,6 +1647,33 @@ def eff_link(D):
     return ln.get("efficiency")
 
 
+def hidden_html(D):
+    """The note that some usage was left out of the page (usage_engine.hidden_block): the central report leaves out the
+    projects a system marked as unrelated. The limit, the estimate and the forecast still count them: the limit is the
+    account's. Its text is wrapped in <!--keep--> so the central server's wording swap (پروژه → سیستم) leaves it alone."""
+    H = D.get("hidden")
+    if not H:
+        return ""
+    weekly = D.get("kind") not in ("monthly", "period")
+    who = []
+    for p in H.get("projects") or []:
+        if p.get("system"):
+            who.append(f"پروژه‌های غیرمرتبط سیستم «{p['system']}»")
+        else:
+            who.append(f"پروژهٔ «{p['name']}»")
+    amount = (f"{fa(H['pct_points'], 1)} درصد از سقف هفتگی، با ارزش معادل API {usd(H['cost_usd'])}" if H.get("pct_points") is not None
+              else f"ارزش معادل API {usd(H['cost_usd'])}")
+    body = (f"مصرف {'، '.join(who)} در این گزارش شمرده نشده است: {amount}، یعنی {fa(H['share_of_cost'] * 100, 1)}٪ از کل مصرف این "
+            f"{'پنجره' if weekly else 'بازه'}. ")
+    if weekly:
+        body += ("عدد رسمی، برآورد کنونی و پیش‌بینی همچنان همهٔ مصرف حساب را نشان می‌دهند، چون سقف هفتگی برای کل حساب است. "
+                 "برای همین جمع سهم سیستم‌ها از برآورد کنونی کمتر است.")
+    else:
+        body += "سهم‌ها، روزها و ساعت‌ها بی‌این مصرف حساب شده‌اند."
+    return (f'<div class="callout hidden-note" role="note"><!--keep--><p class="vl">کنار گذاشته</p>'
+            f'<h2>بخشی از مصرف کنار گذاشته شده است</h2><p>{esc(body)}</p><!--/keep--></div>')
+
+
 def problems_box_html(D, rate):
     """Q1: the box «چه چیزی را می‌شود بهتر کرد» under the verdict; without efficiency data, the old-model callout as before."""
     E = D.get("efficiency")
@@ -1604,7 +1719,8 @@ def _eff_frame(D):
     g = _make(D)
     title = (f"تحلیل کارایی هفتگی مصرف Claude Code در سیستم {g['sysname']}" if g["SYSV"] else "تحلیل کارایی هفتگی مصرف Claude Code")
     sub = f'پنجرهٔ هفتگی سقف Claude | تهیه‌شده {jfull(g["gen"])}، ساعت {hm(g["gen"])}'
-    return title, sub, window_bar(g["ws"], g["we"], g["gen"], "پنجره", "مانده تا بازنشانی", g["TZ"], reset=g["RS_AT"]), g["TZ"], reset_lines(g)
+    return title, sub, window_bar(g["ws"], g["we"], g["gen"], "پنجره", "مانده تا بازنشانی", g["TZ"], reset=g["RS_AT"],
+                                  usage=week_usage(g, D)), g["TZ"], reset_lines(g)
 
 
 def _tile(label, value, sub):
@@ -1883,7 +1999,7 @@ def render_efficiency_html(D):
 
 # ================================================================= topic tabs (2026-10-06, docs/report-pages-split-design.md)
 TABS = [
-    ("summary", "خلاصه", ["verdict", "callout", "status", "limits", "cost"]),
+    ("summary", "خلاصه", ["verdict", "callout", "status", "pbox", "limits", "cost"]),
     ("projects", "پروژه‌ها و مدل‌ها", ["projects", "models", "projmodels"]),
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
     ("sessions", "نشست‌ها و زیرعامل‌ها", ["sessions", "agents"]),
@@ -1896,19 +2012,22 @@ TAB_OF = {sid: k for k, _, ids in TABS for sid in ids}
 COMMON = ("header", "wbar", "cw", "script", "style")
 
 TAB_CSS = """<style>
-.tabbar{position:sticky;top:0;z-index:5;display:flex;gap:2px;overflow-x:auto;scrollbar-width:thin;background:var(--page);
- border-bottom:1px solid var(--border);margin:0 0 16px;padding:6px 0 0}
-.tabbar a{flex:none;padding:8px 14px 9px;color:var(--muted);text-decoration:none;font-weight:600;white-space:nowrap;
- border-bottom:3px solid transparent;margin-bottom:-1px;border-radius:8px 8px 0 0}
-.tabbar a:hover{color:var(--ink);background:var(--surface)}
-.tabbar a.on{color:var(--ink);border-bottom-color:var(--s1);background:var(--surface)}
+.tabbar{--tb-bg:#e3ebf6;--tb-ink:#1d4f91;--tb-hover:#d2dff0;--tb-on:#1d4f91;--tb-on-ink:#fff;
+ position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:4px;background:var(--tb-bg);border:1px solid rgba(29,79,145,.16);
+ border-radius:12px;margin:0 0 18px;padding:5px;box-shadow:0 2px 8px rgba(0,0,0,.06)}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .tabbar{--tb-bg:#152338;--tb-ink:#a9c6ee;--tb-hover:#1d3150;--tb-on:#3a6fb8;border-color:rgba(169,198,238,.14)}}
+:root[data-theme="dark"] .tabbar{--tb-bg:#152338;--tb-ink:#a9c6ee;--tb-hover:#1d3150;--tb-on:#3a6fb8;border-color:rgba(169,198,238,.14)}
+.tabbar a{flex:none;padding:7px 14px;color:var(--tb-ink);text-decoration:none;font-weight:600;white-space:nowrap;border-radius:9px}
+.tabbar a:hover{background:var(--tb-hover)}
+.tabbar a.on{color:var(--tb-on-ink);background:var(--tb-on)}
 .tabbar a.all{margin-inline-start:auto}
 .tabp[hidden]{display:none}
 .tabp>.tabh{display:none;font-size:1.05rem;color:var(--muted);margin:26px 0 10px;border-bottom:1px solid var(--border);padding-bottom:6px}
 body.tab-all .tabp>.tabh{display:block}
 .tlink{white-space:nowrap;font-weight:600;color:var(--s1);text-decoration:none}.tlink:hover{text-decoration:underline}
 details.pmore{margin:4px 0 10px}details.pmore>summary{cursor:pointer;font-weight:600;color:var(--s1)}
-@media (max-width:560px){.tabbar a{padding:7px 11px 8px;font-size:.92rem}}
+@media (max-width:560px){.tabbar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;border-radius:10px}.tabbar::-webkit-scrollbar{display:none}
+ .tabbar a{padding:7px 11px;font-size:.92rem}}
 @media print{.tabbar{display:none}}
 </style>"""
 
@@ -1986,6 +2105,8 @@ def _kid_key(tag, a):
         return "cw"
     if "verdict" in cls:
         return "verdict"
+    if "pbox" in cls:
+        return "pbox"
     if "callout" in cls:
         return "callout"
     return a.get("id") or "callout"
@@ -2051,7 +2172,7 @@ TEMPLATE = r'''
   --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --so:#898781; --bar:#6f6e69;
   --crit:#d03b3b; --crit-bg:#fbeaea; --crit-ink:#8f1f1f; --warn-bg:#fdf3dc; --ok-bg:#e8f4ea; --neutral-bg:#efeeea;
   --hatch:rgba(11,11,11,.0);
-  --font:"Segoe UI",Tahoma,"Noto Sans Arabic","Noto Naskh Arabic",system-ui,-apple-system,sans-serif;
+  --font:Vazirmatn,"Segoe UI",Tahoma,"Noto Sans Arabic","Noto Naskh Arabic",system-ui,-apple-system,sans-serif;
 }
 @media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){
   color-scheme:dark;
@@ -2210,6 +2331,7 @@ ul.method b{color:var(--ink);font-weight:600}
 .legend.sw{margin:0 0 8px}
 .badge{display:inline-block;font-size:.7rem;line-height:1.5;padding:0 6px;margin-inline-start:6px;border-radius:4px;background:var(--warn-bg);color:var(--ink2);border:1px solid var(--border)}
 .callout{border-radius:12px;padding:14px 18px;margin:0 0 16px;border:1px solid var(--border);border-inline-start:6px solid var(--s4);background:var(--warn-bg)}
+.callout.hidden-note{border-inline-start-color:var(--so);background:var(--neutral-bg)}
 .callout h2{font-size:1.05rem;margin:0 0 6px}.callout ul{margin:0;padding-inline-start:1.2em;color:var(--ink2);font-size:.9rem}
 .callout .vl{font-size:.78rem;font-weight:700;color:var(--ink2);margin:0}
 h3{font-size:.95rem;margin:14px 0 4px;color:var(--ink2)}
@@ -2268,7 +2390,7 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
   @@VICON@@
   <div><p class="vl">@@VLABEL@@</p><h2>@@VT@@</h2><p>@@VB@@</p></div>
 </div>
-@@OLDBOX@@
+@@HIDDEN@@
 
 <section id="status">
 <h2>وضعیت و پیش‌بینی</h2>
@@ -2278,6 +2400,7 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 <p class="note">@@CALIB@@</p>
 @@RESETNOTE@@
 </section>
+@@OLDBOX@@
 
 @@VALIDSEC@@
 

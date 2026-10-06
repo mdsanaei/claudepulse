@@ -3,6 +3,8 @@
   python central_sync.py --setup https://example.ir KEY   (once: the server address and this system's key, from the server's owner)
   python central_sync.py                                  (every 5 minutes: read new log lines, send what the server has not had)
   python central_sync.py --dry-run                        (count what would be sent, and write one sample batch to data/)
+  python central_sync.py --projects                       (this system's projects, and which are left out of the central report)
+  python central_sync.py --exclude NAME [NAME ...]        (leave these projects out of the central report; --include undoes it)
 
 What leaves this computer: one row per API response (time, model, token counts, effort, skill and agent type), tool calls
 (tool name, error flag, lines changed), subagent runs (type and requested model), compactions and API errors, refused
@@ -10,8 +12,14 @@ requests, the official usage numbers and the plan. What never leaves it: project
 subagent descriptions and tool error texts. Sessions and log files are sent as salted hashes, so the server can tell two
 sessions apart but cannot name them; the server labels every row with the system name its key belongs to.
 
-The settings live in data/central.json (outside git). What was sent is remembered in the ledger's `meta` table, so a
-failed run is simply retried by the next one, and sending a row twice never counts it twice on the server.
+A project left out (--exclude, for work that has nothing to do with what the central report is for) is still sent, as
+numbers like the rest, together with the hashed list of its sessions: the account's weekly limit counts it, so the server
+needs it for the limit, the estimate and the forecast. The central report then leaves it out of everything it shows and
+says how much it left out; the owner can count it in again there. The names of left-out projects never leave this computer.
+
+The settings live in data/central.json (outside git: project names must never reach the public repository). What was sent
+is remembered in the ledger's `meta` table, so a failed run is simply retried by the next one, and sending a row twice never
+counts it twice on the server.
 """
 import argparse
 import gzip
@@ -95,6 +103,27 @@ def shape_row(table, r, an):
     return r
 
 
+def excluded(conn, cfg):
+    """(slugs, names not found) of the projects this system leaves out, matched by the name the local report shows or the slug."""
+    want = [str(x) for x in (cfg.get("exclude") or [])]
+    low = {x.lower() for x in want}
+    names = eng.project_names(conn)
+    slugs = {sl for sl, n in names.items() if n.lower() in low or sl.lower() in low}
+    found = {names[sl].lower() for sl in slugs} | {sl.lower() for sl in slugs}
+    return slugs, [x for x in want if x.lower() not in found]
+
+
+def excluded_sessions(conn, cfg, an):
+    """The hashed sessions of the left-out projects: the server marks every row of these sessions as left out."""
+    slugs, _ = excluded(conn, cfg)
+    sess = set()
+    if slugs:
+        q = ",".join("?" * len(slugs))
+        for t in ("responses", "tool_calls", "agent_runs", "session_events", "limit_events"):
+            sess.update(r[0] for r in conn.execute(f"SELECT DISTINCT session FROM {t} WHERE project IN ({q})", sorted(slugs)) if r[0])
+    return sorted(an.h(x) for x in sess), len(slugs)
+
+
 def cursor_get(conn, table):
     row = conn.execute("SELECT value FROM meta WHERE key=?", ("central_rowid_" + table,)).fetchone()
     return int(row[0]) if row else 0
@@ -158,6 +187,18 @@ def sync(cfg, ledger, dry_run=False):
         refresh(conn)
         an = Anon(cfg["salt"])
         sent = {}
+        # first, so the rows sent below are filed under the right side; sent again only when it changes
+        rows, nproj = excluded_sessions(conn, cfg, an)
+        stamp = hashlib.sha256(json.dumps([rows, nproj, cfg["url"]]).encode()).hexdigest()
+        old = conn.execute("SELECT value FROM meta WHERE key='central_excluded'").fetchone()
+        if dry_run:
+            sent["excluded_sessions"] = len(rows)
+        elif not old or old[0] != stamp:
+            res = post(cfg, {"version": 1, "table": "excluded_sessions", "rows": [[r] for r in rows], "projects": nproj})
+            if not res.get("ok"):
+                raise RuntimeError(f"server refused excluded_sessions: {res}")
+            conn.execute("INSERT OR REPLACE INTO meta VALUES ('central_excluded', ?)", (stamp,))
+            sent["excluded_sessions"] = len(rows)
         for table in TABLES:
             for rows, top in batches(conn, table, an):
                 if dry_run:
@@ -184,6 +225,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--setup", nargs=2, metavar=("URL", "KEY"), help="save the server address and this system's key")
     ap.add_argument("--dry-run", action="store_true", help="count what would be sent and write samples to data/, send nothing")
+    ap.add_argument("--projects", action="store_true", help="list this system's projects and which are left out of the central report")
+    ap.add_argument("--exclude", nargs="+", metavar="NAME", help="leave these projects out of the central report")
+    ap.add_argument("--include", nargs="+", metavar="NAME", help="count these projects in the central report again")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--ledger", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
@@ -199,6 +243,30 @@ def main(argv=None):
         cfg.setdefault("salt", secrets.token_hex(16))
         save_config(cfg)
         say(f"saved {CONFIG_FILE}")
+        return 0
+    if a.exclude or a.include or a.projects:
+        cfg = load_config() or {}
+        ex = [x for x in (cfg.get("exclude") or [])]
+        for x in a.exclude or []:
+            if x.lower() not in {y.lower() for y in ex}:
+                ex.append(x)
+        drop = {x.lower() for x in a.include or []}
+        ex = [x for x in ex if x.lower() not in drop]
+        if a.exclude or a.include:
+            cfg["exclude"] = ex
+            save_config(cfg)
+        conn = eng.open_ledger(a.ledger or eng.LEDGER)
+        try:
+            slugs, missing = excluded(conn, cfg)
+            names = eng.project_names(conn)
+            counts = dict(conn.execute("SELECT project, count(*) FROM responses GROUP BY project"))
+        finally:
+            conn.close()
+        print("projects (responses in the ledger; [left out] = not counted in the central report):")
+        for sl, n in sorted(names.items(), key=lambda kv: kv[1].lower()):
+            print(f"  {'[left out] ' if sl in slugs else '           '}{n}  ({counts.get(sl, 0):,})")
+        for x in missing:
+            print(f"  no project named {x!r} here yet; it will be left out once it appears")
         return 0
     cfg = load_config()
     if not cfg or not cfg.get("url") or not cfg.get("key"):

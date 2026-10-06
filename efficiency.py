@@ -81,6 +81,7 @@ def analyze(conn, cur, names, titles, pricer, settings, a, b, wfun, old_models=N
     total = sum(r["cost"] for r in cur)
     have_w = bool(cur) and all(wfun(r) is not None for r in cur)
     nm = lambda p: names.get(p, p)
+    hide = set(settings.get("hide_projects") or ())  # projects the report leaves out (usage_engine.hidden_projects); `cur` has none
 
     def pts(rs):
         return sum(r["cost"] * wfun(r) for r in rs) if have_w else None
@@ -132,7 +133,7 @@ def analyze(conn, cur, names, titles, pricer, settings, a, b, wfun, old_models=N
     # ---- compactions
     comp = [(local(ts), p, s, sub_, x, y, z, t) for ts, p, s, sub_, x, y, z, t in conn.execute(
         "SELECT ts,project,session,is_subagent,a,b,c,text FROM session_events WHERE kind='compact' AND ts>=? AND ts<? ORDER BY ts",
-        (utc(a), utc(b)))]
+        (utc(a), utc(b))) if p not in hide]
     cp = collections.Counter(nm(c[1]) for c in comp)
     out["compactions"] = {
         "count": len(comp), "manual": sum(1 for c in comp if c[7] == "manual"), "auto": sum(1 for c in comp if c[7] == "auto"),
@@ -301,7 +302,8 @@ def analyze(conn, cur, names, titles, pricer, settings, a, b, wfun, old_models=N
     # ---- tools, errors and lines changed
     tn = collections.defaultdict(lambda: [0, 0])
     tp = collections.defaultdict(lambda: [0, 0, 0, 0])
-    tool_rows = conn.execute("SELECT project,name,is_error,lines_add,lines_rm FROM tool_calls WHERE ts>=? AND ts<?", (utc(a), utc(b))).fetchall()
+    tool_rows = [x for x in conn.execute("SELECT project,name,is_error,lines_add,lines_rm FROM tool_calls WHERE ts>=? AND ts<?", (utc(a), utc(b)))
+                 if x[0] not in hide]
     for p, n, e, la, lr in tool_rows:
         tn[n or "?"][0] += 1
         tn[n or "?"][1] += e or 0
@@ -312,7 +314,8 @@ def analyze(conn, cur, names, titles, pricer, settings, a, b, wfun, old_models=N
         x[3] += lr or 0
     calls = len(tool_rows)
     errs = sum(x[1] for x in tn.values())
-    api = conn.execute("SELECT project,session,b,text FROM session_events WHERE kind='api_error' AND ts>=? AND ts<?", (utc(a), utc(b))).fetchall()
+    api = [x for x in conn.execute("SELECT project,session,b,text FROM session_events WHERE kind='api_error' AND ts>=? AND ts<?", (utc(a), utc(b)))
+           if x[0] not in hide]
     am = collections.Counter((t or "?")[:90] for _, _, _, t in api)
     out["tools"] = {
         "calls": calls, "errors": errs, "error_rate": round(errs / calls, 4) if calls else 0,

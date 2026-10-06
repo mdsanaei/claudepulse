@@ -13,6 +13,11 @@ name, folder path or session title: the systems never send them.
 
 Keys (DIR/keys.json): owner keys see the report and /status; share keys see the report; a system key can only push.
 A page key is given once in the address (/?k=KEY), kept in a cookie, and dropped from the address.
+
+Projects a system leaves out (central_sync.py --exclude) arrive as a hashed list of their sessions; every row of those
+sessions is filed under «<system> · کنارگذاشته» instead of the system. The pages leave those rows out of everything they
+show (the engine's hide_projects) but not out of the limit, the estimate and the forecast, and say how much was left out.
+An owner can count them in again with ?x=all (the link in the picker); a share key always sees them left out.
 """
 import argparse
 import hmac
@@ -54,6 +59,9 @@ TABLES = {
     "tool_calls": ("id, ts, session, is_subagent, source, name, response_key, is_error, lines_add, lines_rm", "OR REPLACE", True),
 }
 TS_COL = {"limit_events": 1, "session_events": 1, "responses": 1, "tool_calls": 1}
+MARK = " · کنارگذاشته"  # suffix of the ledger «project» that holds a system's left-out rows
+EXCL = {}               # system -> set of hashed sessions it leaves out (loaded from the ledger on first use)
+ROLE = threading.local()
 
 # The pages say «پروژه» where the central ledger has a system, and «همین رایانه» where it has every system that reports.
 WORDS = [("پروژه‌ای", "سیستمی"), ("پروژهٔ", "سیستم"), ("پروژه", "سیستم"),
@@ -89,6 +97,16 @@ def role_of(key):
         if hmac.compare_digest(x, key) and not found:
             found = ("system", name)
     return found
+
+
+def ensure_schema(conn):
+    conn.execute("CREATE TABLE IF NOT EXISTS excluded_sessions (project TEXT, session TEXT, PRIMARY KEY (project, session))")
+
+
+def excl_set(conn, system):
+    if system not in EXCL:
+        EXCL[system] = {r[0] for r in conn.execute("SELECT session FROM excluded_sessions WHERE project=?", (system,))}
+    return EXCL[system]
 
 
 # ---------------------------------------------------------------- the ledger as the viewer sees it
@@ -130,12 +148,27 @@ def central_refresh(force=False):
             e["dirty"] = True
 
 
-def systems():
+def projects_all():
     conn = eng.open_ledger(rs.LEDGER[0])
     try:
         return [r[0] for r in conn.execute("SELECT DISTINCT project FROM responses ORDER BY project")]
     finally:
         conn.close()
+
+
+def systems():
+    return sorted({p[:-len(MARK)] if p.endswith(MARK) else p for p in projects_all()})
+
+
+def central_variant(params):
+    return "all" if params.get("x") == "all" else None
+
+
+def central_settings_for(var):
+    s = eng.load_settings()
+    if var != "all":
+        s["hide_projects"] = [p for p in projects_all() if p.endswith(MARK)]
+    return s
 
 
 _page_data = rs.page_data
@@ -144,9 +177,12 @@ _page_data = rs.page_data
 def central_page_data(params, now):
     data, key, error = _page_data(params, now)
     sy = systems()
-    data["central"] = {"systems": sy}
+    data["central"] = {"systems": sy, "excluded_counted": key[4] == "all"}
     if isinstance(data.get("validity"), dict):
         data["validity"] = dict(data["validity"], systems_included=sy)
+    if data.get("hidden"):  # a copy: the dict in the cache must not change
+        data["hidden"] = dict(data["hidden"], projects=[dict(p, system=p["name"][:-len(MARK)] if p["name"].endswith(MARK) else p["name"])
+                                                        for p in data["hidden"]["projects"]])
     return data, key, error
 
 
@@ -161,7 +197,16 @@ _nav_html = rs.nav_html
 
 def central_nav_html(params, key, now, fname, error=None):
     # no «خلاصهٔ سیستم» toggle: the central ledger has no project names to hide, and hiding systems would leave nothing
-    return re.sub(r'<a class="tog"[^>]*>.*?</a>', "", _nav_html(params, key, now, fname, error), count=1)
+    out = re.sub(r'<a class="tog"[^>]*>.*?</a>', "", _nav_html(params, key, now, fname, error), count=1)
+    if getattr(ROLE, "v", None) == "owner" and any(p.endswith(MARK) for p in projects_all()):
+        on = key[4] != "all"
+        href = rs.q(dict(rs.same_period(key, "full"), x=None if not on else "all"), "/")
+        tip = ("روشن: مصرف پروژه‌هایی که سیستم‌ها غیرمرتبط اعلام کرده‌اند در سهم‌ها شمرده نمی‌شود. با کلیک شمرده می‌شود."
+               if on else "خاموش: مصرف پروژه‌های غیرمرتبط هم شمرده می‌شود. با کلیک کنار گذاشته می‌شود.")
+        link = (f'<!--keep--><a class="tog xt" href="{html.escape(href)}" title="{html.escape(tip)}">'
+                f'{"☑" if on else "☐"} کنار گذاشتن نتایج پروژه‌های غیرمرتبط</a><!--/keep-->')
+        out = out.replace('<span class="sp"></span>', '<span class="sp"></span>' + link, 1)
+    return out
 
 
 _render = rs.render
@@ -170,14 +215,16 @@ _render = rs.render
 def central_render(params, download=False):
     params = {k: v for k, v in params.items() if k not in ("view", "k")}
     out, fname = _render(params, download)
-    for a, b in WORDS:
-        out = out.replace(a, b)
-    return out, fname
+    parts = re.split(r"(<!--keep-->.*?<!--/keep-->)", out, flags=re.S)
+    for i in range(0, len(parts), 2):  # odd parts are kept as written: they mean «project», not «system»
+        for a, b in WORDS:
+            parts[i] = parts[i].replace(a, b)
+    return "".join(parts), fname
 
 
 def empty_page():
     return ("<!doctype html><html lang=fa dir=rtl><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<title>گزارش مرکزی</title><style>body{font-family:Vazirmatn,Tahoma,sans-serif;max-width:640px;margin:60px auto;padding:0 16px;"
+            "<title>گزارش مرکزی</title><style>@font-face{font-family:Vazirmatn;src:url(/font/vazirmatn.woff2) format('woff2');font-weight:100 900;font-display:swap}body{font-family:Vazirmatn,Tahoma,sans-serif;max-width:640px;margin:60px auto;padding:0 16px;"
             "line-height:2;background:#fff;color:#111}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}</style>"
             "<h1>گزارش مرکزی مصرف Claude</h1><p>هنوز گزارشی از سیستم‌ها نرسیده است. هر سیستم پس از نصب ارسال، "
             "چند دقیقه بعد در این صفحه ظاهر می‌شود.</p></html>")
@@ -185,7 +232,7 @@ def empty_page():
 
 def locked_page():
     return ("<!doctype html><html lang=fa dir=rtl><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<title>گزارش مرکزی</title><style>body{font-family:Vazirmatn,Tahoma,sans-serif;max-width:640px;margin:60px auto;padding:0 16px;"
+            "<title>گزارش مرکزی</title><style>@font-face{font-family:Vazirmatn;src:url(/font/vazirmatn.woff2) format('woff2');font-weight:100 900;font-display:swap}body{font-family:Vazirmatn,Tahoma,sans-serif;max-width:640px;margin:60px auto;padding:0 16px;"
             "line-height:2;background:#fff;color:#111}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}</style>"
             "<h1>گزارش مرکزی مصرف Claude</h1><p>این صفحه فقط با پیوندی باز می‌شود که کلید دارد. "
             "اگر پیوند را دارید، آن را کامل باز کنید.</p></html>")
@@ -205,6 +252,42 @@ def read_body(handler):
     return json.loads(body.decode("utf-8"))
 
 
+def store_excluded(system, rows, nproj):
+    """A system's list of left-out sessions: replace it, and file every row of the system under the right side again."""
+    if not isinstance(rows, list) or any(not isinstance(r, list) or len(r) != 1 or not isinstance(r[0], str) or len(r[0]) > 64 for r in rows):
+        raise ValueError("excluded_sessions: each row must be one session hash")
+    new = {r[0] for r in rows}
+    sx = system + MARK
+    with rs.LOCK:
+        conn = eng.open_ledger(rs.LEDGER[0])
+        try:
+            ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            if new != excl_set(conn, system):
+                conn.execute("DELETE FROM excluded_sessions WHERE project=?", (system,))
+                conn.executemany("INSERT INTO excluded_sessions VALUES (?,?)", [(system, x) for x in sorted(new)])
+                for t in ("responses", "tool_calls", "agent_runs", "session_events", "limit_events"):
+                    conn.execute(f"UPDATE {t} SET project = CASE WHEN session IN (SELECT session FROM excluded_sessions WHERE project=?) "
+                                 "THEN ? ELSE ? END WHERE project IN (?, ?)", (system, sx, system, system, sx))
+            st = json.loads((conn.execute("SELECT value FROM meta WHERE key=?", ("push:" + system,)).fetchone() or ["{}"])[0])
+            st["excluded_projects"] = int(nproj or 0)
+            st["excluded_sessions"] = len(new)
+            conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("push:" + system, json.dumps(st)))
+            conn.execute("COMMIT")
+            EXCL[system] = new
+        except BaseException:
+            conn.execute("ROLLBACK")
+            EXCL.pop(system, None)
+            raise
+        finally:
+            conn.close()
+    with PUSH_LOCK:
+        PUSH["seq"] += 1
+        PUSH["snap"] = True  # every period may change: dirty them all
+        PUSH["min_ts"] = "2000-01-01T00:00:00.000Z"
+    return len(new)
+
+
 def store(system, table, rows):
     cols, conflict, has_project = TABLES[table]
     names = [c.strip() for c in cols.split(",")]
@@ -215,17 +298,21 @@ def store(system, table, rows):
         for v in r:
             if not (v is None or isinstance(v, (int, float, str))) or (isinstance(v, str) and len(v) > 200_000):
                 raise ValueError(f"{table}: bad value")
-    if table == "responses":
-        sql, data = eng.UPSERT, [(r[0], r[1], system, *r[2:]) for r in rows]
-    else:
-        allc = names + (["project"] if has_project else [])
-        sql = f"INSERT {conflict} INTO {table} ({', '.join(allc)}) VALUES ({','.join('?' * len(allc))})"
-        data = [tuple(r) + ((system,) if has_project else ()) for r in rows]
     ti = TS_COL.get(table)
     mts = min((r[ti] for r in rows if r[ti]), default=None) if ti is not None else None
     with rs.LOCK:
         conn = eng.open_ledger(rs.LEDGER[0])
         try:
+            ensure_schema(conn)
+            ex = excl_set(conn, system)
+            si = names.index("session") if "session" in names else None
+            proj = (lambda r: system + MARK if si is not None and r[si] in ex else system)
+            if table == "responses":
+                sql, data = eng.UPSERT, [(r[0], r[1], proj(r), *r[2:]) for r in rows]
+            else:
+                allc = names + (["project"] if has_project else [])
+                sql = f"INSERT {conflict} INTO {table} ({', '.join(allc)}) VALUES ({','.join('?' * len(allc))})"
+                data = [tuple(r) + ((proj(r),) if has_project else ()) for r in rows]
             conn.execute("BEGIN IMMEDIATE")
             conn.executemany(sql, data)
             st = json.loads((conn.execute("SELECT value FROM meta WHERE key=?", ("push:" + system,)).fetchone() or ["{}"])[0])
@@ -285,6 +372,8 @@ class Handler(rs.Handler):
         u = urllib.parse.urlsplit(self.path)
         if u.path == "/healthz":
             return self._send(200, "ok", "text/plain; charset=utf-8")
+        if u.path == rs.FONT_URL:
+            return rs.send_font(self)
         params = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query).items()}
         if "k" in params:  # a key in the address: keep it in a cookie and take it out of the address
             role = role_of(params["k"])
@@ -299,6 +388,10 @@ class Handler(rs.Handler):
         role = role_of(self._cookie_key())
         if role not in ("owner", "share"):
             return self._send(401 if u.path in ("/", "/index.html", "/download", "/status") else 404, locked_page())
+        ROLE.v = role
+        if role != "owner" and "x" in params:  # only the owner may count the left-out projects in
+            rest = urllib.parse.urlencode({k: v for k, v in params.items() if k != "x"})
+            self.path = u.path + ("?" + rest if rest else "")
         if u.path == "/status":
             if role != "owner":
                 return self._send(403, locked_page())
@@ -320,9 +413,12 @@ class Handler(rs.Handler):
             return self._send(401, json.dumps({"ok": False, "error": "key"}), "application/json")
         try:
             p = read_body(self)
-            if p.get("table") not in TABLES:
+            if p.get("table") == "excluded_sessions":
+                n = store_excluded(role[1], p.get("rows") or [], p.get("projects"))
+            elif p.get("table") not in TABLES:
                 raise ValueError("table")
-            n = store(role[1], p["table"], p.get("rows") or [])
+            else:
+                n = store(role[1], p["table"], p.get("rows") or [])
         except (ValueError, KeyError, json.JSONDecodeError, zlib.error) as e:
             return self._send(400, json.dumps({"ok": False, "error": str(e)}), "application/json")
         except Exception:
@@ -346,6 +442,8 @@ def setup(data_dir):
     rs.dl_message = central_dl_message
     rs.nav_html = central_nav_html
     rs.render = central_render
+    rs.variant = central_variant
+    rs.settings_for = central_settings_for
 
 
 def main(argv=None):
