@@ -1,0 +1,30 @@
+# The central report as one container behind an existing reverse proxy (Caddy here). It publishes no port: the proxy
+# reaches it as radar:8000 over the external network radar_net, which is created once by hand
+# (docker network create radar_net; docker network connect radar_net caddy) so that `docker compose down` never removes
+# a network the proxy depends on. Code is mounted read-only from ./app, data (ledger, keys, settings) lives in ./data.
+name: radar
+services:
+  radar:
+    image: python:3.12-slim
+    container_name: radar
+    command: ["python", "/app/central_server.py", "--data", "/data", "--host", "0.0.0.0", "--port", "8000"]
+    user: "65534:65534"
+    environment:
+      TZ: Asia/Tehran
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./app:/app:ro
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 64
+    restart: unless-stopped
+    networks: [radar_net]
+networks:
+  radar_net:
+    external: true

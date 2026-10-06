@@ -1,0 +1,8 @@
+
+# --- Claude Usage Radar (report.example.ir) — central usage report ------------------
+# Plain HTTP on :80; public HTTPS is provided by ArvanCloud's CDN (TLS ends at the CDN).
+# Reaches the "radar" container over the external radar_net network (Caddy is connected to it); see compose.yml beside this file.
+http://report.example.ir, http://www.report.example.ir {
+	encode gzip
+	reverse_proxy radar:8000
+}

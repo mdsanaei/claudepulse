@@ -1,6 +1,8 @@
-# Registers (or, with -Remove, deletes) the two Windows scheduled tasks: one keeps
+# Registers (or, with -Remove, deletes) the Windows scheduled tasks: one keeps
 # the usage archive and this week's report up to date without anyone running it,
-# the other starts the local report viewer (http://127.0.0.1:8765/) at logon.
+# one starts the local report viewer (http://127.0.0.1:8765/) at logon, and, once
+# this system is connected to the central report (data\central.json, made by
+# `python central_sync.py --setup URL KEY`), one sends its usage there every 5 minutes.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\install-scheduled-task.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\install-scheduled-task.ps1 -Remove
@@ -18,11 +20,12 @@ $ErrorActionPreference = "Stop"
 
 $TaskName = "Claude Usage Radar"
 $ViewerTaskName = "Claude Usage Radar Viewer"
+$SyncTaskName = "Claude Usage Radar Sync"
 # The names before the project was renamed Claude Usage Radar (2026-10-06); removed when found.
 $OldTaskNames = @("Claude Code Weekly Usage Report", "Claude Code Usage Report Viewer")
 
 if ($Remove) {
-    foreach ($Name in @($TaskName, $ViewerTaskName) + $OldTaskNames) {
+    foreach ($Name in @($TaskName, $ViewerTaskName, $SyncTaskName) + $OldTaskNames) {
         if (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue) {
             Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
             Unregister-ScheduledTask -TaskName $Name -Confirm:$false
@@ -43,6 +46,8 @@ foreach ($Name in $OldTaskNames) {
 $ScriptDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ReportScript = Join-Path $ScriptDirectory "claude_weekly_report.py"
 $ViewerScript = Join-Path $ScriptDirectory "report_server.py"
+$SyncScript = Join-Path $ScriptDirectory "central_sync.py"
+$CentralConfig = Join-Path $ScriptDirectory "data\central.json"
 
 $PythonW = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
 
@@ -124,3 +129,37 @@ Register-ScheduledTask `
 Start-ScheduledTask -TaskName $ViewerTaskName
 Write-Host "Registered and started scheduled task '$ViewerTaskName': at logon. Open http://127.0.0.1:8765/"
 Write-Host "Remove it with: powershell -NoProfile -ExecutionPolicy Bypass -File `"$($MyInvocation.MyCommand.Path)`" -Remove"
+
+# Sending to the central report: only on a system that has been connected to it.
+if (Test-Path -LiteralPath $CentralConfig) {
+    $SyncAction = New-ScheduledTaskAction `
+        -Execute $PythonW `
+        -Argument "`"$SyncScript`" --quiet" `
+        -WorkingDirectory $ScriptDirectory
+
+    $Every5 = New-ScheduledTaskTrigger `
+        -Once `
+        -At (Get-Date).AddMinutes(1) `
+        -RepetitionInterval (New-TimeSpan -Minutes 5)
+
+    $SyncSettings = New-ScheduledTaskSettingsSet `
+        -StartWhenAvailable `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
+        -MultipleInstances IgnoreNew
+
+    Register-ScheduledTask `
+        -TaskName $SyncTaskName `
+        -Description "Sends this system's Claude Code usage (no project names, paths or titles) to the central report. Source: $ScriptDirectory" `
+        -Action $SyncAction `
+        -Trigger $Every5 `
+        -Settings $SyncSettings `
+        -Principal $Principal `
+        -Force | Out-Null
+
+    Write-Host "Registered scheduled task '$SyncTaskName': every 5 minutes."
+} elseif (Get-ScheduledTask -TaskName $SyncTaskName -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName $SyncTaskName -Confirm:$false
+    Write-Host "Removed scheduled task '$SyncTaskName': this system is not connected to a central report."
+}
