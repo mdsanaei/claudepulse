@@ -12,6 +12,7 @@ official number comes from the latest one any system sent. Nothing here reads lo
 name, folder path or session title: the systems never send them.
 
 Keys (DIR/keys.json): owner keys see the report and /status; share keys see the report; a system key can only push.
+Both page keys also see /systems, «وضعیت سیستم‌ها»: when each system last reached the server and how fresh its data is.
 A page key is given once in the address (/?k=KEY), kept in a cookie, and dropped from the address.
 
 Projects a system leaves out (central_sync.py --exclude) arrive as a hashed list of their sessions; every row of those
@@ -32,10 +33,11 @@ import time
 import traceback
 import urllib.parse
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import report_render as rr  # noqa: E402
 import report_server as rs  # noqa: E402
 import usage_engine as eng  # noqa: E402
 
@@ -206,7 +208,7 @@ def central_nav_html(params, key, now, fname, error=None):
         link = (f'<!--keep--><a class="tog xt" href="{html.escape(href)}" title="{html.escape(tip)}">'
                 f'{"☑" if on else "☐"} کنار گذاشتن نتایج پروژه‌های غیرمرتبط</a><!--/keep-->')
         out = out.replace('<span class="sp"></span>', '<span class="sp"></span>' + link, 1)
-    return out
+    return out.replace('<span class="sp"></span>', '<span class="sp"></span>' + systems_link(), 1)
 
 
 _render = rs.render
@@ -318,6 +320,8 @@ def store(system, table, rows):
             st = json.loads((conn.execute("SELECT value FROM meta WHERE key=?", ("push:" + system,)).fetchone() or ["{}"])[0])
             st["last_push_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             st[table] = st.get(table, 0) + len(rows)
+            if table == "usage_snapshots" and rows:  # which system sent the newest official number
+                st["last_snapshot_ms"] = max([st.get("last_snapshot_ms") or 0] + [r[0] for r in rows if isinstance(r[0], int)])
             conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("push:" + system, json.dumps(st)))
             conn.execute("COMMIT")
         except BaseException:
@@ -340,6 +344,262 @@ def push_status():
         return {r[0][5:]: json.loads(r[1]) for r in conn.execute("SELECT key, value FROM meta WHERE key LIKE 'push:%'")}
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- «وضعیت سیستم‌ها» (/systems)
+ACTIVE_MIN = 15        # a system sends every 5 minutes; after three missed runs it is no longer «فعال»
+QUIET_MIN = 24 * 60    # up to a day without contact: switched off or asleep; after that: «قطع»
+SYS_STATE = {"ok": ("●", "فعال", "ok"), "quiet": ("◐", "ساکت", "warn"), "off": ("✕", "قطع", "crit"),
+             "never": ("○", "هنوز وصل نشده", "neutral"), "revoked": ("○", "کلیدش باطل شده", "neutral")}
+
+
+def _utc(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
+
+
+def _loc(t):
+    return t.astimezone().replace(tzinfo=None)
+
+
+def ago(minutes):
+    m = int(max(minutes, 0))
+    if m < 1:
+        return "همین حالا"
+    if m < 60:
+        return f"{rr.fa(m)} دقیقه پیش"
+    h, m = divmod(m, 60)
+    if h < 24:
+        return f"{rr.fa(h)} ساعت" + (f" و {rr.fa(m)} دقیقه" if m else "") + " پیش"
+    d, h = divmod(h, 24)
+    return f"{rr.fa(d)} روز" + (f" و {rr.fa(h)} ساعت" if h else "") + " پیش"
+
+
+def systems_status(now_utc=None):
+    """What /systems shows: every system named in keys.json or in the ledger, with its last push (meta push:<system>), its
+    first and last response, and its responses in the current Claude window; plus the newest official number."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    pushes = push_status()
+    live = central_live()
+    win = None
+    if live and live.get("window_end"):
+        we = _utc(live["window_end"])
+        while we <= now_utc:
+            we += timedelta(days=7)
+        win = (we - timedelta(days=7), we)
+    conn = eng.open_ledger(rs.LEDGER[0])
+    try:
+        rows = conn.execute("SELECT project, COUNT(*), COUNT(DISTINCT session), MIN(ts), MAX(ts) FROM responses GROUP BY project").fetchall()
+        in_win = dict(conn.execute("SELECT project, COUNT(*) FROM responses WHERE ts>=? GROUP BY project",
+                                   (win[0].strftime("%Y-%m-%dT%H:%M:%S"),)).fetchall()) if win else {}
+    finally:
+        conn.close()
+    sy = {}
+
+    def entry(name):
+        return sy.setdefault(name, {"name": name, "responses": 0, "sessions": 0, "first": None, "last": None, "in_window": 0,
+                                    "excluded_responses": 0, "push": None, "excluded_projects": 0, "registered": False,
+                                    "last_snapshot_ms": None})
+    for proj, n, ns, a, b in rows:
+        hidden = proj.endswith(MARK)
+        e = entry(proj[:-len(MARK)] if hidden else proj)
+        e["responses"] += n
+        e["sessions"] += ns
+        e["first"] = min(x for x in (e["first"], a) if x)
+        e["last"] = max(x for x in (e["last"], b) if x)
+        if hidden:
+            e["excluded_responses"] += n
+        else:
+            e["in_window"] += in_win.get(proj, 0)
+    for name in load_keys()["systems"].values():
+        entry(name)["registered"] = True
+    for name, st in pushes.items():
+        e = entry(name)
+        e["push"] = st.get("last_push_utc")
+        e["excluded_projects"] = st.get("excluded_projects") or 0
+        e["last_snapshot_ms"] = st.get("last_snapshot_ms")
+    for e in sy.values():
+        pt = _utc(e["push"])
+        e["push_min"] = (now_utc - pt).total_seconds() / 60 if pt else None
+        e["last_min"] = (now_utc - _utc(e["last"])).total_seconds() / 60 if e["last"] else None
+        e["state"] = ("revoked" if not e["registered"] else "never" if pt is None else "ok" if e["push_min"] <= ACTIVE_MIN
+                      else "quiet" if e["push_min"] <= QUIET_MIN else "off")
+    order = {"ok": 0, "quiet": 1, "off": 2, "never": 3, "revoked": 4}
+    out = sorted(sy.values(), key=lambda e: (order[e["state"]], e["name"].lower()))
+    snap_from = next((e["name"] for e in out if live and e["last_snapshot_ms"] == live["fetched_ms"]), None)
+    built = [e["built"] for k, e in list(rs.CACHE.items()) if k[1] == 0 and e.get("current")]
+    return {"now": now_utc, "systems": out, "live": live, "snap_from": snap_from, "window": win, "built": max(built) if built else None}
+
+
+SYS_CSS = """<style>
+:root{--page:#f5f6f8;--surface:#ffffff;--ink:#14171c;--ink2:#3d4450;--muted:#646b77;--border:#e1e4e9;
+ --ok:#17703a;--ok-bg:#e5f3ea;--warn:#8a5a00;--warn-bg:#fdf1d3;--crit:#a8231a;--crit-bg:#fbe9e7;--neutral:#545b66;--neutral-bg:#eceef1}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){--page:#111317;--surface:#1a1d23;--ink:#eceef2;--ink2:#c3c8d1;
+ --muted:#9198a3;--border:#2c3038;--ok:#6fd08f;--ok-bg:#16301f;--warn:#f0c062;--warn-bg:#352a10;--crit:#f2867c;--crit-bg:#3a1a17;--neutral:#aab0ba;--neutral-bg:#252931}}
+:root[data-theme="dark"]{--page:#111317;--surface:#1a1d23;--ink:#eceef2;--ink2:#c3c8d1;--muted:#9198a3;--border:#2c3038;--ok:#6fd08f;--ok-bg:#16301f;
+ --warn:#f0c062;--warn-bg:#352a10;--crit:#f2867c;--crit-bg:#3a1a17;--neutral:#aab0ba;--neutral-bg:#252931}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font-family:Vazirmatn,Tahoma,sans-serif;line-height:1.8;font-size:15.5px}
+.wrap{max-width:1180px;margin:0 auto;padding:22px 16px 48px}
+h1{font-size:1.45rem;margin:0 0 2px}
+.sub{color:var(--muted);margin:0 0 16px;font-size:.92rem}
+.verdict{background:var(--surface);border:1px solid var(--border);border-inline-start:5px solid var(--b);border-radius:12px;padding:12px 18px;margin:0 0 18px}
+.verdict p{margin:0}.verdict p+p{margin-top:4px;color:var(--ink2);font-size:.95rem}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:0 0 18px}
+.tile{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 16px}
+.tl{color:var(--muted);font-size:.85rem}.tv{font-size:1.35rem;font-weight:800;margin:2px 0}.ts{color:var(--ink2);font-size:.86rem}
+section{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px 18px;margin:0 0 18px}
+h2{font-size:1.1rem;margin:0 0 8px}
+table{width:100%;border-collapse:collapse;font-size:.93rem}
+th{color:var(--muted);font-weight:600;font-size:.82rem;text-align:start;padding:6px 8px;border-bottom:1px solid var(--border)}
+td{padding:10px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+tr:last-child td{border-bottom:0}
+td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
+.nm{font-weight:800;font-size:1.02rem;margin-inline-end:8px}
+.rel{display:block;color:var(--muted);font-size:.82rem}
+.badge{display:inline-flex;gap:5px;align-items:center;border-radius:999px;padding:1px 10px;font-size:.82rem;font-weight:700;white-space:nowrap;color:var(--c);background:var(--bg)}
+.ok{--c:var(--ok);--bg:var(--ok-bg)}.warn{--c:var(--warn);--bg:var(--warn-bg)}.crit{--c:var(--crit);--bg:var(--crit-bg)}.neutral{--c:var(--neutral);--bg:var(--neutral-bg)}
+.none{color:var(--muted)}
+ul.notes{margin:0;padding-inline-start:20px;color:var(--ink2);font-size:.92rem}ul.notes li{margin:4px 0}
+bdi.lat{unicode-bidi:isolate}
+@media (max-width:760px){
+ thead{display:none}table,tbody,tr,td{display:block;width:100%}
+ tr{border-bottom:1px solid var(--border);padding:8px 0}tr:last-child{border-bottom:0}
+ td,tr:last-child td{border:0;padding:3px 0;display:flex;gap:12px;justify-content:space-between;align-items:baseline}
+ td::before{content:attr(data-label);color:var(--muted);font-size:.82rem;flex:none}
+ td.first{justify-content:flex-start;align-items:center;padding-bottom:6px}td.first::before{content:none}
+ td .v{text-align:end}
+}
+</style>"""
+
+SYS_JS = """<script>
+(function(){
+ function f(x){return String(x).replace(/[0-9]/g,function(d){return "۰۱۲۳۴۵۶۷۸۹"[d]})}
+ function ago(ms){var m=Math.floor((Date.now()-ms)/60000);if(m<1)return "همین حالا";
+  if(m<60)return f(m)+" دقیقه پیش";var h=Math.floor(m/60);m%=60;
+  if(h<24)return f(h)+" ساعت"+(m?" و "+f(m)+" دقیقه":"")+" پیش";var d=Math.floor(h/24);h%=24;
+  return f(d)+" روز"+(h?" و "+f(h)+" ساعت":"")+" پیش"}
+ setInterval(function(){document.querySelectorAll("[data-t]").forEach(function(e){e.textContent=ago(+e.dataset.t)})},20000);
+ var at=Date.now();
+ setInterval(function(){if(!document.hidden&&Date.now()-at>60000)location.reload()},5000);
+})();
+</script>"""
+
+
+def systems_page(now_utc=None):
+    S = systems_status(now_utc)
+    now = S["now"]
+    esc, fa = rr.esc, rr.fa
+
+    def rel(t):
+        return f'<span data-t="{int(t.timestamp() * 1000)}">{ago((now - t).total_seconds() / 60)}</span>'
+
+    def at(t):
+        return f"{rr.jdm(_loc(t))}، ساعت {rr.hm(_loc(t))}"
+
+    def when(utc_s):
+        t = _utc(utc_s)
+        if not t:
+            return '<span class="none">—</span>'
+        return f'{at(t)}<span class="rel" data-t="{int(t.timestamp() * 1000)}">{ago((now - t).total_seconds() / 60)}</span>'
+
+    def nm(e):
+        return f'<bdi class="lat">{esc(e["name"])}</bdi>'
+
+    sy = S["systems"]
+    reg = [e for e in sy if e["registered"]]
+    ok = [e for e in reg if e["state"] == "ok"]
+    lines = []
+    for e in reg:
+        if e["state"] == "quiet":
+            lines.append(f"{nm(e)} ساکت است: آخرین تماسش {ago(e['push_min'])} بود. معمولاً یعنی آن رایانه خاموش یا در خواب است؛ "
+                         "با روشن شدنش، مصرف همین فاصله هم فرستاده می‌شود.")
+        elif e["state"] == "off":
+            lines.append(f"{nm(e)} بیش از یک روز است که چیزی نفرستاده است (آخرین تماس {ago(e['push_min'])}). ارسال خودکار آن سیستم باید بررسی شود.")
+        elif e["state"] == "never":
+            lines.append(f"{nm(e)} کلید دارد، ولی هنوز هیچ داده‌ای نفرستاده است.")
+    if not reg:
+        head, band = "هنوز هیچ سیستمی به این سامانه وصل نشده است.", "neutral"
+    elif len(ok) == len(reg):
+        head = (f"همهٔ {fa(len(reg))} سیستم فعال‌اند: هر کدام در {fa(ACTIVE_MIN)} دقیقهٔ گذشته داده فرستاده است."
+                if len(reg) > 1 else f"تنها سیستم وصل‌شده فعال است و در {fa(ACTIVE_MIN)} دقیقهٔ گذشته داده فرستاده است.")
+        band = "ok"
+    else:
+        head = f"{fa(len(ok))} سیستم از {fa(len(reg))} فعال است."
+        band = "crit" if any(e["state"] == "off" for e in reg) else "warn"
+    verdict = f'<div class="verdict" style="--b:var(--{band})"><p><b>{head}</b></p>' + "".join(f"<p>{x}</p>" for x in lines) + "</div>"
+
+    def tile(label, value, sub):
+        return f'<div class="tile"><div class="tl">{label}</div><div class="tv">{value}</div><div class="ts">{sub}</div></div>'
+    tiles = ""
+    lp = max((e for e in sy if e["push"]), key=lambda e: e["push"], default=None)
+    if lp:
+        t = _utc(lp["push"])
+        tiles += tile("آخرین دریافت سامانه", rel(t), f"از {nm(lp)}، {at(t)}")
+    lu = max((e for e in sy if e["last"]), key=lambda e: e["last"], default=None)
+    if lu:
+        t = _utc(lu["last"])
+        tiles += tile("تازه‌ترین مصرف ثبت‌شده", rel(t), f"آخرین پاسخ Claude Code، روی {nm(lu)}، {at(t)}")
+    lv = S["live"]
+    if lv:
+        t = datetime.fromtimestamp(lv["fetched_ms"] / 1000, timezone.utc)
+        cur = bool(S["window"]) and _utc(lv["window_end"]) >= S["window"][1] - timedelta(minutes=5)
+        frm = f"، از {nm({'name': S['snap_from']})}" if S["snap_from"] else ""
+        tiles += tile("آخرین عدد رسمی Claude", f"{fa(lv['percent'] or 0)}٪",
+                      f"{at(t)}{frm}، {rel(t)}" + ("" if cur else "؛ مربوط به پنجرهٔ هفتگی پیشین است و برای پنجرهٔ جاری هنوز عددی نرسیده است"))
+    if S["built"]:
+        tiles += tile("ساخت گزارش جاری", rel(datetime.fromtimestamp(S["built"], timezone.utc)),
+                      "صفحهٔ گزارش پس از هر دریافت تازه، در چند دقیقه دوباره ساخته می‌شود")
+
+    win = S["window"]
+    wl = f" (از {rr.jdm(_loc(win[0]))}، {rr.hm(_loc(win[0]))})" if win else ""
+    rows = ""
+    for e in sy:
+        ic, lab, cls = SYS_STATE[e["state"]]
+        inw = ((f"{fa(e['in_window'])} پاسخ" if e["in_window"] else '<span class="none">مصرفی ندارد</span>')
+               if e["responses"] else '<span class="none">—</span>')
+        ex = ((f"{fa(e['excluded_projects'])} پروژه" + (f'<span class="rel">{fa(e["excluded_responses"])} پاسخ</span>' if e["excluded_responses"] else ""))
+              if e["excluded_projects"] else '<span class="none">ندارد</span>')
+        first = _loc(_utc(e["first"])) if e["first"] else None
+        fy = f"{rr.jdm(first)} {fa(rr.g2j(first.year, first.month, first.day)[0], 0, False)}" if first else "—"
+        rows += (f'<tr><td class="first"><span class="nm">{nm(e)}</span><span class="badge {cls}">{ic} {lab}</span></td>'
+                 f'<td data-label="آخرین تماس"><span class="v">{when(e["push"])}</span></td>'
+                 f'<td data-label="آخرین مصرف Claude Code"><span class="v">{when(e["last"])}</span></td>'
+                 f'<td class="n" data-label="در پنجرهٔ جاری"><span class="v">{inw}</span></td>'
+                 f'<td class="n" data-label="داده از"><span class="v">{fy}</span></td>'
+                 f'<td class="n" data-label="پاسخ‌ها"><span class="v">{fa(e["responses"]) if e["responses"] else "—"}</span></td>'
+                 f'<td class="n" data-label="نشست‌ها"><span class="v">{fa(e["sessions"]) if e["sessions"] else "—"}</span></td>'
+                 f'<td class="n" data-label="پروژهٔ کنارگذاشته"><span class="v">{ex}</span></td></tr>')
+    table = (f'<section><h2>سیستم‌ها</h2><table><thead><tr><th>سیستم</th><th>آخرین تماس</th><th>آخرین مصرف Claude Code</th>'
+             f'<th>در پنجرهٔ جاری{wl}</th><th>داده از</th><th>پاسخ‌ها</th><th>نشست‌ها</th><th>پروژهٔ کنارگذاشته</th></tr></thead>'
+             f'<tbody>{rows}</tbody></table></section>')
+    notes = ('<section><h2>این ستون‌ها چه می‌گویند</h2><ul class="notes">'
+             '<li><b>آخرین تماس</b> زمانی است که سیستم آخرین بار به سامانه داده فرستاد. هر سیستم روشن هر ۵ دقیقه می‌فرستد، حتی وقتی مصرف تازه‌ای ندارد. '
+             f'تا {fa(ACTIVE_MIN)} دقیقه پس از آن «فعال» است، تا یک روز «ساکت» (معمولاً خاموش یا در خواب)، و پس از آن «قطع».</li>'
+             '<li><b>آخرین مصرف Claude Code</b> زمان آخرین پاسخی است که Claude Code روی آن سیستم گرفته است. سیستم فعال ممکن است ساعت‌ها مصرف نداشته باشد: '
+             'روشن است و می‌فرستد، ولی کسی روی آن با Claude Code کار نکرده است.</li>'
+             '<li><b>در پنجرهٔ جاری</b> شمار پاسخ‌های سیستم از آغاز پنجرهٔ هفتگی کنونی Claude است. سیستمی که در این پنجره مصرفی ندارد، '
+             'در بخش «سهم سیستم‌ها» با مصرف صفر و عدد هفتهٔ قبلش می‌آید.</li>'
+             '<li><b>آخرین عدد رسمی Claude</b> درصد سقف هفتگی است که Claude Code یکی از سیستم‌ها آخرین بار از Anthropic گرفته و فرستاده است. '
+             'برآورد گزارش از همین عدد و مصرف پس از آن ساخته می‌شود.</li>'
+             '<li>زمان‌ها به وقت تهران است. این صفحه تا وقتی باز است، هر دقیقه خودش را تازه می‌کند.</li></ul></section>')
+    nav = f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span><a class="tog" href="/systems">تازه کردن</a></nav>'
+    ln = _loc(now)
+    return ("<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            f"<title>وضعیت سیستم‌ها</title>{rr.font_css(rs.FONT_URL)}{SYS_CSS}</head><body><div class=wrap>{nav}"
+            f'<h1>وضعیت سیستم‌ها</h1><p class="sub">هر سیستم کی آخرین بار به سامانه رسید، و دادهٔ سامانه تا چه زمانی است. {rr.jfull(ln)}، ساعت {rr.hm(ln)}</p>'
+            f'{verdict}<div class="tiles">{tiles}</div>{table}{notes}</div>{SYS_JS}</body></html>')
+
+
+def systems_link():
+    """The picker's link to /systems, with how many of the systems are active."""
+    try:
+        S = [e for e in systems_status()["systems"] if e["registered"]]
+    except Exception:
+        return ""
+    ok = sum(e["state"] == "ok" for e in S)
+    dot = "#5fd38a" if ok == len(S) else "#f3c05a"
+    return (f'<a class="tog sys" href="/systems" title="هر سیستم کی آخرین بار داده فرستاد">'
+            f'<span style="color:{dot}" aria-hidden="true">●</span> وضعیت سیستم‌ها ({rr.fa(ok)} از {rr.fa(len(S))} فعال)</a>')
 
 
 # ---------------------------------------------------------------- HTTP
@@ -387,7 +647,7 @@ class Handler(rs.Handler):
             return self._send(403, locked_page())
         role = role_of(self._cookie_key())
         if role not in ("owner", "share"):
-            return self._send(401 if u.path in ("/", "/index.html", "/download", "/status") else 404, locked_page())
+            return self._send(401 if u.path in ("/", "/index.html", "/download", "/status", "/systems") else 404, locked_page())
         ROLE.v = role
         if role != "owner" and "x" in params:  # only the owner may count the left-out projects in
             rest = urllib.parse.urlencode({k: v for k, v in params.items() if k != "x"})
@@ -399,6 +659,10 @@ class Handler(rs.Handler):
                 st = {"systems": push_status(), "cache": [{"key": list(k), "end": str(e["end"]), "current": e["current"],
                                                            "dirty": e["dirty"], "built": time.ctime(e["built"])} for k, e in rs.CACHE.items()]}
             return self._send(200, json.dumps(st, ensure_ascii=False, indent=1), "application/json; charset=utf-8")
+        if u.path == "/systems":
+            with rs.LOCK:
+                page = systems_page()
+            return self._send(200, page)
         if u.path in ("/", "/index.html", "/download") and not systems():
             return self._send(200, empty_page())
         return super().do_GET()

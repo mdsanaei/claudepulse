@@ -951,6 +951,9 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     tt = tok(cur)["total"]
     for pr in projects:
         pr["token_share"] = round(pr["tokens"]["total"] / tt, 4) if tt else 0
+    # Projects (on the central server: systems) that used something last week and nothing yet in this one.
+    idle = [{"slug": p, "name": names.get(p, short(p)), "prev_week_cost_usd": round(v, 2)}
+            for p, v in sorted(prev_by.items(), key=lambda kv: -kv[1]) if p not in pc and v >= 0.01]
 
     mdc = collections.defaultdict(list)
     for r in cur:
@@ -1056,7 +1059,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                    "projects": len(projects)},
         "previous_week": {"start": prev_start.strftime(FMT), "cost_usd": round(prev_cost, 2), "tokens": tok(prev),
                           "projects": {names.get(p, short(p)): round(v, 2) for p, v in sorted(prev_by.items(), key=lambda kv: -kv[1])}},
-        "projects": projects, "models": models, "days": days, "hours_cost_usd": [round(h, 2) for h in hours],
+        "projects": projects, "idle_projects": idle, "models": models, "days": days, "hours_cost_usd": [round(h, 2) for h in hours],
         "day_hour_cost_usd": [{"date": k, "hours": [round(h, 2) for h in v]} for k, v in day_hours.items()],
         "top_sessions": session_rows[:10],
         "unknown_models": dict(unknown),
@@ -1416,6 +1419,13 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
                          "prev_cost_usd": round(sum(r["cost"] for r in prev_by.get(p, [])), 2),
                          "prev_pct_points": round(pb, 2) if pb is not None else None,
                          "color_index": first_seen.get(p, len(first_seen))})
+    idle = []
+    for p, rs in sorted(prev_by.items(), key=lambda kv: -sum(r["cost"] for r in kv[1])):
+        c = sum(r["cost"] for r in rs)
+        if p not in pc and c >= 0.01:
+            pb = pts_b(rs)
+            idle.append({"slug": p, "name": names.get(p, short(p)), "prev_cost_usd": round(c, 2),
+                         "prev_pct_points": round(pb, 2) if pb is not None else None})
     mdc = collections.defaultdict(list)
     for r in cur:
         mdc[r["model"]].append(r)
@@ -1497,7 +1507,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         "totals": {"tokens": {TOKEN_TYPES[i]: sum(r["v"][i] for r in cur) for i in range(5)}, "cost_usd": round(total_cost, 2),
                    "pct_points": round(total_pts, 2) if total_pts is not None else None, "responses": len(cur),
                    "sessions": len({(r["proj"], r["sess"]) for r in cur}), "projects": len(projects)},
-        "projects": projects, "models": models, "days": days,
+        "projects": projects, "idle_projects": idle, "models": models, "days": days,
         "hours_cost_usd": [round(h, 2) for h in hours], "hours_values": [round(h, 3) for h in hours_v],
         "day_hour_values": day_hours, "day_hour_unit": "pct_points" if have_w else "usd",
         "top_sessions": session_rows,
@@ -1609,6 +1619,7 @@ def system_view(public):
         ef["tools"]["api_errors"]["messages"] = []
         ef["activity"]["by_project"] = []
     v["projects"] = []
+    v["idle_projects"] = []
     v["top_sessions"] = []
     for d in v.get("days") or []:
         d["by_project_cost_usd"] = {}

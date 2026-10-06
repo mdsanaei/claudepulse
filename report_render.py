@@ -904,7 +904,8 @@ def _report_page(D):
 
     # ---- projects
     prows = ""
-    if not projects:
+    idle = [] if g["SYSV"] else (D.get("idle_projects") or [])
+    if not projects and not idle:
         prows = '<p class="empty">در این پنجره هیچ پروژه‌ای مصرف ثبت نکرده است.</p>'
     for p in projects:
         c = pc[p["name"]]
@@ -920,7 +921,18 @@ def _report_page(D):
  <div class="ps" data-label="سهم زیرعامل">{share(p["subagent_cost_share"])}</div>
  <div class="pw" data-label="هفتهٔ قبل ← اکنون">{change_text(p)}</div>
 </div>'''
-    phead = ('<div class="phead"><span>پروژه</span><span>' + esc(g["unit_col"]) + '</span><span>سهم از هزینه</span><span>سهم از توکن</span><span>زیرعامل</span><span>هفتهٔ قبل ← اکنون</span></div>') if projects else ""
+    for p in idle:
+        c = p["prev_week_cost_usd"]
+        was = (f"{fa(g['prev_pts'](c), 1)}٪ ← ۰٪" if rate else f"{usd(c)} ← ۰ دلار") if g["has_prev"] else "—"
+        prows += f'''<div class="prow idle" data-tip="{esc(p['name'])}: در این {g['wk']} تا اکنون مصرفی ثبت نشده است؛ هفتهٔ قبل {usd(c)} ارزش API">
+ <div class="pn"><span class="dot so"></span><bdi class="lat">{esc(p["name"])}</bdi><span class="pm">در این {g['wk']} مصرفی ندارد</span></div>
+ <div class="pp" data-label="{esc(g["unit_col"])}"><b>{"۰٪" if rate else "۰ دلار"}</b><span>بی‌مصرف</span></div>
+ <div class="pb" data-label="سهم از هزینه"><div class="track"></div><em>۰٪</em></div>
+ <div class="pb" data-label="سهم از توکن"><div class="track"></div><em>۰٪</em></div>
+ <div class="ps" data-label="سهم زیرعامل">—</div>
+ <div class="pw" data-label="هفتهٔ قبل ← اکنون">{was}</div>
+</div>'''
+    phead = ('<div class="phead"><span>پروژه</span><span>' + esc(g["unit_col"]) + '</span><span>سهم از هزینه</span><span>سهم از توکن</span><span>زیرعامل</span><span>هفتهٔ قبل ← اکنون</span></div>') if projects or idle else ""
     ptot = f'<p class="note">{esc(g["ptot_txt"])}</p>' if projects and g["ptot_txt"] else ""
     RL = reset_lines(g)
     if RL and projects:
@@ -1440,7 +1452,8 @@ def render_monthly_html(D):
              f'<tbody>{wrows}</tbody></table></div></section>')
     unit_pct = g["weeks_eq"] is not None
     proj = ""
-    if not g["SYSV"] and projects:
+    idle = [] if g["SYSV"] else (D.get("idle_projects") or [])
+    if not g["SYSV"] and (projects or idle):
         prow = ""
         for p in projects:
             pv = p.get("prev_pct_points") if unit_pct else p.get("prev_cost_usd")
@@ -1450,6 +1463,12 @@ def render_monthly_html(D):
                      f'<td class="n">{P(p["est_pct_points"], 1) if p.get("est_pct_points") is not None else "—"}</td>'
                      f'<td class="n">{usd2(p["real_cost_usd"]) if p.get("real_cost_usd") is not None else "—"}</td>'
                      f'<td class="n">{usd(p["cost_usd"])}</td><td class="n">{share(p["cost_share"])}</td><td class="n">{share(p["subagent_cost_share"])}</td>'
+                     + (f'<td class="n">{prevc}</td>' if PP else "") + "</tr>")
+        for p in idle:
+            pv = p.get("prev_pct_points") if unit_pct else p.get("prev_cost_usd")
+            prevc = "—" if pv is None else (f"{P(pv, 1)} ← ۰٪" if unit_pct else f"{usd(pv)} ← ۰ دلار")
+            prow += (f'<tr class="idle"><td><span class="dot so"></span><bdi class="lat">{esc(p["name"])}</bdi> <span class="pm">در این بازه مصرفی ندارد</span></td>'
+                     f'<td class="n">{"۰٪" if unit_pct else "—"}</td><td class="n">—</td><td class="n">۰ دلار</td><td class="n">۰٪</td><td class="n">—</td>'
                      + (f'<td class="n">{prevc}</td>' if PP else "") + "</tr>")
         proj = (f'<section id="projects"><h2>سهم پروژه‌ها</h2>' + (f'<p class="lede">{esc(g["prev_txt"])}</p>' if g["prev_txt"] else "")
                 + f'<div class="inner"><table><thead><tr><th>پروژه</th><th>از سقف هفتگی (جمع هفته‌ها)</th>'
@@ -2228,6 +2247,7 @@ section>.lede{color:var(--ink2);font-size:.9rem;margin:0 0 12px}
 .legend b.band{display:inline-block;width:14px;height:12px;background:var(--crit);opacity:.2;margin-inline-end:6px;border-radius:2px}
 .note{font-size:.84rem;color:var(--ink2);margin:10px 0 0}
 .empty{color:var(--ink2)}
+.prow.idle,tr.idle{color:var(--ink2)}tr.idle .pm{font-size:.8rem;color:var(--muted)}
 
 /* svg text */
 svg text{font-family:var(--font);fill:var(--ink2);font-size:11.5px}
