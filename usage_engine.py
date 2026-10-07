@@ -846,6 +846,131 @@ def project_names(conn):
     return names
 
 
+def family(model):
+    m = (model or "").lower()
+    return "fable" if "fable" in m or "mythos" in m else "sonnet" if "sonnet" in m else "opus" if "opus" in m else "haiku" if "haiku" in m else "other"
+
+
+def compare_data(cur, a, b, now, names, wfun, prev=None, pa=None, pend=None, pwfun=None):
+    """Per-project detail for the comparison charts of the «پروژه‌ها و مدل‌ها» tab (2026-10-07): the cumulative usage of each
+    project through the span, its usage by hour of day, and how it works (cost per response and per session, model families,
+    subagents, cache reads). Values come both in API-equivalent dollars and, when every record has a rate, in % of the weekly
+    limit (`wfun(r)` = % per dollar for that record). `prev` (records of the previous period, which starts at `pa` and ends at
+    `pend`) gives `same_point`: each project's usage in the previous period up to the same elapsed time, so a running period
+    is compared with the same stretch of the one before rather than with the whole of it."""
+    upto = max(min(b, now), a)
+    span_h = max((upto - a).total_seconds() / 3600, 1e-9)
+    step = 1 if span_h <= 8 * 24 else 6 if span_h <= 35 * 24 else 24
+    n = max(1, math.ceil(span_h / step))
+    have = bool(cur) and all(wfun(r) is not None for r in cur)
+    per = collections.defaultdict(list)
+    for r in cur:
+        per[r["proj"]].append(r)
+    series, hours, style = {}, {}, []
+    for p, rs in sorted(per.items(), key=lambda kv: -sum(r["cost"] for r in kv[1])):
+        nm = names.get(p, short(p))
+        bc, bp = [0.0] * n, [0.0] * n
+        hc, hp = [0.0] * 24, [0.0] * 24
+        fam = collections.defaultdict(float)
+        for r in rs:
+            i = min(n - 1, int((r["ts"] - a).total_seconds() / 3600 // step))
+            v = r["cost"] * wfun(r) if have else 0.0
+            bc[i] += r["cost"]
+            bp[i] += v
+            hc[r["ts"].hour] += r["cost"]
+            hp[r["ts"].hour] += v
+            fam[family(r["model"])] += r["cost"]
+        cc, cp, sc, sp = [], [], 0.0, 0.0
+        for i in range(n):
+            sc += bc[i]
+            sp += bp[i]
+            cc.append(round(sc, 3))
+            cp.append(round(sp, 4))
+        series[nm] = {"usd": cc, "pct": cp if have else None}
+        hours[nm] = {"usd": [round(x, 3) for x in hc], "pct": [round(x, 4) for x in hp] if have else None}
+        c = sum(r["cost"] for r in rs)
+        toks = sum(sum(r["v"]) for r in rs)
+        sess = {r["sess"] for r in rs}
+        style.append({"name": nm, "responses": len(rs), "sessions": len(sess), "cost_usd": round(c, 2),
+                      "pct_points": round(sum(bp), 3) if have else None,
+                      "usd_per_response": round(c / len(rs), 4) if rs else None,
+                      "usd_per_session": round(c / len(sess), 2) if sess else None,
+                      "families": {k: round(v / c, 4) for k, v in sorted(fam.items(), key=lambda kv: -kv[1])} if c else {},
+                      "subagent_share": round(sum(r["cost"] for r in rs if r["sub"]) / c, 4) if c else 0,
+                      "cache_read_share": round(sum(r["v"][4] for r in rs) / toks, 4) if toks else 0,
+                      "days_active": len({r["ts"].date() for r in rs}),
+                      "first": rs[0]["ts"].strftime(FMT), "last": rs[-1]["ts"].strftime(FMT)})
+    same = None
+    if prev is not None and pa is not None:
+        cut = min(pa + (upto - a), pend or pa + (upto - a))
+        pr = [r for r in prev if pa <= r["ts"] < cut]
+        phave = pwfun is not None and all(pwfun(r) is not None for r in pr)
+        acc = collections.defaultdict(lambda: [0.0, 0.0])
+        for r in pr:
+            x = acc[names.get(r["proj"], short(r["proj"]))]
+            x[0] += r["cost"]
+            x[1] += r["cost"] * pwfun(r) if phave else 0.0
+        same = {"until": cut.strftime(FMT), "projects": {k: {"usd": round(v[0], 2), "pct": round(v[1], 3) if phave else None} for k, v in acc.items()}}
+    return {"start": a.strftime(FMT), "end": upto.strftime(FMT), "step_hours": step, "n": n, "has_pct": have,
+            "series": series, "hours": hours, "style": style, "same_point": same}
+
+
+def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, names, count=8):
+    """The last `count` Claude windows up to the one holding `end_at`, each with every project's usage (2026-10-07): the trend
+    chart of the comparison tab. Each window is calibrated on its own, as the period pages' «هفته‌های این بازه» are, so its
+    % points are the ones that window's own limit counted. `recs` (loaded by the caller, sorted) are extended backwards
+    from the ledger when they do not reach the first window."""
+    ws0 = compute_window(now, 0, live, settings)[0]
+    last = math.floor((min(end_at, now) - timedelta(seconds=1) - ws0) / timedelta(days=7))
+    wins = [(ws0 + timedelta(days=7 * k), ws0 + timedelta(days=7 * (k + 1))) for k in range(last - count + 1, last + 1)]
+    have_from = recs[0]["ts"] if recs else min(end_at, now)
+    older = []
+    if wins[0][0] < have_from:
+        for (ts, proj, model, speed, i, o, w5, w1, rd) in conn.execute(
+                "SELECT ts,project,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read FROM responses WHERE ts>=? AND ts<?",
+                (to_utc_str(wins[0][0] - timedelta(hours=1)), to_utc_str(have_from))):
+            t = local_s(ts)
+            if t < wins[0][0] or t >= have_from:
+                continue
+            c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
+            older.append({"ts": t, "proj": proj, "model": norm_model(model), "v": [i, o, w5, w1, rd], "cost": c, "ok": ok})
+        older.sort(key=lambda r: r["ts"])
+    allr = older + [r for r in recs if r["ts"] <= now]
+    events = load_limit_events(conn, wins[0][0], max(end_at, now) + timedelta(days=1))
+    tss = [r["ts"] for r in allr]
+    cum = [0.0]
+    for r in allr:
+        cum.append(cum[-1] + r["cost"])
+
+    def cost_range(x, y):
+        return cum[bisect.bisect_left(tss, y)] - cum[bisect.bisect_left(tss, x)]
+
+    out = []
+    for wa, wb in wins:
+        lo, hi = bisect.bisect_left(tss, wa), bisect.bisect_left(tss, min(wb, now))
+        rs = [r for r in allr[lo:hi] if r["proj"] not in hide]
+        if not rs and not out:
+            continue  # before the ledger's first record
+        cal = calibrate(wa, wb, now, snaps, events, allr, cost_range)
+        u = cal["usd_per_pct"]
+        bp = collections.defaultdict(float)
+        for r in rs:
+            bp[names.get(r["proj"], short(r["proj"]))] += r["cost"]
+        tot = sum(bp.values())
+        out.append({"start": wa.strftime(FMT), "end": wb.strftime(FMT), "partial": wb > now, "usd_per_pct": round(u, 2) if u else None,
+                    "calibration": None if not u else {"official": "measured"}.get(cal["source"], cal["source"]),
+                    "cost_usd": round(tot, 2), "pct_points": round(tot / u, 2) if u else None,
+                    "resets": len([x for x in cal["resets"] if x["resumed_at"] <= now]),
+                    "by_project": {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None}
+                                   for k, v in sorted(bp.items(), key=lambda kv: -kv[1])}})
+    return out
+
+
+def project_colors(conn, names):
+    """Every project's colour slot, by first appearance in the ledger, so a project keeps its colour in every chart and period."""
+    return {names.get(p, short(p)): i for i, (p,) in enumerate(conn.execute("SELECT project FROM responses GROUP BY project ORDER BY MIN(ts), project"))}
+
+
 def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=None):
     start, end, source, label, rolled = compute_window(now, weeks_ago, live, settings)
     prev_start = start - timedelta(days=7)
@@ -1109,6 +1234,10 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     data["calibration"]["observations"] = cal["observations"]
     data["estimate"]["window_consumed_pct"] = round(cal["consumed_pct"], 1) if cal["consumed_pct"] is not None else None
     data["hidden"] = hidden_block(cur_all, hide, names, (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
+    data["compare"] = compare_data(cur, start, end, now, names, lambda r: weight(r, usd_per_pct), prev, prev_start, start,
+                                   (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
+    data["trend_weeks"] = trend_weeks(conn, real_now, live, settings, pricer, recs, snaps, end, hide, names)
+    data["project_colors"] = project_colors(conn, names)
     return data
 
 
@@ -1496,7 +1625,10 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
               "ledger_first": local(first).strftime(FMT) if first else None,
               "days_total": round(period_days, 2), "days_elapsed": round(max(0, (upto - ps).total_seconds()) / 86400, 2)}
     period.update(extra or {})
-    return {
+    extras = {"compare": compare_data(cur, ps, pe, now, names, lambda r: r.get("w"), before if prev else None, pps, ppe, lambda r: r.get("w")),
+              "trend_weeks": trend_weeks(conn, now, live, settings, pricer, recs, snaps, pe, hide, names),
+              "project_colors": project_colors(conn, names)}
+    return extras | {
         "kind": "period", "view": "full", "system": {"name": system_name(settings)},
         "generated_at": now.strftime(FMT),
         "period": period,
@@ -1620,6 +1752,10 @@ def system_view(public):
         ef["activity"]["by_project"] = []
     v["projects"] = []
     v["idle_projects"] = []
+    v["compare"] = None
+    v["project_colors"] = {}
+    for w in v.get("trend_weeks") or []:
+        w["by_project"] = {}
     v["top_sessions"] = []
     for d in v.get("days") or []:
         d["by_project_cost_usd"] = {}

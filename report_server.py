@@ -34,8 +34,8 @@ import usage_engine as eng  # noqa: E402
 
 LOCK = threading.RLock()  # one ledger read or build at a time: the ledger is one SQLite file and a build takes 1-3 s
 LEDGER = [eng.LEDGER]
-TYPES = [("claude_week", "پنجرهٔ هفتگی Claude"), ("billing", "ماه اشتراک"), ("shamsi_week", "هفتهٔ شمسی"),
-         ("shamsi_month", "ماه شمسی"), ("custom", "بازهٔ دلخواه")]
+TYPES = [("claude_week", "پنجرهٔ هفتگی اشتراک"), ("billing", "پنجرهٔ ماهیانهٔ اشتراک"), ("shamsi_week", "هفتهٔ شمسی"),
+         ("shamsi_month", "ماه شمسی"), ("custom", "بازهٔ زمانی دلخواه")]
 
 CACHE = {}           # key -> {"data", "end", "current", "anchor", "built", "used", "dirty"}
 CACHE_MAX = 40       # entries; a month's data dict is a few MB
@@ -226,8 +226,8 @@ def dl_message(fname):
             '<p>این گزارش، با همهٔ زبانه‌ها و بی‌نوار بالا، در یک فایل HTML مستقل ذخیره می‌شود که بی‌این سرور هم باز می‌شود. جای فایل‌ها:</p><ul>'
             f'<li>فایل <bdi>{e(fname)}</bdi> در پوشهٔ دانلود مرورگر، که در این ویندوز <bdi>{e(downloads_dir())}</bdi> است '
             'مگر آنکه مرورگر جای دیگری بپرسد.</li>'
-            f'<li>گزارش خودکار هر ساعت برای پنجرهٔ هفتگی Claude در <bdi>{e(os.path.join(reports, "weekly"))}</bdi>.</li>'
-            f'<li>گزارش خودکار ماه اشتراک در <bdi>{e(os.path.join(reports, "monthly"))}</bdi>.</li></ul>'
+            f'<li>گزارش خودکار هر ساعت برای پنجرهٔ هفتگی اشتراک در <bdi>{e(os.path.join(reports, "weekly"))}</bdi>.</li>'
+            f'<li>گزارش خودکار پنجرهٔ ماهیانهٔ اشتراک در <bdi>{e(os.path.join(reports, "monthly"))}</bdi>.</li></ul>'
             '<p>هر بازه در پوشه‌ای جدا به نام آغاز و پایانش است.</p></div>')
 
 

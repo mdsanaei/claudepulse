@@ -925,7 +925,7 @@ def _report_page(D):
         c = p["prev_week_cost_usd"]
         was = (f"{fa(g['prev_pts'](c), 1)}٪ ← ۰٪" if rate else f"{usd(c)} ← ۰ دلار") if g["has_prev"] else "—"
         prows += f'''<div class="prow idle" data-tip="{esc(p['name'])}: در این {g['wk']} تا اکنون مصرفی ثبت نشده است؛ هفتهٔ قبل {usd(c)} ارزش API">
- <div class="pn"><span class="dot so"></span><bdi class="lat">{esc(p["name"])}</bdi><span class="pm">در این {g['wk']} مصرفی ندارد</span></div>
+ <div class="pn"><span class="dot {_slot(p["name"], pc, D)}"></span><bdi class="lat">{esc(p["name"])}</bdi><span class="pm">در این {g['wk']} مصرفی ندارد</span></div>
  <div class="pp" data-label="{esc(g["unit_col"])}"><b>{"۰٪" if rate else "۰ دلار"}</b><span>بی‌مصرف</span></div>
  <div class="pb" data-label="سهم از هزینه"><div class="track"></div><em>۰٪</em></div>
  <div class="pb" data-label="سهم از توکن"><div class="track"></div><em>۰٪</em></div>
@@ -941,6 +941,9 @@ def _report_page(D):
     # ---- models, split by project (note 2 of the plan) and projects split by model (note 3)
     mrows, mnote = models_by_project_html(models, projects, pc, rate, g["SYSV"])
     pmsec = "" if g["SYSV"] else projects_by_model_html(projects, models, rate)
+    pfull = {p["name"]: (p.get("prev_week_cost_usd") or 0) / (rate or 1) for p in projects + (D.get("idle_projects") or [])}
+    pmsec += compare_html(D, pc, bool(rate), {"cur": f"این {g['wk']}", "prev": f"{g['wk']}ٔ قبل", "pend": we, "TZ": TZ,
+                                              "prev_full": pfull if g["has_prev"] else {}})
 
     # ---- day and hour tables
     drows = ""
@@ -986,7 +989,7 @@ def _report_page(D):
         techh += f"\n<dt>{esc(k)}</dt><dd><span class=\"lat\">{esc(v)}</span></dd>"
     techh += f"\n<dt>مدل ناشناخته</dt><dd>{unk}</dd>\n</dl>"
 
-    head_sub = (f'پنجرهٔ هفتگی سقف Claude | تهیه‌شده {jfull(gen)}، ساعت {hm(gen)}')
+    head_sub = (f'پنجرهٔ هفتگی اشتراک | تهیه‌شده {jfull(gen)}، ساعت {hm(gen)}')
     dayl = ((f"درصد از سقف هفتگی در هر روز. " if HAS else "ارزش معادل API (به دلار) در هر روز. ")
             + f"هر ستون از ساعت بازنشانی ({hm(ws)}) تا همان ساعت روز بعد است و به تفکیک پروژه رنگ شده.")
     hourl = (f"درصد از سقف هفتگی" if HAS else "ارزش معادل API (به دلار)") + f"، جمع {g['wk']} در هر ساعت از شبانه‌روز ({TZ})."
@@ -1207,10 +1210,10 @@ def _mweeks_rows(D):
     return rows
 
 
-PTYPE = {"billing": ("ماه اشتراک", "گزارش ماهانهٔ مصرف Claude Code"),
+PTYPE = {"billing": ("پنجرهٔ ماهیانهٔ اشتراک", "گزارش ماهانهٔ مصرف Claude Code"),
          "shamsi_week": ("هفتهٔ شمسی", "گزارش هفتهٔ شمسی مصرف Claude Code"),
          "shamsi_month": ("ماه شمسی", "گزارش ماه شمسی مصرف Claude Code"),
-         "custom": ("بازهٔ دلخواه", "گزارش مصرف Claude Code در بازهٔ دلخواه")}
+         "custom": ("بازهٔ زمانی دلخواه", "گزارش مصرف Claude Code در بازهٔ زمانی دلخواه")}
 
 
 def jmonth_name(t):
@@ -1285,7 +1288,7 @@ def _mmake(D):
         "billing": ("دورهٔ اشتراک", "هر ماه از روز و ساعت آغاز اشتراک تا همان روز و ساعت ماه بعد شمرده می‌شود، چون مبلغ اشتراک برای همین دوره پرداخت می‌شود."),
         "shamsi_week": ("هفتهٔ شمسی", f"از شنبه ساعت ۰۰:۰۰ تا پایان جمعه، {TZ}."),
         "shamsi_month": ("ماه شمسی", f"از روز اول ماه ساعت ۰۰:۰۰ تا پایان روز آخر همان ماه، {TZ}."),
-        "custom": ("بازهٔ دلخواه", f"از ساعت ۰۰:۰۰ روز اول تا پایان روز آخر، {TZ}."),
+        "custom": ("بازهٔ زمانی دلخواه", f"از ساعت ۰۰:۰۰ روز اول تا پایان روز آخر، {TZ}."),
     }[ptype if ptype in PTYPE else "custom"]
     METHOD = [
         first_kind,
@@ -1427,6 +1430,369 @@ def _cur_window_html(D):
     return f'<p class="note cw">{esc(t)}.{lk}</p>'
 
 
+# ================================================================= comparing the projects (2026-10-07)
+# On the central report a project is a system, and the owner called «سهم سیستم‌ها» the most important part of the report: these
+# sections put the projects side by side (this period against the same stretch of the previous one, the last eight weeks, the
+# cumulative course, how each one works, and the hours each one works at). Colour follows the project (`pc`, by first appearance
+# in the ledger), never its rank.
+CMP_CSS = """<style>
+.cmp-lg{margin:2px 0 10px}
+.dot.hd{background:repeating-linear-gradient(45deg,var(--ink2) 0 2px,transparent 2px 4px);box-shadow:inset 0 0 0 1.5px var(--ink2)}
+.cprow{display:grid;grid-template-columns:minmax(6em,11em) minmax(0,1fr) 10.5em;gap:4px 14px;align-items:center;padding:8px 0;border-top:1px solid var(--grid)}
+.cprow .cpn{display:flex;align-items:center;min-width:0;font-weight:600}.cprow .cpn bdi{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cpb{display:flex;flex-direction:column;gap:3px;min-width:0}.cpb .track{height:9px;flex:none}
+.cpv{line-height:1.35;font-variant-numeric:tabular-nums}.cpv b{font-size:1rem}.cpv span{display:block;font-size:.76rem;color:var(--muted)}
+.cprow.idle .cpn{color:var(--ink2);font-weight:400}
+@media (max-width:560px){.cprow{grid-template-columns:minmax(0,1fr) auto}.cprow .cpb{grid-column:1/-1;grid-row:2}}
+.lc{position:relative;direction:ltr;height:250px;margin:10px 0 4px;padding:12px 104px 30px 44px}
+.lc .pl{position:relative;width:100%;height:100%}
+.lc .gl{position:absolute;left:0;right:0;border-top:1px solid var(--grid)}.lc .gl.z{border-top-color:var(--axis)}
+.lc .yl{position:absolute;right:100%;margin-right:6px;font-size:.7rem;color:var(--muted);transform:translateY(50%);white-space:nowrap}
+.lc .xt{position:absolute;top:100%;height:4px;border-left:1px solid var(--axis)}
+.lc .xl{position:absolute;top:100%;margin-top:7px;font-size:.7rem;color:var(--muted);transform:translateX(-50%);white-space:nowrap}
+.lc svg{position:absolute;left:0;top:0;width:100%;height:100%;overflow:visible}
+.lc svg path{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.lc svg path.s1{stroke:var(--s1)}.lc svg path.s2{stroke:var(--s2)}.lc svg path.s3{stroke:var(--s3)}.lc svg path.s4{stroke:var(--s4)}.lc svg path.so{stroke:var(--so)}
+.lc .ep{position:absolute;width:9px;height:9px;border-radius:50%;transform:translate(-50%,50%);box-shadow:0 0 0 2px var(--surface);pointer-events:none}
+.lc .el{position:absolute;margin-left:10px;transform:translateY(50%);font-size:.76rem;line-height:1.2;white-space:nowrap;pointer-events:none}
+.lc .el span{color:var(--muted)}
+.lc .now{position:absolute;top:0;bottom:0;border-left:1.5px dashed var(--axis);pointer-events:none}
+.lc .now span{position:absolute;top:-3px;left:5px;font-size:.7rem;color:var(--muted)}
+.lc .hz{position:absolute;top:0;bottom:0;z-index:2}.lc .hz:hover{background:rgba(128,128,128,.12)}
+@media (max-width:560px){.lc{height:220px;padding-right:84px;padding-left:36px}.lc .xl.alt{display:none}.lc .el{font-size:.7rem}}
+.wkc{position:relative;display:flex;direction:ltr;gap:10px;height:210px;margin:30px 0 46px;border-bottom:1px solid var(--axis)}
+.wkc .wc{flex:1;min-width:0;height:100%;position:relative}
+.wkc .ws{position:absolute;bottom:0;left:50%;transform:translateX(-50%);width:min(100%,58px);display:flex;flex-direction:column-reverse;gap:2px}
+.wkc .ws i{display:block;width:100%;min-height:1px}.wkc .ws i:last-child{border-radius:4px 4px 0 0}
+.wkc .wt{position:absolute;left:0;right:0;text-align:center;font-size:.76rem;font-weight:600;white-space:nowrap;margin-bottom:4px;font-variant-numeric:tabular-nums}
+.wkc .wl{position:absolute;top:100%;left:50%;transform:translateX(-50%);margin-top:6px;font-size:.7rem;color:var(--muted);white-space:nowrap;text-align:center;line-height:1.4}
+.wkc .wc.part .ws{outline:1.5px dashed var(--axis);outline-offset:2px}
+.wkc .wc.inr .wl{color:var(--ink);font-weight:600}
+.wkc .lim{position:absolute;left:0;right:0;border-top:1.5px dashed var(--ink2);pointer-events:none;z-index:1}
+.wkc .lim span{position:absolute;right:0;bottom:2px;font-size:.7rem;color:var(--ink2);background:var(--surface);padding:0 4px}
+@media (max-width:560px){.wkc{gap:4px}.wkc .wt{font-size:.64rem}.wkc .wl{font-size:.62rem}}
+table.cst td{white-space:nowrap}table.cst th{white-space:normal;min-width:4.5em}table.cst td.nm{font-weight:600}
+.ib{display:inline-block;vertical-align:middle;width:52px;height:8px;background:var(--grid);border-radius:3px;margin-inline-start:6px;overflow:hidden}
+.ib i{display:block;height:100%}
+.mix{display:flex;gap:2px;width:120px;height:10px}.mix i{display:block;height:100%;min-width:2px}
+.mix i:first-child{border-radius:0 3px 3px 0}.mix i:last-child{border-radius:3px 0 0 3px}.mix i:only-child{border-radius:3px}
+.phm{display:grid;grid-template-columns:minmax(4.5em,9em) repeat(24,minmax(0,1fr));gap:2px;direction:ltr;align-items:center;margin:8px 0 6px}
+.phm .hn{display:flex;align-items:center;justify-content:flex-end;direction:rtl;font-size:.78rem;white-space:nowrap;overflow:hidden;padding-left:6px;min-width:0}
+.phm .hn .dot{margin-inline-end:6px}
+.phm .hh{font-size:.66rem;color:var(--muted);text-align:center}
+.phm .hc{display:block;height:22px;border-radius:2px}
+.phm .h0{background:var(--h0)}.phm .h1{background:var(--h1)}.phm .h2{background:var(--h2)}.phm .h3{background:var(--h3)}.phm .h4{background:var(--h4)}.phm .h5{background:var(--h5)}
+@media (max-width:560px){.phm .hh.alt{visibility:hidden}.phm .hc{height:18px}}
+</style>"""
+
+FAMILY = {"fable": ("m1", "Fable"), "sonnet": ("m2", "Sonnet"), "opus": ("m3", "Opus"), "haiku": ("mo", "سایر"), "other": ("mo", "سایر")}
+
+
+def _nice(m):
+    raw = m / 4
+    if not raw > 0:
+        return 1
+    p = 10 ** math.floor(math.log10(raw))
+    for c in (1, 2, 5, 10):
+        if c * p >= raw * 0.999:
+            return c * p
+    return 10 * p
+
+
+def _slot(name, pc, D):
+    if name in pc:
+        return pc[name]
+    ci = (D.get("project_colors") or {}).get(name)
+    return f"s{ci + 1}" if ci is not None and ci < 4 else "so"
+
+
+def compare_html(D, pc, pct, ctx):
+    """The comparison sections of the projects tab. `pct`: the page shows % of the weekly limit (else API-equivalent dollars).
+    ctx: cur / prev (how this period and the one before are called), pend (the period's end), TZ, rate (window page: $ per 1 %),
+    prev_full ({project: the whole previous period in the page's unit}). Returns '' in the system view or without data."""
+    C = D.get("compare")
+    if D.get("view") == "system" or not C or not C.get("style"):
+        return ""
+    a, upto, pend = T(C["start"]), T(C["end"]), ctx["pend"]
+    pctc = pct and C.get("has_pct")
+
+    def F(v):
+        return P(v, 1) if pctc else usd(v)
+
+    out = [CMP_CSS]
+    out.append(_pairs_html(D, C, pc, pctc, ctx, a, upto, pend))
+    out.append(_trend_html(D, pc, pct, ctx))
+    out.append(_cum_html(D, C, pc, pctc, F, a, upto, pend))
+    out.append(_style_html(D, C, pc, pctc, F))
+    out.append(_phours_html(D, C, pc, pctc, F, ctx["TZ"]))
+    return "".join(out)
+
+
+def _pairs_html(D, C, pc, pctc, ctx, a, upto, pend):
+    S = C.get("same_point")
+    if not S:
+        return ""
+    sp = S["projects"]
+    same_pct = pctc and all(v.get("pct") is not None for v in sp.values())
+    key = "pct" if same_pct else "usd"
+    cur = {}
+    for s in C["style"]:
+        cur[s["name"]] = (s["pct_points"] if same_pct else s["cost_usd"]) or 0
+    for p in D.get("projects") or []:  # the shares section's own numbers, so both sections agree to the decimal
+        v = p.get("est_pct_points") if same_pct else p.get("cost_usd")
+        if v is not None:
+            cur[p["name"]] = v
+    names = list(cur) + [n for n in sp if n not in cur]
+    rows = [(n, cur.get(n, 0), (sp.get(n) or {}).get(key) or 0) for n in names]
+    rows = [r for r in rows if r[1] >= 0.005 or r[2] >= 0.005]
+    if not rows:
+        return ""
+    rows.sort(key=lambda r: (-r[1], -r[2]))
+
+    def F(v):
+        if abs(v) < 0.005:
+            return "۰٪" if same_pct else "۰ دلار"
+        return P(v, 1) if same_pct else usd(v)
+
+    def D_(d):
+        return ("افزایش " if d >= 0 else "کاهش ") + F(abs(d))
+    mx = max(max(r[1], r[2]) for r in rows) or 1
+    running = upto < pend
+    cur_l, prev_l = ctx["cur"], ctx["prev"]
+    full = ctx.get("prev_full") or {}
+    html_ = ""
+    for n, c, s in rows:
+        k = _slot(n, pc, D)
+        fv = full.get(n)
+        tip = (f"{n}: {cur_l} {F(c)}، {prev_l} تا همان نقطه {F(s)}"
+               + (f"، کل {prev_l} {F(fv)}" if running and fv is not None else ""))
+        sub = f"قبل {F(s)}، {D_(c - s)}"
+        html_ += (f'<div class="cprow{" idle" if c < 0.005 else ""}" data-tip="{esc(tip)}"><div class="cpn"><span class="dot {k}"></span><bdi class="lat">{esc(n)}</bdi></div>'
+                  f'<div class="cpb"><div class="track"><i class="fill {k}" style="width:{max(c / mx * 100, 0.6 if c else 0):.2f}%"></i></div>'
+                  f'<div class="track"><i class="hatch {k}" style="width:{max(s / mx * 100, 0.6 if s else 0):.2f}%"></i></div></div>'
+                  f'<div class="cpv"><b>{F(c)}</b><span>{esc(sub)}</span></div></div>')
+    tc, ts = sum(r[1] for r in rows), sum(r[2] for r in rows)
+    ups = sorted(((r[1] - r[2], r[0]) for r in rows), reverse=True)
+    lines = [f"جمع پروژه‌ها از {F(ts)} در {prev_l} به {F(tc)} در {cur_l} رسیده است" + (" (تا اکنون)" if running else "") + "."]
+    if len(rows) > 1:
+        if ups[0][0] > 0.05:
+            lines.append(f"بیشترین افزایش: {ups[0][1]} ({F(ups[0][0])}).")
+        if ups[-1][0] < -0.05:
+            lines.append(f"بیشترین کاهش: {ups[-1][1]} ({F(-ups[-1][0])}).")
+    if running:
+        lines.append(f"چون {cur_l} هنوز تمام نشده است، با همان {dur_dhm((upto - a).total_seconds() / 60)} نخست {prev_l} مقایسه شده است، نه با کل آن.")
+    if pctc and not same_pct:
+        lines.append("برای بخشی از بازهٔ قبل ضریب تبدیل در دسترس نبود، پس این مقایسه به ارزش معادل API است.")
+    lg = (f'<div class="legend cmp-lg"><span><span class="dot bar"></span>{esc(cur_l)}</span>'
+          f'<span><span class="dot hd"></span>{esc(prev_l)}{" تا همان نقطه" if running else ""}</span></div>')
+    return (f'<section id="pcompare"><h2>{esc(cur_l)} در برابر {esc(prev_l)}، پروژه به پروژه</h2>'
+            f'<p class="lede">{esc(" ".join(lines))}</p>{lg}{html_}</section>')
+
+
+def _trend_html(D, pc, pct, ctx):
+    W = D.get("trend_weeks") or []
+    if len(W) < 2:
+        return ""
+    wpct = pct and all(w.get("pct_points") is not None for w in W)
+    tot = [(w["pct_points"] if wpct else w["cost_usd"]) or 0 for w in W]
+    names = []
+    for w in W:
+        for n in w["by_project"]:
+            if n not in names:
+                names.append(n)
+    slots = {n: _slot(n, pc, D) for n in names}
+    named = [n for n in names if slots[n] != "so"]
+    other = [n for n in names if slots[n] == "so"]
+    top = max(tot + ([100] if wpct else []))
+    step = _nice(top * 1.08)
+    ymax = math.ceil(top * 1.08 / step) * step
+    ps, pe = T(D["compare"]["start"]), ctx["pend"]
+    cols = ""
+    for w, t in zip(W, tot):
+        wa, wb = T(w["start"]), T(w["end"])
+        bp = w["by_project"]
+
+        def val(n):
+            x = bp.get(n) or {}
+            return (x.get("pct_points") if wpct else x.get("cost_usd")) or 0
+        segs = [(slots[n], val(n), n) for n in named if val(n) > 0]
+        ov = sum(val(n) for n in other)
+        if ov > 0:
+            segs.append(("so", ov, other[0] if len(other) == 1 else f"سایر ({fa(len(other))} پروژه)"))
+        span = f"{jdm(wa)} تا {jdm(wb - dt.timedelta(minutes=1))}"
+        fmt = (lambda v: P(v, 1)) if wpct else usd
+        seg_html = "".join(f'<i class="{c}" style="flex:{v:.4f} 1 0" data-tip="{esc(f"{n} · {span}: {fmt(v)}")}"></i>' for c, v, n in segs)
+        h = t / ymax * 100
+        cls = ("part " if w.get("partial") else "") + ("inr" if wa < pe and wb > ps else "")
+        approx = "≈" if w.get("calibration") == "borrowed" else ""
+        lab = jdm(wa) + ("<br>تا اکنون" if w.get("partial") else ("<br>بازنشانی" if w.get("resets") else ""))
+        ttip = f"{span}: {fmt(t)}" + (f"، {usd(w['cost_usd'])} ارزش API" if wpct else "") + (" (تا اکنون)" if w.get("partial") else "") \
+            + (f"؛ {fa(w['resets'])} بار بازنشانی میانهٔ هفته" if w.get("resets") else "") + ("؛ ضریب از نزدیک‌ترین هفتهٔ اندازه‌گیری‌شده" if approx else "")
+        cols += (f'<div class="wc {cls.strip()}" data-tip="{esc(ttip)}"><div class="ws" style="height:{h:.2f}%">{seg_html}</div>'
+                 f'<div class="wt" style="bottom:{h:.2f}%">{approx}{fa(t, 0) + "٪" if wpct else fa(t, 0)}</div><div class="wl">{lab}</div></div>')
+    lim = f'<div class="lim" style="bottom:{100 / ymax * 100:.2f}%"><span dir="rtl">سقف هفتگی ۱۰۰٪</span></div>' if wpct else ""
+    done = [t for w, t in zip(W, tot) if not w.get("partial")]
+    lines = [("مصرف هر پنجرهٔ هفتگی Claude از سقف آن" if wpct else "ارزش معادل API هر پنجرهٔ هفتگی Claude (دلار)")
+             + f" در {fa(len(W))} پنجرهٔ اخیر، به تفکیک پروژه. هر پنجره با ضریب تبدیل خودش سنجیده شده است."]
+    if done:
+        avg = sum(done) / len(done)
+        lines.append(f"میانگین {fa(len(done))} پنجرهٔ کامل {P(avg, 0) if wpct else usd(avg)} است.")
+    if wpct and any(t > 100 for t in tot):
+        lines.append("ستونی که از ۱۰۰٪ بالاتر رفته، بازنشانی میانهٔ هفته داشته است و مصرف پیش و پس از آن هر دو شمرده شده است.")
+    lines.append("ستون‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.")
+    allp = [(slots[n], f'<bdi class="lat">{esc(n)}</bdi>') for n in named] + ([("so", "سایر پروژه‌ها" if len(other) > 1 else f'<bdi class="lat">{esc(other[0])}</bdi>')] if other else [])
+    return (f'<section id="ptrend"><h2>پروژه‌ها در هفته‌های اخیر</h2><p class="lede">{esc(" ".join(lines))}</p>'
+            f'{legend_html(allp)}<div class="wkc">{lim}{cols}</div></section>')
+
+
+def _cum_html(D, C, pc, pctc, F, a, upto, pend):
+    ser = C.get("series") or {}
+    if not ser or C["n"] < 2:
+        return ""
+    k = "pct" if pctc else "usd"
+    lines, other, on = [], None, 0
+    for n, s in ser.items():
+        v = s[k] or s["usd"]
+        c = _slot(n, pc, D)
+        if c == "so":
+            other = v if other is None else [x + y for x, y in zip(other, v)]
+            on += 1
+            continue
+        lines.append((n, c, v))
+    if other is not None:
+        lines.append(("سایر پروژه‌ها" if on > 1 else [n for n in ser if _slot(n, pc, D) == "so"][0], "so", other))
+    span = (pend - a).total_seconds()
+    step = dt.timedelta(hours=C["step_hours"])
+    times = [min(a + step * (i + 1), upto) for i in range(C["n"])]
+
+    def X(t):
+        return max(0.0, min(1.0, (t - a).total_seconds() / span))
+    top = max(max(v) for _, _, v in lines) or 1
+    ys = _nice(top)
+    ymax = math.ceil(top / ys - 1e-9) * ys
+    grid = ""
+    for i in range(int(round(ymax / ys)) + 1):
+        y = i * ys
+        grid += (f'<div class="gl{" z" if i == 0 else ""}" style="bottom:{y / ymax * 100:.2f}%"></div>'
+                 f'<span class="yl" style="bottom:{y / ymax * 100:.2f}%">{fa(y, 1 if ys < 1 else 0)}{"٪" if pctc else ""}</span>')
+    days = span / 86400
+    every = 1 if days <= 8.5 else 5 if days <= 40 else max(7, round(days / 6))
+    t = dt.datetime(a.year, a.month, a.day) + (dt.timedelta(days=1) if (a.hour or a.minute) else dt.timedelta())
+    xs, j = "", 0
+    while t < pend:
+        x = X(t) * 100
+        xs += f'<div class="xt" style="left:{x:.2f}%"></div><span class="xl{" alt" if j % 2 else ""}" dir="rtl" style="left:{x:.2f}%">{jdm(t)}</span>'
+        t += dt.timedelta(days=every)
+        j += 1
+    paths, labels = "", []
+    for n, c, v in lines:
+        d = "M0 1000" + "".join(f"L{X(tt) * 1000:.1f} {1000 - vv / ymax * 1000:.1f}" for tt, vv in zip(times, v))
+        paths += f'<path class="{c}" d="{d}"/>'
+        labels.append([v[-1] / ymax, n, c, v[-1]])
+    labels.sort(key=lambda r: r[0])
+    for i in range(1, len(labels)):
+        labels[i][0] = max(labels[i][0], labels[i - 1][0] + 0.09)
+    over = labels[-1][0] - 1.0 if labels else 0
+    if over > 0:
+        for r in labels:
+            r[0] -= over
+    xe = X(upto) * 100
+    ends = "".join(f'<span class="ep {c}" style="left:{xe:.2f}%;bottom:{v / ymax * 100:.2f}%"></span>' for n, c, v in [(r[1], r[2], r[3]) for r in labels])
+    ends += "".join(f'<span class="el" style="left:{xe:.2f}%;bottom:{y * 100:.2f}%"><bdi>{esc(n)}</bdi> <span dir="rtl">{F(v)}</span></span>' for y, n, c, v in labels)
+    now = f'<div class="now" style="left:{xe:.2f}%"><span dir="rtl">اکنون</span></div>' if upto < pend else ""
+    nb = min(C["n"], 84)
+    per = math.ceil(C["n"] / nb)
+    hz = ""
+    for b0 in range(0, C["n"], per):
+        e = min(b0 + per, C["n"]) - 1
+        t0, t1 = a + step * b0, times[e]
+        vals = sorted(((v[e], n) for n, _, v in lines), reverse=True)
+        tip = f"تا {jfull(t1)}، ساعت {hm(t1)}: " + "، ".join(f"{n} {F(x)}" for x, n in vals)
+        hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" data-tip="{esc(tip)}"></div>'
+    lg = legend_html([(c, f'<bdi class="lat">{esc(n)}</bdi>') for n, c, _ in lines])
+    lede = (("درصد سقف هفتگی" if pctc else "ارزش معادل API (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
+            "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود.")
+    return (f'<section id="pcum"><h2>مسیر مصرف پروژه‌ها در این بازه</h2><p class="lede">{esc(lede)}</p>{lg}'
+            f'<div class="lc"><div class="pl">{grid}{xs}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">{paths}</svg>'
+            f'{now}{ends}{hz}</div></div></section>')
+
+
+def _style_html(D, C, pc, pctc, F):
+    st = C.get("style") or []
+    if not st:
+        return ""
+    E = D.get("efficiency") or {}
+    act = {x["project"]: x for x in (E.get("activity") or {}).get("by_project") or []}
+    tl = {x["project"]: x for x in (E.get("tools") or {}).get("by_project") or []}
+    rows = st[:12]
+    per_h = {}
+    for s in rows:
+        x = act.get(s["name"]) or {}
+        per_h[s["name"]] = x.get("pct_per_hour") if pctc else x.get("usd_per_hour")
+    mxh = max([v for v in per_h.values() if v] + [0]) or 1
+    fams = []
+    trs = ""
+    for s in rows:
+        n, c = s["name"], _slot(s["name"], pc, D)
+        x, t = act.get(n) or {}, tl.get(n) or {}
+        v = s["pct_points"] if pctc else s["cost_usd"]
+        ph = per_h[n]
+        ps_ = (s["pct_points"] / s["sessions"]) if pctc and s["sessions"] else s.get("usd_per_session")
+        segs = ""
+        for f, sh in (s.get("families") or {}).items():
+            fc, fl = FAMILY.get(f, FAMILY["other"])
+            if fl not in fams:
+                fams.append(fl)
+            segs += f'<i class="{fc}" style="flex:{sh:.4f} 1 0" data-tip="{esc(f"{n} · {fl}: {share(sh)} از ارزش API")}"></i>'
+        la, lr = x.get("lines_added"), x.get("lines_removed")
+        trs += (f'<tr><td class="nm"><span class="dot {c}"></span><bdi class="lat">{esc(n)}</bdi></td>'
+                f'<td class="n">{F(v)}</td>'
+                f'<td class="n">{fa(x["active_hours"], 1) if x.get("active_hours") is not None else "—"}</td>'
+                f'<td class="n">{(P(ph, 2) if pctc else usd(ph)) if ph else "—"}<span class="ib"><i class="{c}" style="width:{(ph or 0) / mxh * 100:.1f}%"></i></span></td>'
+                f'<td class="n">{(P(ps_, 2) if pctc else usd(ps_)) if ps_ is not None else "—"} <small>({fa(s["sessions"])})</small></td>'
+                f'<td class="n">{fa(s["usd_per_response"], 3) if s.get("usd_per_response") is not None else "—"}</td>'
+                f'<td><div class="mix">{segs}</div></td>'
+                f'<td class="n">{share(s["subagent_share"])}</td><td class="n">{share(s["cache_read_share"])}</td>'
+                f'<td class="n">{share(t["error_rate"]) if t.get("calls") else "—"}</td>'
+                f'<td class="n">{'<span dir="ltr">+' + fa(la) + " / −" + fa(lr or 0) + "</span>" if la is not None else "—"}</td>'
+                f'<td class="n">{fa(s["days_active"])}</td></tr>')
+    fl_c = {fl: fc for fc, fl in FAMILY.values()}
+    lg = legend_html([(fl_c[f], f'<bdi class="lat">{esc(f)}</bdi>' if f != "سایر" else "سایر مدل‌ها") for f in fams])
+    best = max(rows, key=lambda s: per_h.get(s["name"]) or 0)
+    lede = ("هر پروژه چگونه کار می‌کند، نه فقط چقدر: شدت مصرف در هر ساعت کار، مصرف هر نشست، ارزش API هر پاسخ (دلار)، ترکیب مدل‌ها، "
+            "سهم زیرعامل‌ها از ارزش API، سهم خواندن از حافظهٔ نهان از توکن‌ها، خطای ابزارها، و سطرهای افزوده و حذف‌شده. "
+            "ساعت کار یعنی زمانی که فاصلهٔ پاسخ‌های پیاپی کمتر از ۵ دقیقه بوده است.")
+    if per_h.get(best["name"]) and len(rows) > 1:
+        lede += f" پرشدت‌ترین پروژه در هر ساعت کار: {best['name']}."
+    head = ("<tr><th>پروژه</th><th>" + ("از سقف" if pctc else "ارزش API") + "</th><th>ساعت کار</th><th>در هر ساعت کار</th><th>هر نشست (شمار)</th>"
+            "<th>هر پاسخ (دلار)</th><th>ترکیب مدل‌ها</th><th>زیرعامل</th><th>خواندن از حافظهٔ نهان</th><th>خطای ابزار</th><th>سطرهای تغییر</th><th>روزهای فعال</th></tr>")
+    return (f'<section id="pstyle"><h2>شیوهٔ کار هر پروژه</h2><p class="lede">{esc(lede)}</p>{lg}'
+            f'<div class="inner"><table class="cst"><thead>{head}</thead><tbody>{trs}</tbody></table></div></section>')
+
+
+def _phours_html(D, C, pc, pctc, F, TZ):
+    H = C.get("hours") or {}
+    if not H:
+        return ""
+    k = "pct" if pctc else "usd"
+    cells = '<span></span>' + "".join(f'<span class="hh{" alt" if i % 3 else ""}">{hlab(i)}</span>' for i in range(24))
+    for n, h in list(H.items())[:10]:
+        v = h[k] or h["usd"]
+        tot = sum(v) or 1
+        mx = max(v) or 1
+        c = _slot(n, pc, D)
+        peak = sorted(range(24), key=lambda i: -v[i])[:3]
+        cells += (f'<span class="hn" data-tip="{esc(n + ": پرکارترین ساعت‌ها " + "، ".join(hlab(i) + ":۰۰" for i in sorted(peak) if v[i] > 0))}">'
+                  f'<span class="dot {c}"></span><bdi class="lat">{esc(n)}</bdi></span>')
+        for i, x in enumerate(v):
+            tip = f"{n} · {hlab(i)}:۰۰ تا {hlab((i + 1) % 24)}:۰۰: {F(x)} ({share(x / tot)} از مصرف این پروژه)"
+            cells += f'<span class="hc h{heat_level(x, mx)}" data-tip="{esc(tip)}"></span>'
+    leg = ('<div class="legend hlg"><span>کم</span>' + "".join(f'<i class="h{i}"></i>' for i in range(6)) + '<span>زیاد، نسبت به پرمصرف‌ترین ساعت همان پروژه</span></div>')
+    lede = (f"هر ردیف یک پروژه است و هر خانه یک ساعت از شبانه‌روز ({TZ}). هر ردیف جدا سنجیده می‌شود: تیره‌ترین خانه پرمصرف‌ترین ساعت همان پروژه است. "
+            "پس این نمودار الگوی ساعت‌های کار هر پروژه را نشان می‌دهد، نه اندازهٔ مصرف آن را.")
+    return f'<section id="phours"><h2>ساعت‌های کار هر پروژه</h2><p class="lede">{esc(lede)}</p><div class="phm">{cells}</div>{leg}</section>'
+
+
 def render_monthly_html(D):
     g = _mmake(D)
     SB, tot, projects, models, pc = g["SB"], g["tot"], g["projects"], g["models"], g["pc"]
@@ -1467,7 +1833,7 @@ def render_monthly_html(D):
         for p in idle:
             pv = p.get("prev_pct_points") if unit_pct else p.get("prev_cost_usd")
             prevc = "—" if pv is None else (f"{P(pv, 1)} ← ۰٪" if unit_pct else f"{usd(pv)} ← ۰ دلار")
-            prow += (f'<tr class="idle"><td><span class="dot so"></span><bdi class="lat">{esc(p["name"])}</bdi> <span class="pm">در این بازه مصرفی ندارد</span></td>'
+            prow += (f'<tr class="idle"><td><span class="dot {_slot(p["name"], pc, D)}"></span><bdi class="lat">{esc(p["name"])}</bdi> <span class="pm">در این بازه مصرفی ندارد</span></td>'
                      f'<td class="n">{"۰٪" if unit_pct else "—"}</td><td class="n">—</td><td class="n">۰ دلار</td><td class="n">۰٪</td><td class="n">—</td>'
                      + (f'<td class="n">{prevc}</td>' if PP else "") + "</tr>")
         proj = (f'<section id="projects"><h2>سهم پروژه‌ها</h2>' + (f'<p class="lede">{esc(g["prev_txt"])}</p>' if g["prev_txt"] else "")
@@ -1477,6 +1843,9 @@ def render_monthly_html(D):
     mrows, mnote = models_by_project_html(models, projects, pc, None, g["SYSV"])
     msec = f'<section id="models"><h2>سهم مدل‌ها</h2><p class="lede">{mnote}</p>{mrows}</section>' if models else ""
     pmsec = "" if g["SYSV"] else projects_by_model_html(projects, models, None)
+    pfull = {p["name"]: p.get("prev_pct_points") if unit_pct else p.get("prev_cost_usd") for p in projects + (D.get("idle_projects") or [])}
+    pmsec += compare_html(D, pc, unit_pct, {"cur": f"این {g['plabel']}", "prev": f"{g['plabel']} قبل", "pend": T(D["period"]["end"]),
+                                            "TZ": g["TZ"], "prev_full": {k: v for k, v in pfull.items() if v is not None}})
     toks = tokens_html(D.get("tokens_breakdown"), None, pc, projects, models, g["SYSV"])
     dsec = _days_html(D, g, unit_pct)
     hsec = _hours_html(D, g, unit_pct)
@@ -1737,7 +2106,7 @@ def _eff_frame(D):
         return title, g["head_sub"], g["wbar"], g["TZ"], None
     g = _make(D)
     title = (f"تحلیل کارایی هفتگی مصرف Claude Code در سیستم {g['sysname']}" if g["SYSV"] else "تحلیل کارایی هفتگی مصرف Claude Code")
-    sub = f'پنجرهٔ هفتگی سقف Claude | تهیه‌شده {jfull(g["gen"])}، ساعت {hm(g["gen"])}'
+    sub = f'پنجرهٔ هفتگی اشتراک | تهیه‌شده {jfull(g["gen"])}، ساعت {hm(g["gen"])}'
     return title, sub, window_bar(g["ws"], g["we"], g["gen"], "پنجره", "مانده تا بازنشانی", g["TZ"], reset=g["RS_AT"],
                                   usage=week_usage(g, D)), g["TZ"], reset_lines(g)
 
@@ -2019,7 +2388,7 @@ def render_efficiency_html(D):
 # ================================================================= topic tabs (2026-10-06, docs/report-pages-split-design.md)
 TABS = [
     ("summary", "خلاصه", ["verdict", "callout", "status", "pbox", "limits", "cost"]),
-    ("projects", "پروژه‌ها و مدل‌ها", ["projects", "models", "projmodels"]),
+    ("projects", "پروژه‌ها و مدل‌ها", ["projects", "pcompare", "ptrend", "pcum", "models", "projmodels", "pstyle", "phours"]),
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
     ("sessions", "نشست‌ها و زیرعامل‌ها", ["sessions", "agents"]),
     ("context", "زمینه و حافظهٔ نهان", ["tokens", "context", "cache"]),
