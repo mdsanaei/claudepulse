@@ -1630,6 +1630,7 @@ table.cst td{white-space:nowrap}table.cst th{white-space:normal;min-width:4.5em}
 .shdet{display:flex;flex-wrap:wrap;gap:2px 22px;margin:4px 0 0;font-size:.86rem;color:var(--ink2);line-height:1.9}.shdet .nm{white-space:nowrap}.shdet b{color:var(--ink)}.shdet .dot{margin-inline-end:5px}
 .shrow.wk{padding:4px 0}.shrow.wk .sht{font-weight:600}.shrow.wk.inr .shl,.shrow.wk.inr .sht{color:var(--ink);font-weight:700}
 .shb{min-width:0}
+tr.fgh th{padding-top:14px;font-size:.95rem;color:var(--ink);text-align:start}
 .shb .sbar{display:flex;gap:2px;height:30px}
 .shb .sbar i{display:block;height:100%;min-width:3px}
 .shb .sbar i:first-child{border-radius:0 6px 6px 0}.shb .sbar i:last-child{border-radius:6px 0 0 6px}.shb .sbar i:only-child{border-radius:6px}
@@ -1700,7 +1701,113 @@ def compare_html(D, pc, pct, ctx):
     out.append(_phours_html(D, C, pc, pctc, F, ctx["TZ"]))
     out.append(_mtime_html(D, C, pc, pctc, F))
     out.append(_lost_html(D, pc, pct, ctx))
+    out.append(_funds_html(D, ctx))
     return "".join(out)
+
+
+def _funds_html(D, ctx):
+    """The tab «منابع مالی» of the central report (2026-10-07, private/funding-sources-design.md; owner key only, the server drops
+    `funds` from everyone else's data): each funding source's share of the period, in % of the weekly limit, the recent Claude
+    windows split by source, and the projects in each source under the names the owner gave them in the panel (or their
+    aliases). The server swaps «پروژه» for «سیستم» on its pages; here a project is a project, so the text is kept as written."""
+    F = D.get("funds")
+    if not F or not F.get("groups") or D.get("view") == "system":
+        return ""
+    G = F["groups"]
+    pct = F.get("unit") == "pct"
+    slot = lambda g: f"s{g['slot'] + 1}" if g["slot"] < 4 else "so"
+    nm = lambda g: f"<bdi>{esc(g['name'])}</bdi>"
+    fmt = (lambda v: P(v or 0, 1)) if pct else (lambda v: usd(v or 0))
+    val = lambda g: (g.get("pct_points") if pct else g.get("cost_usd")) or 0
+    pval = lambda g: (g.get("prev_pct_points") if pct else g.get("prev_cost_usd")) or 0
+    tot = sum(g["cost_usd"] for g in G)
+    if tot <= 0 and not any(pval(g) for g in G):
+        return ""
+    cur_l, prev_l = ctx["cur"], ctx["prev"]
+    running = T(D["compare"]["end"]) < ctx["pend"] if D.get("compare") else False
+    cur_lt = cur_l + (" (تا اکنون)" if running else "")
+    order = sorted([g for g in G if g["cost_usd"] > 0], key=lambda g: -g["cost_usd"])
+
+    def listing(gs):
+        parts = [f"{nm(g)} {share(g['share'])}" + (f" ({fmt(val(g))} از سقف هفتگی)" if pct else "") for g in gs]
+        return parts[0] if len(parts) == 1 else "، ".join(parts[:-1]) + " و " + parts[-1]
+    lines = [f"از مصرف {esc(cur_lt)}، " + listing(order) + " بوده است." if order else f"در {esc(cur_lt)} مصرفی نبوده است."]
+    has_prev = any(pval(g) for g in G)
+    if has_prev:
+        po = sorted([g for g in G if pval(g)], key=lambda g: -pval(g))
+        lines.append(f"در {esc(prev_l)}: " + "، ".join(f"{nm(g)} {fmt(pval(g))}" if pct else f"{nm(g)} {share(g['prev_share'])}" for g in po) + ".")
+    S = D.get("subscription") or {}
+    if pct and S.get("capacity_pct") and S.get("used_pct") is not None and not ((D.get("central") or {}).get("fund") or (D.get("central") or {}).get("only")):  # one source or one system: «used» is only its share
+        lines.append(f"از ظرفیت {P(S['capacity_pct'], 0)} این بازه {P(S['used_pct'], 1)} مصرف شد"
+                     + (f" و {P(S['unused_pct'], 1)} مصرف‌نشده ماند" if S.get("unused_pct") else "")
+                     + "؛ سهم مصرف‌نشده از هیچ منبعی کم نمی‌شود.")
+    H = D.get("hidden") or {}
+    if H.get("cost_usd"):
+        lines.append("مصرف پروژه‌هایی که کنار گذاشته شده‌اند در هیچ منبعی شمرده نشده است.")
+    lines.append("سهم‌ها از ارزش معادل API حساب شده‌اند، و درصد سقف هر پاسخ با ضریب تبدیل هفتهٔ خود همان پاسخ.")
+
+    big = max(sum(val(g) for g in G), sum(pval(g) for g in G)) or 1
+    items = [(slot(g), g["name"], g["cost_usd"]) for g in G if g["cost_usd"] > 0]
+    pitems = [(slot(g), g["name"], g.get("prev_cost_usd") or 0) for g in G if (g.get("prev_cost_usd") or 0) > 0]
+
+    def row(label, its, t):
+        return (f'<div class="shrow"><div class="shl">{esc(label)}</div><div class="shw">{_sbar(its, False, t / big, False)}</div>'
+                f'<div class="sht">{fmt(t)}</div></div>')
+    bars = row(cur_lt, items, sum(val(g) for g in G)) + (row(prev_l + (" (کامل)" if running else ""), pitems, sum(pval(g) for g in G)) if pitems else "")
+    lg = legend_html([(slot(g), nm(g)) for g in G])
+    trs = ""
+    for g in G:
+        sy = "، ".join(f'<bdi class="lat">{esc(n)}</bdi>' for n in g.get("by_system") or {}) or "—"
+        trs += (f'<tr><td><span class="dot {slot(g)}"></span>{nm(g)}</td><td class="n">{fmt(val(g))}</td><td class="n">{share(g["share"])}</td>'
+                + (f'<td class="n">{fmt(pval(g))}</td>' if has_prev else "")
+                + f'<td class="n">{fa(g["sessions"])}</td><td>{sy}</td></tr>')
+    table = (f'<div class="inner"><table><thead><tr><th>منبع مالی</th><th>{"از سقف هفتگی" if pct else "ارزش معادل API"}</th><th>سهم از مصرف</th>'
+             + (f"<th>{esc(prev_l)}</th>" if has_prev else "") + f'<th>نشست‌ها</th><th>سیستم‌ها</th></tr></thead><tbody>{trs}</tbody></table></div>')
+    out = (f'<section id="funds"><!--keep--><h2>سهم هر منبع مالی از مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{bars}{table}'
+           '<p class="note"><a href="/funds">منبع‌ها، قاعده‌ها و نام پروژه‌ها در صفحهٔ «منابع مالی و پروژه‌ها» تنظیم می‌شوند.</a></p><!--/keep--></section>')
+
+    W = F.get("weeks") or []
+    if len(W) >= 2 and any(w.get("by_group") for w in W):
+        wpct = all(w.get("pct_points") is not None for w in W)
+        key = "pct_points" if wpct else "cost_usd"
+        totw = [sum(((x.get(key) or 0) for x in (w.get("by_group") or {}).values())) for w in W]
+        ymax = max(totw + ([100] if wpct else [])) or 1
+        lim = f'<b class="shlim" style="inset-inline-start:{100 / ymax * 100:.2f}%"></b>' if wpct else ""
+        byk = {g["key"]: g for g in G}
+        wk = ""
+        for w, t in reversed(list(zip(W, totw))):
+            wa, wb = T(w["start"]), T(w["end"])
+            bg = w.get("by_group") or {}
+            its = [(slot(byk[k]) if k in byk else "so", byk[k]["name"] if k in byk else k, (bg[k].get("cost_usd") or 0))
+                   for k in [g["key"] for g in G] + [k for k in bg if k not in byk] if k in bg]
+            lab = f"{jdm(wa)} تا {jdm(wb - dt.timedelta(minutes=1))}" + (" (تا اکنون)" if w.get("partial") else "")
+            bar = _sbar(its, False, t / ymax, False) or '<span class="pm">بی‌مصرف</span>'
+            tt = ("≈" if wpct and w.get("calibration") == "borrowed" else "") + (P(t, 0) if wpct else usd(t))
+            wk += f'<div class="shrow wk"><div class="shl">{esc(lab)}</div><div class="shw">{lim}{bar}</div><div class="sht">{tt}</div></div>'
+        out += (f'<section id="fweeks"><!--keep--><h2>منابع مالی در {fa(len(W))} پنجرهٔ هفتگی اخیر</h2><p class="lede">هر نوار یک پنجرهٔ هفتگی Claude است، تازه‌ترین در بالا. '
+                + ("طول نوار مصرف کل آن هفته از سقف هفتگی است و عدد کنارش همان را می‌گوید؛ خط‌چین عمودی سقف ۱۰۰٪ است. " if wpct
+                   else "طول نوار ارزش معادل API کل آن هفته است. ")
+                + "رنگ‌ها و درصدهای زیر نوار سهم هر منبع از مصرف همان هفته‌اند. قاعده‌ها هنگام ساختن گزارش اعمال می‌شوند، "
+                  "پس قاعده‌ای که امروز گذاشته شود، هفته‌های گذشته را هم از تاریخ آغازش جابه‌جا می‌کند.</p>"
+                + f"{lg}{wk}<!--/keep--></section>")
+
+    prow = ""
+    for g in G:
+        ps = g.get("by_project") or []
+        if not ps:
+            continue
+        gt = sum(x["value"] for x in ps) or 1
+        prow += f'<tr class="fgh"><th colspan="4"><span class="dot {slot(g)}"></span>{nm(g)}</th></tr>'
+        for x in ps:
+            prow += (f'<tr><td><bdi>{esc(x["name"])}</bdi></td><td>' + "، ".join(f'<bdi class="lat">{esc(n)}</bdi>' for n in x["systems"]) + "</td>"
+                     f'<td class="n">{fmt(x["value"])}</td><td class="n">{share(x["value"] / gt)}</td></tr>')
+    if prow:
+        out += ('<section id="fprojects"><!--keep--><h2>پروژه‌های هر منبع</h2><p class="lede">هر پروژه با نامی آمده است که در صفحهٔ «منابع مالی و پروژه‌ها» به آن داده‌اید، '
+                'و پروژهٔ بی‌نام با نام مستعارش، مانند «PC1 · پروژهٔ ۳». پروژه‌ای که روی دو سیستم با یک نام ثبت شده، یک‌جا شمرده می‌شود. '
+                f'ستون آخر سهم پروژه از مصرف همان منبع در {esc(cur_lt)} است.</p>'
+                f'<div class="inner"><table class="ftab"><thead><tr><th>پروژه</th><th>سیستم‌ها</th><th>{"از سقف هفتگی" if pct else "ارزش معادل API"}</th>'
+                f'<th>سهم از منبع</th></tr></thead><tbody>{prow}</tbody></table></div><!--/keep--></section>')
+    return out
 
 
 def _lost_html(D, pc, pct, ctx):
@@ -1772,12 +1879,14 @@ def _fold(vals, pc, D):
     return named
 
 
-def _sbar(items, small=False, frac=1.0):
+def _sbar(items, small=False, frac=1.0, latin=True):
     """One bar of the projects' shares, `frac` of the full width long (its length is the whole usage, against the longest bar
-    beside it), with a row of labels under it that follows the same proportions."""
+    beside it), with a row of labels under it that follows the same proportions. `latin`: the names are identifiers (a
+    project, a system); a funding source's Persian name is not set in the Latin face."""
     tot = sum(v for _, _, v in items)
     if tot <= 0:
         return ""
+    bd = (lambda n: f'<bdi class="lat">{esc(n)}</bdi>') if latin else (lambda n: f"<bdi>{esc(n)}</bdi>")
     segs = labs = ""
     for k, n, v in items:
         if v <= 0:
@@ -1785,11 +1894,11 @@ def _sbar(items, small=False, frac=1.0):
         r = v / tot
         segs += f'<i class="{k}" style="flex:{r:.5f} 1 0" data-tip="{esc(f"{n}: {share(r)} از کل، {usd(v)} ارزش API")}"></i>'
         w = r * frac
-        lab = (f'<bdi class="lat">{esc(n)}</bdi> <b>{share(r)}</b>' if w >= 0.14 and not small
+        lab = (f'{bd(n)} <b>{share(r)}</b>' if w >= 0.14 and not small
                else f"<b>{share(r)}</b>" if w >= (0.06 if small else 0.05) else "")
         labs += f'<span style="flex:{r:.5f} 1 0">{lab}</span>'
     if not small and frac < 0.5:  # too short to write under each segment: one line of every share instead
-        labs = '<span class="sall">' + " · ".join(f'<bdi class="lat">{esc(n)}</bdi> <b>{share(v / tot)}</b>' for k, n, v in items if v > 0) + "</span>"
+        labs = '<span class="sall">' + " · ".join(f'{bd(n)} <b>{share(v / tot)}</b>' for k, n, v in items if v > 0) + "</span>"
     return (f'<div class="shb{" sm" if small else ""}" style="width:{max(frac, 0.004) * 100:.2f}%">'
             f'<div class="sbar">{segs}</div><div class="slab">{labs}</div></div>')
 
@@ -2889,6 +2998,7 @@ def render_efficiency_html(D):
 TABS = [
     ("summary", "خلاصه", ["verdict", "callout", "scngap", "sshare", "status", "pbox", "limits", "cost"]),
     ("projects", "پروژه‌ها", ["pshare", "pcum", "projects", "pcompare", "ptrend", "pstyle", "phours"]),
+    ("funds", "منابع مالی", ["funds", "fweeks", "fprojects"]),  # the central report, owner key only (2026-10-07)
     ("models", "مدل‌ها", ["models", "mlost", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
     ("sessions", "نشست‌ها و زیرعامل‌ها", ["sessions", "agents"]),

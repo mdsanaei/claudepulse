@@ -25,7 +25,7 @@ CONFIG = os.path.join(HOME, ".claude.json")
 LEDGER = os.path.join(ROOT, "data", "usage-ledger.sqlite")
 # The version of the central sync (central_sync.py), sent with every push so the central server can show which systems run an
 # older copy; raise it whenever the sync changes in a way a system should pick up.
-SYNC_VERSION = "2026-10-07b"
+SYNC_VERSION = "2026-10-07c"
 PRICES_FILE = os.path.join(ROOT, "prices.json")
 SETTINGS_FILE = os.path.join(ROOT, "report-settings.json")
 RUNLOG = os.path.join(ROOT, "data", "run-log.txt")
@@ -1284,11 +1284,13 @@ def model_time(per, a, b, upto, names, wfun):
     return {"step_hours": step, "buckets": buckets, "projects": out}
 
 
-def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, names, count=8, af=None):
+def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, names, count=8, af=None, group=None):
     """The last `count` Claude windows up to the one holding `end_at`, each with every project's usage (2026-10-07): the trend
     chart of the comparison tab. Each window is calibrated on its own, as the period pages' «هفته‌های این بازه» are, so its
     % points are the ones that window's own limit counted. `recs` (loaded by the caller, sorted) are extended backwards
-    from the ledger when they do not reach the first window."""
+    from the ledger when they do not reach the first window. With `group` (the central server's funding sources) each window
+    also gets `by_group`, every source's usage, counted over every project not hidden whatever `keep_row` keeps."""
+    keep = settings.get("keep_row")
     ws0 = compute_window(now, 0, live, settings)[0]
     last = math.floor((min(end_at, now) - timedelta(seconds=1) - ws0) / timedelta(days=7))
     wins = [(ws0 + timedelta(days=7 * k), ws0 + timedelta(days=7 * (k + 1))) for k in range(last - count + 1, last + 1)]
@@ -1296,14 +1298,14 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
     scen = settings.get("scenario") == "new"
     older = []
     if wins[0][0] < have_from:
-        for (ts, proj, model, speed, i, o, w5, w1, rd, acct) in conn.execute(
-                "SELECT ts,project,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,account FROM responses WHERE ts>=? AND ts<?",
+        for (ts, proj, sess, model, speed, i, o, w5, w1, rd, acct) in conn.execute(
+                "SELECT ts,project,session,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,account FROM responses WHERE ts>=? AND ts<?",
                 (to_utc_str(wins[0][0] - timedelta(hours=1)), to_utc_str(have_from))):
             t = local_s(ts)
             if t < wins[0][0] or t >= have_from or (af is not None and not af.ok(acct)):
                 continue
             c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
-            older.append({"ts": t, "proj": proj, "v": [i, o, w5, w1, rd], "ok": ok,
+            older.append({"ts": t, "proj": proj, "sess": sess, "acct": acct, "v": [i, o, w5, w1, rd], "ok": ok,
                           **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
         older.sort(key=lambda r: r["ts"])
     allr = older + [r for r in recs if r["ts"] <= now]
@@ -1319,8 +1321,9 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
     out = []
     for wa, wb in wins:
         lo, hi = bisect.bisect_left(tss, wa), bisect.bisect_left(tss, min(wb, now))
-        rs = [r for r in allr[lo:hi] if r["proj"] not in hide]
-        if not rs and not out:
+        vis = [r for r in allr[lo:hi] if r["proj"] not in hide]
+        rs = vis if keep is None else [r for r in vis if keep(r)]
+        if not vis and not out:
             continue  # before the ledger's first record
         cal = calibrate(wa, wb, now, snaps, events, allr, cost_range)
         u = cal["usd_per_pct"]
@@ -1342,6 +1345,11 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
                     "lost_usd": round(lt, 2), "lost_pct_points": round(lt / u, 3) if u else None,
                     "lost_by_project": {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None}
                                         for k, v in sorted(lost.items(), key=lambda kv: -kv[1])}})
+        if group:
+            bg = collections.defaultdict(float)
+            for r in vis:
+                bg[group(r)] += r["cost"]
+            out[-1]["by_group"] = {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None} for k, v in bg.items()}
     return out
 
 
@@ -1452,15 +1460,15 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
             continue
         c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
         recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "speed": speed, "v": [i, o, w5, w1, rd], "ok": ok,
-                     "web": (wsr, wfr), "src": src, "eff": eff, "th": th, "skill": skill,
+                     "web": (wsr, wfr), "src": src, "eff": eff, "th": th, "skill": skill, "acct": acct,
                      **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
     recs.sort(key=lambda r: r["ts"])
-    if af.sel:  # the tool calls, compactions and API errors the efficiency analysis reads: this account's sessions only
-        settings["_sessions"] = {r["sess"] for r in recs}
+    settings, showr = shown_rows(settings, recs, af)
     hide = hidden_projects(settings)
     cur_all = [r for r in recs if start <= r["ts"] < end and r["ts"] <= now]
-    cur = [r for r in cur_all if r["proj"] not in hide]  # what the report shows; the limit, the rate and the forecast use cur_all
-    prev = [r for r in recs if prev_start <= r["ts"] < start and r["proj"] not in hide]
+    vis = [r for r in cur_all if r["proj"] not in hide]  # every funding source's rows, for the funds block
+    cur = [r for r in cur_all if showr(r)]  # what the report shows; the limit, the rate and the forecast use cur_all
+    prev = [r for r in recs if prev_start <= r["ts"] < start and showr(r)]
     for r in cur + prev:
         # "<synthetic>" marks Claude Code's own placeholder messages (no API call, zero tokens).
         if not r["ok"] and r["model"] != "<synthetic>":
@@ -1720,7 +1728,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                "real": {k: rnd(real[k]) for k in ("now", "at_reset", "consumed", "burn")} | {"hit100": real["hit100"]},
                "new": {k: rnd(new[k]) for k in ("now", "at_reset", "consumed", "burn")} | {"hit100": new["hit100"]},
                "gap_pct_points": rnd(gap, 2), "gap_days_work": rnd(gap / avg_real, 2) if gap is not None and avg_real else None,
-               "gap_days_limit": rnd(gap * 7 / 100, 2), "burn_avg_real": rnd(avg_real),
+               "gap_days_limit": rnd(gap * 7 / 100, 2) if gap is not None else None, "burn_avg_real": rnd(avg_real),
                "per_pct_usd": per_real, "gap_usd_subscription": rnd(gap * per_real, 2) if gap is not None and per_real is not None else None,
                "limit": scenario_limit(cur_all, events, start, end, now, usd_per_pct, cost_range0, new["burn"], hours_left,
                                        real["hit100"], new["hit100"])})
@@ -1730,10 +1738,87 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     data["hidden"] = hidden_block(cur_all, hide, names, (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
     data["compare"] = compare_data(cur, start, end, now, names, lambda r: weight(r, usd_per_pct), prev, prev_start, start,
                                    (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
-    data["trend_weeks"] = trend_weeks(conn, real_now, live, settings, pricer, recs, snaps, end, hide, names, af=af)
+    data["trend_weeks"] = trend_weeks(conn, real_now, live, settings, pricer, recs, snaps, end, hide, names, af=af,
+                                      group=settings.get("group_of"))
     data["project_colors"] = project_colors(conn, names)
     data["account"] = account_block(conn, af, settings)
+    if settings.get("group_of"):
+        prev_vis = [r for r in recs if prev_start <= r["ts"] < start and r["proj"] not in hide]
+        data["funds"] = funds_block(vis, prev_vis, settings, names, lambda r: weight(r, usd_per_pct), data["trend_weeks"])
+        pw = next((w for w in data["trend_weeks"] if w["start"] == prev_start.strftime(FMT)), None)
+        if pw and data["funds"]["unit"] == "pct":  # the previous window in its own window's % points, not this one's rate
+            for g in data["funds"]["groups"]:
+                x = (pw.get("by_group") or {}).get(g["key"]) or {}
+                g["prev_pct_points"] = x.get("pct_points") if x else 0
     return data
+
+
+def shown_rows(settings, recs, af):
+    """(settings, shown): which loaded records a page shows. Not those of a hidden project (hidden_projects), and, when the
+    central server has set `keep_row` (one funding source's page, 2026-10-07), only the ones it keeps. The efficiency analysis
+    reads tool calls, compactions and API errors by session, so `_sessions` gets the sessions left: one account's, one
+    source's. The limit, the rate and the forecast never use this: they are the account's."""
+    hide = hidden_projects(settings)
+    keep = settings.get("keep_row")
+    if af.sel or keep:
+        settings = dict(settings, _sessions={r["sess"] for r in recs if keep is None or keep(r)})
+    if keep is None:
+        return settings, lambda r: r["proj"] not in hide
+    return settings, lambda r: r["proj"] not in hide and keep(r)
+
+
+def funds_block(rows, prev_rows, settings, names, wfun, weeks):
+    """Usage by funding source (2026-10-07, private/funding-sources-design.md): `settings["group_of"]` (set by the central
+    server) says which source a record belongs to, `group_names` names them in order, `sub_of` names the record's project as
+    the owner calls it. In % of the weekly limit when every record has a rate (each its own window's on a period page), else
+    API-equivalent dollars; shares are of API-equivalent dollars, as everywhere else."""
+    g_of, sub_of = settings["group_of"], settings.get("sub_of") or (lambda r: None)
+    order = list(settings.get("group_names") or {})
+    have_w = all(wfun(r) is not None for r in rows + prev_rows)
+
+    def agg(rs):
+        out = {}
+        for r in rs:
+            g = g_of(r)
+            b = out.setdefault(g, {"cost": 0.0, "pct": 0.0, "n": 0, "sess": set(), "sys": collections.defaultdict(float),
+                                   "sub": collections.defaultdict(lambda: [0.0, 0.0, set()]), "last": None})
+            p = r["cost"] * wfun(r) if have_w else 0.0
+            b["cost"] += r["cost"]
+            b["pct"] += p
+            b["n"] += 1
+            b["sess"].add(r["sess"])
+            b["sys"][names.get(r["proj"], short(r["proj"]))] += p if have_w else r["cost"]
+            s = sub_of(r)
+            if s:
+                x = b["sub"][s]
+                x[0] += p if have_w else r["cost"]
+                x[1] += r["cost"]
+                x[2].add(names.get(r["proj"], short(r["proj"])))
+            b["last"] = r["ts"] if b["last"] is None or r["ts"] > b["last"] else b["last"]
+        return out
+    cur, prev = agg(rows), agg(prev_rows)
+    tot = sum(b["cost"] for b in cur.values())
+    ptot = sum(b["cost"] for b in prev.values())
+    keys = order + sorted(k for k in set(cur) | set(prev) if k not in order)
+    groups = []
+    for k in keys:
+        b, pb = cur.get(k), prev.get(k)
+        if not b and not pb:
+            continue
+        b = b or {"cost": 0.0, "pct": 0.0, "n": 0, "sess": set(), "sys": {}, "sub": {}, "last": None}
+        groups.append({"key": k, "name": (settings.get("group_names") or {}).get(k, k), "slot": keys.index(k),
+                       "cost_usd": round(b["cost"], 2), "pct_points": round(b["pct"], 3) if have_w else None,
+                       "share": round(b["cost"] / tot, 4) if tot else 0, "responses": b["n"], "sessions": len(b["sess"]),
+                       "last": b["last"].strftime(FMT) if b["last"] else None,
+                       "prev_cost_usd": round(pb["cost"], 2) if pb else 0, "prev_pct_points": round(pb["pct"], 3) if pb and have_w else (0 if have_w else None),
+                       "prev_share": round(pb["cost"] / ptot, 4) if pb and ptot else 0,
+                       "by_system": {n: round(v, 3) for n, v in sorted(b["sys"].items(), key=lambda kv: -kv[1])},
+                       "by_project": [{"name": n, "value": round(x[0], 3), "cost_usd": round(x[1], 2), "systems": sorted(x[2])}
+                                      for n, x in sorted(b["sub"].items(), key=lambda kv: -kv[1][0])]})
+    return {"unit": "pct" if have_w else "usd", "groups": groups, "total_cost_usd": round(tot, 2),
+            "total_pct_points": round(sum(g["pct_points"] or 0 for g in groups), 3) if have_w else None,
+            "weeks": [{"start": w["start"], "end": w["end"], "partial": w["partial"], "calibration": w["calibration"],
+                       "pct_points": w["pct_points"], "cost_usd": w["cost_usd"], "by_group": w.get("by_group") or {}} for w in weeks or []]}
 
 
 def hidden_projects(settings):
@@ -1983,10 +2068,10 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
             continue
         c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
         recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "speed": speed, "v": [i, o, w5, w1, rd], "ok": ok,
-                     "src": src, "eff": eff, "th": th, "skill": skill, **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
+                     "src": src, "eff": eff, "th": th, "skill": skill, "acct": acct,
+                     **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
     recs.sort(key=lambda r: r["ts"])
-    if af.sel:
-        settings["_sessions"] = {r["sess"] for r in recs}
+    settings, showr = shown_rows(settings, recs, af)
     tss = [r["ts"] for r in recs]
     cum = [0.0]
     for r in recs:
@@ -1998,8 +2083,8 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     events = load_limit_events(conn, lo, max(pe, now) + timedelta(days=1), af)
     hide = hidden_projects(settings)
     cur_all = [r for r in recs if ps <= r["ts"] < upto]
-    cur = [r for r in cur_all if r["proj"] not in hide]
-    before = [r for r in recs if pps <= r["ts"] < min(ppe, now) and r["proj"] not in hide]
+    cur = [r for r in cur_all if showr(r)]
+    before = [r for r in recs if pps <= r["ts"] < min(ppe, now) and showr(r)]
     weeks = []
     for a, b in windows:
         if b <= lo_need:
@@ -2138,8 +2223,13 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
               "days_total": round(period_days, 2), "days_elapsed": round(max(0, (upto - ps).total_seconds()) / 86400, 2)}
     period.update(extra or {})
     extras = {"compare": compare_data(cur, ps, pe, now, names, lambda r: r.get("w"), before if prev else None, pps, ppe, lambda r: r.get("w")),
-              "trend_weeks": trend_weeks(conn, now, live, settings, pricer, recs, snaps, pe, hide, names, af=af),
+              "trend_weeks": trend_weeks(conn, now, live, settings, pricer, recs, snaps, pe, hide, names, af=af,
+                                         group=settings.get("group_of")),
               "project_colors": project_colors(conn, names), "account": account_block(conn, af, settings)}
+    if settings.get("group_of"):
+        extras["funds"] = funds_block([r for r in cur_all if r["proj"] not in hide],
+                                      [r for r in recs if pps <= r["ts"] < min(ppe, now) and r["proj"] not in hide] if prev else [],
+                                      settings, names, lambda r: r.get("w"), extras["trend_weeks"])
     return extras | {
         "kind": "period", "view": "full", "system": {"name": system_name(settings)},
         "generated_at": now.strftime(FMT),
@@ -2248,6 +2338,7 @@ def system_view(public):
     others, and what phase 2 sends to the central server."""
     v = json.loads(json.dumps({k: x for k, x in public.items() if not k.startswith("_")}, ensure_ascii=False))
     v["view"] = "system"
+    v.pop("funds", None)
     if v.get("reset_split"):
         v["reset_split"]["projects_before_usd"] = {}
     ef = v.get("efficiency")

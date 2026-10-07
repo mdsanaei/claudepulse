@@ -28,6 +28,12 @@ Projects a system leaves out (central_sync.py --exclude) arrive as a hashed list
 sessions is filed under «<system> · کنارگذاشته» instead of the system. The pages leave those rows out of everything they
 show (the engine's hide_projects) but not out of the limit, the estimate and the forecast, and say how much was left out.
 An owner can count them in again with ?x=all (the link in the picker); a share key always sees them left out.
+
+Funding sources (2026-10-07, central_funds.py): the owner's page /funds, «منابع مالی و پروژه‌ها», names the sources that pay
+for the account and says which project, system or account each one pays for; the report then has the tab «منابع مالی» and
+the picker a select «منبع مالی» (?f=) that limits every tab to one source. Projects are known only by a salted hash their
+system sends with each session, shown as «پروژهٔ n»; the same page can leave a project out, like central_sync.py --exclude.
+Everything about funds is the owner's: a share key sees neither the tab, the select nor the page.
 """
 import argparse
 import hmac
@@ -46,6 +52,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import central_funds as cf  # noqa: E402
 import report_render as rr  # noqa: E402
 import report_server as rs  # noqa: E402
 import usage_engine as eng  # noqa: E402
@@ -116,12 +123,31 @@ def role_of(key):
 
 def ensure_schema(conn):
     conn.execute("CREATE TABLE IF NOT EXISTS excluded_sessions (project TEXT, session TEXT, PRIMARY KEY (project, session))")
+    cf.ensure_schema(conn)
+
+
+def client_excl(conn, system):
+    """The sessions the system itself leaves out (central_sync.py --exclude)."""
+    return {r[0] for r in conn.execute("SELECT session FROM excluded_sessions WHERE project=?", (system,))}
 
 
 def excl_set(conn, system):
+    """Every session of `system` filed as left out: the system's own list and the projects left out in the panel /funds."""
     if system not in EXCL:
-        EXCL[system] = {r[0] for r in conn.execute("SELECT session FROM excluded_sessions WHERE project=?", (system,))}
+        EXCL[system] = client_excl(conn, system) | cf.panel_sessions(conn, cf.load(), system)
     return EXCL[system]
+
+
+def refile(conn, system, sessions):
+    """Inside the caller's transaction: file every row of `system` under the system or under «<system> · کنارگذاشته», by
+    whether its session is in `sessions`."""
+    sx = system + MARK
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS _ex (session TEXT PRIMARY KEY)")
+    conn.execute("DELETE FROM temp._ex")
+    conn.executemany("INSERT OR IGNORE INTO temp._ex VALUES (?)", [(x,) for x in sessions])
+    for t in ("responses", "tool_calls", "agent_runs", "session_events", "limit_events"):
+        conn.execute(f"UPDATE {t} SET project = CASE WHEN session IN (SELECT session FROM temp._ex) THEN ? ELSE ? END "
+                     "WHERE project IN (?, ?)", (sx, system, system, sx))
 
 
 # ---------------------------------------------------------------- the ledger as the viewer sees it
@@ -182,26 +208,31 @@ def systems():
 
 
 def central_variant(params):
-    """(x, s, m, a): «all» when the left-out projects are counted in, the one system the page is limited to (`?s=`, 2026-10-07),
-    «new» for the «what if» view (`?m=new`, the same day), and the account when it is not the default one (`?a=`, the same
-    day); None for the default page (every system, left-out projects left out, real models, the default account)."""
+    """(x, s, m, a, f): «all» when the left-out projects are counted in, the one system the page is limited to (`?s=`,
+    2026-10-07), «new» for the «what if» view (`?m=new`, the same day), the account when it is not the default one (`?a=`,
+    the same day), and the one funding source the page is limited to (`?f=`, the same day; owner only); None for the default
+    page (every system, left-out projects left out, real models, the default account, every source)."""
     x = "all" if params.get("x") == "all" else None
     sy = params.get("s")
     sy = sy if sy and sy in systems() else None
     m = "new" if params.get("m") == "new" else None
     a = rs.chosen_account(params)
-    return (x, sy, m, a) if x or sy or m or a else None
+    f = params.get("f")
+    c = cf.load()
+    f = f if f and cf.active(c) and f in cf.names(c) else None
+    return (x, sy, m, a, f) if x or sy or m or a or f else None
 
 
 def vparts(var):
-    """A variant as (x, s, m, a); a key saved before the «what if» view or the accounts reads with None for what it lacks."""
+    """A variant as (x, s, m, a, f); a key saved before the «what if» view, the accounts or the funds reads with None for
+    what it lacks."""
     v = tuple(var or ())
-    return v + (None,) * (4 - len(v))
+    return v + (None,) * (5 - len(v))
 
 
 def var_params(var):
-    x, sy, m, a = vparts(var)
-    return {"x": x, "s": sy, "m": m, "a": a}
+    x, sy, m, a, f = vparts(var)
+    return {"x": x, "s": sy, "m": m, "a": a, "f": f}
 
 
 def var_account(var):
@@ -211,8 +242,9 @@ def var_account(var):
 def central_settings_for(var):
     """The left-out projects are hidden unless counted in; with one system chosen, every other system is hidden too. The
     limit, the official number, the estimate and the forecast stay the account's: the engine hides rows only from what a page
-    shows."""
-    x, sy, m, a = vparts(var)
+    shows. With funding sources defined, every build says which source each response belongs to (the tab «منابع مالی»), and a
+    page of one source shows only its responses (`keep_row`)."""
+    x, sy, m, a, f = vparts(var)
     s = eng.load_settings()
     if m == "new":
         s["scenario"] = "new"
@@ -224,7 +256,23 @@ def central_settings_for(var):
             hide.append(p)
     if hide:
         s["hide_projects"] = hide
+    c = cf.load()
+    if cf.active(c):
+        with PUSH_LOCK:
+            seq = PUSH["seq"]
+        R = cf.resolver(lambda: eng.open_ledger(rs.LEDGER[0]), rs.accounts()["default"], seq)
+        s["group_of"], s["sub_of"], s["group_names"] = R.group, R.sub, cf.names(c)
+        if f:
+            s["keep_row"] = lambda r: R.group(r) == f
     return s
+
+
+_settings_stamp = rs.settings_stamp
+
+
+def central_settings_stamp():
+    """The viewer's stamp (prices, settings) and funds.json: a change to any of them rebuilds every page."""
+    return _settings_stamp() + (cf.stamp(),)
 
 
 _page_data = rs.page_data
@@ -233,8 +281,14 @@ _page_data = rs.page_data
 def central_page_data(params, now):
     data, key, error = _page_data(params, now)
     sy = systems()
-    x, only, _, _ = vparts(key[4])
+    x, only, _, _, f = vparts(key[4])
     data["central"] = {"systems": sy, "excluded_counted": x == "all", "only": only}
+    if getattr(ROLE, "v", None) != "owner":  # the funding sources are the owner's (Q7 of private/funding-sources-design.md)
+        data.pop("funds", None)
+        if data.get("trend_weeks"):
+            data["trend_weeks"] = [{k: v for k, v in w.items() if k != "by_group"} for w in data["trend_weeks"]]
+    elif f:
+        data["central"]["fund"] = cf.names(cf.load()).get(f)
     if isinstance(data.get("validity"), dict):
         data["validity"] = dict(data["validity"], systems_included=sy)
     if data.get("hidden"):  # a copy: the dict in the cache must not change
@@ -256,8 +310,9 @@ _nav_html = rs.nav_html
 def central_nav_html(params, key, now, fname, error=None):
     # no «خلاصهٔ سیستم» toggle: the central ledger has no project names to hide, and hiding systems would leave nothing
     out = re.sub(r'<a class="tog"[^>]*>.*?</a>', "", _nav_html(params, key, now, fname, error), count=1)
-    x, only, _, _ = vparts(key[4])
+    x, only, _, _, fsel = vparts(key[4])
     sy = systems()
+    owner = getattr(ROLE, "v", None) == "owner"
     if len(sy) > 1:  # suggestion 5 (2026-10-07): one system's report; the select sits outside the form, so changing it keeps the period,
         # and the form carries `s` as a hidden input, so changing the type keeps the system
         cur = rs.same_period(key, "full")
@@ -268,7 +323,16 @@ def central_nav_html(params, key, now, fname, error=None):
         pick = (f'<label class="syspick" style="display:inline-flex;gap:8px;align-items:center"><span class="lab">سیستم</span>'
                 f'<select aria-label="سیستم" onchange="location.href=this.value+{keep}">{o}</select></label>')
         out = out.replace("</form>", "</form>" + pick, 1)
-    if getattr(ROLE, "v", None) == "owner" and any(p.endswith(MARK) for p in projects_all()):
+    c = cf.load()
+    if owner and cf.active(c):  # one funding source's report (2026-10-07), like the system select
+        cur = rs.same_period(key, "full")
+        o = "".join(f'<option value="{html.escape(rs.q(dict(cur, f=v or None), "/"))}"{" selected" if (v or None) == fsel else ""}>{html.escape(lab)}</option>'
+                    for v, lab in [("", "همهٔ منابع")] + list(cf.names(c).items()))
+        keep = "(/^#tab-[a-z]+$/.test(location.hash)?location.hash:'')"
+        pick = (f'<!--keep--><label class="fundpick" style="display:inline-flex;gap:8px;align-items:center"><span class="lab">منبع مالی</span>'
+                f'<select aria-label="منبع مالی" onchange="location.href=this.value+{keep}">{o}</select></label><!--/keep-->')
+        out = out.replace("<!--r1-->", pick + "<!--r1-->", 1)
+    if owner and any(p.endswith(MARK) for p in projects_all()):
         on = x != "all"
         href = rs.q(dict(rs.same_period(key, "full"), x=None if not on else "all"), "/")
         tip = ("روشن: مصرف پروژه‌هایی که سیستم‌ها غیرمرتبط اعلام کرده‌اند در سهم‌ها شمرده نمی‌شود. با کلیک شمرده می‌شود."
@@ -276,16 +340,20 @@ def central_nav_html(params, key, now, fname, error=None):
         link = (f'<!--keep--><a class="tog xt" href="{html.escape(href)}" title="{html.escape(tip)}">'
                 f'{"☑" if on else "☐"} کنار گذاشتن نتایج پروژه‌های غیرمرتبط</a><!--/keep-->')
         out = out.replace("<!--r2-->", link, 1)
-    return out.replace("<!--r1-->", systems_link(), 1)
+    funds = ('<!--keep--><a class="tog sys" href="/funds" title="منبع‌های مالی، قاعده‌ها، و نام و کنار گذاشتن پروژه‌ها">منابع مالی و پروژه‌ها</a><!--/keep-->'
+             if owner else "")
+    return out.replace("<!--r1-->", funds + systems_link(), 1)
 
 
 _file_name = rs.file_name
 
 
 def central_file_name(data, key, view):
-    only = vparts(key[4])[1]
+    only, f = vparts(key[4])[1], vparts(key[4])[4]
     name = _file_name(data, key, view)
-    return name[:-5] + "-" + re.sub(r"[^A-Za-z0-9_-]", "_", only) + ".html" if only else name
+    if only:
+        name = name[:-5] + "-" + re.sub(r"[^A-Za-z0-9_-]", "_", only) + ".html"
+    return name[:-5] + "-fund-" + re.sub(r"[^A-Za-z0-9_-]", "_", f) + ".html" if f else name
 
 
 _render = rs.render
@@ -294,9 +362,13 @@ _render = rs.render
 def central_render(params, download=False):
     params = {k: v for k, v in params.items() if k not in ("view", "k")}
     out, fname = _render(params, download)
-    only = vparts(central_variant(params))[1]
+    var = vparts(central_variant(params))
+    only, f = var[1], var[4]
     if only:  # the heading says it too, so a saved or printed page cannot be taken for the whole account
         out = out.replace("</h1>", f' <span class="only">· فقط سیستم «{html.escape(only)}»</span></h1>', 1)
+    if f and getattr(ROLE, "v", None) == "owner":
+        fn = cf.names(cf.load()).get(f) or f
+        out = out.replace("</h1>", f' <span class="only"><!--keep-->· فقط منبع مالی «{html.escape(fn)}»<!--/keep--></span></h1>', 1)
     parts = re.split(r"(<!--keep-->.*?<!--/keep-->)", out, flags=re.S)
     for i in range(0, len(parts), 2):  # odd parts are kept as written: they mean «project», not «system»
         for a, b in WORDS:
@@ -357,25 +429,25 @@ def store_excluded(system, rows, nproj, nbytes=0, client=None):
     if not isinstance(rows, list) or any(not isinstance(r, list) or len(r) != 1 or not isinstance(r[0], str) or len(r[0]) > 64 for r in rows):
         raise ValueError("excluded_sessions: each row must be one session hash")
     new = {r[0] for r in rows}
-    sx = system + MARK
     with rs.LOCK:
         conn = eng.open_ledger(rs.LEDGER[0])
         try:
             ensure_schema(conn)
             conn.execute("BEGIN IMMEDIATE")
-            if new != excl_set(conn, system):
+            before = excl_set(conn, system)
+            if new != client_excl(conn, system):
                 conn.execute("DELETE FROM excluded_sessions WHERE project=?", (system,))
                 conn.executemany("INSERT INTO excluded_sessions VALUES (?,?)", [(system, x) for x in sorted(new)])
-                for t in ("responses", "tool_calls", "agent_runs", "session_events", "limit_events"):
-                    conn.execute(f"UPDATE {t} SET project = CASE WHEN session IN (SELECT session FROM excluded_sessions WHERE project=?) "
-                                 "THEN ? ELSE ? END WHERE project IN (?, ?)", (system, sx, system, system, sx))
+            union = new | cf.panel_sessions(conn, cf.load(), system)
+            if union != before:
+                refile(conn, system, union)
             st = json.loads((conn.execute("SELECT value FROM meta WHERE key=?", ("push:" + system,)).fetchone() or ["{}"])[0])
             st["excluded_projects"] = int(nproj or 0)
             st["excluded_sessions"] = len(new)
             note_push(st, nbytes, client)
             conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("push:" + system, json.dumps(st)))
             conn.execute("COMMIT")
-            EXCL[system] = new
+            EXCL[system] = union
         except BaseException:
             conn.execute("ROLLBACK")
             EXCL.pop(system, None)
@@ -387,6 +459,76 @@ def store_excluded(system, rows, nproj, nbytes=0, client=None):
         PUSH["snap"] = True  # every period may change: dirty them all
         PUSH["min_ts"] = "2000-01-01T00:00:00.000Z"
     return len(new)
+
+
+def store_projects(system, rows, nbytes=0, client=None):
+    """A system's sessions with the hash of their project (2026-10-07): which sessions are one project, for the panel /funds and
+    the funding sources. A session of a project left out in the panel is filed as left out at once."""
+    with rs.LOCK:
+        conn = eng.open_ledger(rs.LEDGER[0])
+        try:
+            ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            before = excl_set(conn, system)
+            n, first = cf.store_session_projects(conn, system, rows)
+            c = cf.load()
+            union = client_excl(conn, system) | cf.panel_sessions(conn, c, system)
+            moved = union != before
+            if moved:
+                refile(conn, system, union)
+            st = json.loads((conn.execute("SELECT value FROM meta WHERE key=?", ("push:" + system,)).fetchone() or ["{}"])[0])
+            st["session_projects"] = st.get("session_projects", 0) + n
+            note_push(st, nbytes, client)
+            conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("push:" + system, json.dumps(st)))
+            conn.execute("COMMIT")
+            EXCL[system] = union
+        except BaseException:
+            conn.execute("ROLLBACK")
+            EXCL.pop(system, None)
+            raise
+        finally:
+            conn.close()
+    with PUSH_LOCK:
+        PUSH["seq"] += 1
+        if moved:
+            PUSH["snap"] = True
+            PUSH["min_ts"] = "2000-01-01T00:00:00.000Z"
+        elif first and cf.active(c) and (PUSH["min_ts"] is None or first < PUSH["min_ts"]):
+            PUSH["min_ts"] = first  # those responses may now belong to another source
+    return n
+
+
+def save_funds(form):
+    """The panel /funds was posted: save it, file the projects left out there, and build every page again."""
+    sy = systems()
+    new, bad = cf.apply_form(form, sy, rs.accounts()["ids"])
+    with rs.LOCK:
+        conn = eng.open_ledger(rs.LEDGER[0])
+        try:
+            ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            before = {x: excl_set(conn, x) for x in sy}
+            cf.save(new)
+            after = {}
+            for x in sy:
+                after[x] = client_excl(conn, x) | cf.panel_sessions(conn, new, x)
+                if after[x] != before[x]:
+                    refile(conn, x, after[x])
+            conn.execute("COMMIT")
+            EXCL.update(after)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            EXCL.clear()
+            raise
+        finally:
+            conn.close()
+        rs.CACHE.clear()
+        rs.STATE["marks"] += 1
+        rs.STATE["stamp"] = rs.settings_stamp()
+    with PUSH_LOCK:
+        PUSH["seq"] += 1
+    rs.WAKE.set()
+    return bad
 
 
 def store(system, table, rows, nbytes=0, client=None):
@@ -533,10 +675,11 @@ def systems_status(now_utc=None):
         entry(name)["registered"] = True
     for name, acc in accts.items():
         entry(name)["account"] = acc
+    fc = cf.load()
     for name, st in pushes.items():
         e = entry(name)
         e["push"] = st.get("last_push_utc")
-        e["excluded_projects"] = st.get("excluded_projects") or 0
+        e["excluded_projects"] = (st.get("excluded_projects") or 0) + len(cf.panel_excluded(fc, name))
         e["last_snapshot_ms"] = st.get("last_snapshot_ms")
         e["client"] = st.get("client")
         cut = (now_utc - timedelta(hours=24)).strftime("%Y-%m-%dT%H")
@@ -787,6 +930,18 @@ def systems_page(now_utc=None):
             f'{verdict}<div class="tiles">{tiles}</div>{table}{notes}</div>{SYS_JS}</body></html>')
 
 
+def funds_page(params):
+    msg = "saved" if params.get("saved") else (f"{rr.fa(int(params['bad']))} روز درست نوشته نشده بود و ثبت نشد؛ بقیهٔ تغییرها ذخیره شد. "
+                                               "روز را شمسی و به شکل 1405-07-01 بنویسید." if (params.get("bad") or "").isdigit() else None)
+    nav = (f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><a href="/#tab-funds">زبانهٔ «منابع مالی»</a>'
+           '<span class="sp"></span><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>')
+    conn = eng.open_ledger(rs.LEDGER[0])
+    try:
+        return cf.panel_page(conn, systems(), rs.accounts()["accounts"], datetime.now(), SYS_CSS, nav, msg)
+    finally:
+        conn.close()
+
+
 def systems_link():
     """The picker's link to /systems, with how many of the systems are active."""
     try:
@@ -844,10 +999,10 @@ class Handler(rs.Handler):
             return self._send(403, locked_page())
         role = role_of(self._cookie_key())
         if role not in ("owner", "share"):
-            return self._send(401 if u.path in ("/", "/index.html", "/download", "/status", "/systems") else 404, locked_page())
+            return self._send(401 if u.path in ("/", "/index.html", "/download", "/status", "/systems", "/funds") else 404, locked_page())
         ROLE.v = role
-        if role != "owner" and "x" in params:  # only the owner may count the left-out projects in
-            rest = urllib.parse.urlencode({k: v for k, v in params.items() if k != "x"})
+        if role != "owner" and ("x" in params or "f" in params):  # only the owner may count the left-out projects in, or see a source
+            rest = urllib.parse.urlencode({k: v for k, v in params.items() if k not in ("x", "f")})
             self.path = u.path + ("?" + rest if rest else "")
         if u.path == "/status":
             if role != "owner":
@@ -860,12 +1015,18 @@ class Handler(rs.Handler):
             with rs.LOCK:
                 page = systems_page()
             return self._send(200, page)
+        if u.path == "/funds":
+            if role != "owner":
+                return self._send(403, locked_page())
+            return self._send(200, funds_page(params))
         if u.path in ("/", "/index.html", "/download") and not systems():
             return self._send(200, empty_page())
         return super().do_GET()
 
     def do_POST(self):
         u = urllib.parse.urlsplit(self.path)
+        if u.path == "/funds":
+            return self.post_funds()
         if u.path != "/api/push":
             return self._send(404, "")
         auth = self.headers.get("Authorization") or ""
@@ -877,6 +1038,8 @@ class Handler(rs.Handler):
             p = read_body(self)
             if p.get("table") == "excluded_sessions":
                 n = store_excluded(role[1], p.get("rows") or [], p.get("projects"), nb, p.get("client"))
+            elif p.get("table") == "session_projects":
+                n = store_projects(role[1], p.get("rows") or [], nb, p.get("client"))
             elif p.get("table") not in TABLES:
                 raise ValueError("table")
             else:
@@ -887,6 +1050,25 @@ class Handler(rs.Handler):
             eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} central push FAILED\n{traceback.format_exc()}")
             return self._send(500, json.dumps({"ok": False, "error": "server"}), "application/json")
         return self._send(200, json.dumps({"ok": True, "system": role[1], "stored": n}, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def post_funds(self):
+        """The panel's form. Owner cookie only; the cookie is SameSite=Lax, so another site cannot post it, and a browser's
+        Origin, when sent, must be this host."""
+        if role_of(self._cookie_key()) != "owner":
+            return self._send(403, locked_page())
+        origin = self.headers.get("Origin")
+        if origin and origin != "null" and urllib.parse.urlsplit(origin).netloc != (self.headers.get("Host") or ""):
+            return self._send(403, locked_page())
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0 or n > 2 * 1024 * 1024:
+            return self._send(400, "")
+        form = {k: v[-1] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True).items()}
+        try:
+            bad = save_funds(form)
+        except Exception:
+            eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} central funds save FAILED\n{traceback.format_exc()}")
+            return self._send(500, locked_page())
+        return self._send(303, "", headers={"Location": "/funds?" + ("bad=" + str(bad) if bad else "saved=1")})
 
 
 def setup(data_dir):
@@ -899,6 +1081,9 @@ def setup(data_dir):
         eng.SETTINGS_FILE = own
     KEYS_FILE[0] = os.path.join(data_dir, "keys.json")
     eng.ACCOUNT_NAMES_FILE = os.path.join(data_dir, "account-names.json")
+    cf.FILE[0] = os.path.join(data_dir, "funds.json")
+    cf.MARK[0] = MARK
+    rs.settings_stamp = central_settings_stamp
     eng.read_live_snapshot = central_live
     rs.refresh = central_refresh
     rs.page_data = central_page_data

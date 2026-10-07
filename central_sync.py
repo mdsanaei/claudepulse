@@ -14,6 +14,11 @@ sessions apart but cannot name them; the server labels every row with the system
 row was sent with goes as a hash without a salt (usage_engine.account_id), the same on every system, so the server can keep
 each account's limit apart (2026-10-07).
 
+Each session also goes with a salted hash of its project (session_projects, 2026-10-07): never the project's name, only
+which sessions belong to one project, so the server's panel «منابع مالی و پروژه‌ها» can show this system's projects under
+aliases like «پروژهٔ ۳», let the owner tell them apart by when and how much they were used, give each one a funding source
+and leave one out. The name stays on this computer.
+
 A project left out (--exclude, for work that has nothing to do with what the central report is for) is still sent, as
 numbers like the rest, together with the hashed list of its sessions: the account's weekly limit counts it, so the server
 needs it for the limit, the estimate and the forecast. The central report then leaves it out of everything it shows and
@@ -126,6 +131,12 @@ def excluded_sessions(conn, cfg, an):
     return sorted(an.h(x) for x in sess), len(slugs)
 
 
+def session_projects(conn, an):
+    """[(session hash, project hash)] of every session with a response: which sessions are one project, without its name."""
+    return [(an.h(sess), an.h(proj)) for sess, proj in conn.execute(
+        "SELECT session, MIN(project) FROM responses WHERE session IS NOT NULL GROUP BY session")]
+
+
 def cursor_get(conn, table):
     row = conn.execute("SELECT value FROM meta WHERE key=?", ("central_rowid_" + table,)).fetchone()
     return int(row[0]) if row else 0
@@ -230,6 +241,25 @@ def sync(cfg, ledger, dry_run=False):
                 raise RuntimeError(f"server refused excluded_sessions: {res}")
             conn.execute("INSERT OR REPLACE INTO meta VALUES ('central_excluded', ?)", (stamp,))
             sent["excluded_sessions"] = len(rows)
+        # then each session's project hash, before the rows, so the server files a new session under its project at once;
+        # only pairs it has not had (kept in central_sent with a time that is never pruned)
+        old = dict(conn.execute("SELECT k, h FROM central_sent WHERE tbl='session_projects'"))
+        todo = [(k, h) for k, h in session_projects(conn, an) if old.get(k) != h]
+        if dry_run:
+            sent["session_projects"] = len(todo)
+        for i in range(0, len(todo) if not dry_run else 0, BATCH * 5):
+            part = todo[i:i + BATCH * 5]
+            try:
+                res = post(cfg, {"version": 1, "table": "session_projects", "rows": [list(x) for x in part]})
+            except urllib.error.HTTPError as e:
+                if e.code != 400:
+                    raise
+                sent["session_projects_not_taken"] = len(todo)  # a server older than the panel: the rows still go, this waits
+                break
+            if not res.get("ok"):
+                raise RuntimeError(f"server refused session_projects: {res}")
+            conn.executemany("INSERT OR REPLACE INTO central_sent VALUES ('session_projects',?,?,'9999')", part)
+            sent["session_projects"] = sent.get("session_projects", 0) + len(part)
         for table in TABLES:
             for rows, top, marks in batches(conn, table, an, since):
                 if dry_run:
