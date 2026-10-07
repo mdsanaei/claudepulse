@@ -19,6 +19,7 @@ import html
 import json
 import os
 import pickle
+import re
 import sys
 import threading
 import time
@@ -68,6 +69,7 @@ nav.pick a{color:var(--nav-ink);text-decoration:none;border:1px solid var(--nav-
 nav.pick a:hover{background:var(--nav-hover)}
 nav.pick a.off{opacity:.38;pointer-events:none}
 nav.pick a.tog{background:transparent}
+nav.pick a.scn.on{background:#f2b33d;color:#2b1d00;border-color:#f2b33d}
 nav.pick .sp{flex:1}
 nav.pick .err{flex-basis:100%;background:#fbeaea;color:#8f1f1f;border-radius:8px;padding:6px 10px;font-size:.88rem}
 .dlmsg{position:relative;background:var(--surface,#fff);color:var(--ink,#000);border:1px solid var(--border,#ccc);border-inline-start:4px solid var(--nav-bg);border-radius:10px;
@@ -87,7 +89,7 @@ DL_JS = """<script>
   if(!a||!m)return;
   a.addEventListener('click',function(){m.hidden=false;});
   function keep(){var h=/^#tab-[a-z]+$/.test(location.hash)?location.hash:"";
-   document.querySelectorAll("nav.pick a[href^='/?'],nav.pick a[href='/']").forEach(function(x){x.setAttribute("href",x.getAttribute("href").split("#")[0]+h)});
+   document.querySelectorAll("nav.pick a[href^='/?'],nav.pick a[href='/'],a.scn-go").forEach(function(x){x.setAttribute("href",x.getAttribute("href").split("#")[0]+h)});
    document.querySelectorAll("nav.pick form").forEach(function(f){f.action=f.getAttribute("action").split("#")[0]+h});}
   keep();window.addEventListener("hashchange",keep);
   m.querySelector('button.x').addEventListener('click',function(){m.hidden=true;});
@@ -123,7 +125,7 @@ body.loading nav.pick{opacity:.7;pointer-events:none}
  function stop(){document.body.classList.remove("loading");if(timer){clearInterval(timer);timer=null}}
  document.querySelectorAll("nav.pick select").forEach(function(x){x.addEventListener("change",start)});
  document.querySelectorAll("nav.pick form").forEach(function(f){f.addEventListener("submit",start)});
- document.querySelectorAll("nav.pick a").forEach(function(a){a.addEventListener("click",function(e){
+ document.querySelectorAll("nav.pick a,a.scn-go").forEach(function(a){a.addEventListener("click",function(e){
   if(a.id==="dl"||a.classList.contains("off")||a.hasAttribute("download")||e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
   var h=a.getAttribute("href")||"";if(!h||h.charAt(0)==="#")return;start()})});
  window.addEventListener("pageshow",function(e){if(e.persisted)stop()});
@@ -168,19 +170,29 @@ def q(params, path="/", **kw):
 
 
 def variant(params):
-    """A second dimension of the cache key besides the period: None here; the central server uses it for whether the
-    projects a system marked as unrelated are left out (central_server.py)."""
-    return None
+    """A second dimension of the cache key besides the period: "new" for the «what if» view (`?m=new`, 2026-10-07: every
+    response repriced on the newest model of its family already out when it was sent), else None. The central server's
+    variant also says whether the projects a system marked as unrelated are left out, and which system (central_server.py)."""
+    return "new" if params.get("m") == "new" else None
 
 
 def settings_for(var):
     """The settings a build of this variant uses."""
-    return eng.load_settings()
+    s = eng.load_settings()
+    if var == "new":
+        s["scenario"] = "new"
+    return s
 
 
 def var_params(var):
     """The query parameters that name a variant, for the picker's links and form (the central server's carry more)."""
-    return {"x": var}
+    return {"m": var}
+
+
+def scenario_href(key, view):
+    """The same page with the «what if» view switched over (on when it is off, off when it is on)."""
+    cur = same_period(key, view)
+    return q({**cur, "m": None if cur.get("m") == "new" else "new"}, "/")
 
 
 def resolved(params, now):
@@ -219,7 +231,8 @@ def file_name(data, key, view):
     w = data.get("window") or data.get("period") or {}
     stamp = lambda s: (s or "")[:16].replace(" ", "_").replace(":", "")
     name = f"claude-usage-{key[0]}-{stamp(w.get('start'))}_to_{stamp(w.get('end'))}"
-    return name + ("-system" if view == "system" else "") + ".html"
+    scen = (data.get("scenario") or {}).get("mode") == "new"  # a saved «what if» page must not pass for the real one
+    return name + ("-system" if view == "system" else "") + ("-scenario" if scen else "") + ".html"
 
 
 def nav_html(params, key, now, fname, error=None):
@@ -255,13 +268,18 @@ def nav_html(params, key, now, fname, error=None):
         f'<input type="hidden" name="{k}" value="{html.escape(v)}">' for k, v in var_params(var).items() if v)
     err = f'<span class="err">{html.escape(error)}</span>' if error else ""
     dl = q(cur, "/download")
+    on = cur.get("m") == "new"
+    tip = ("روشن: همهٔ عددهای صفحه فرضی است، گویی هر پاسخ با تازه‌ترین مدل همان خانواده که در آن لحظه آمده بود داده شده بود. با کلیک به گزارش واقعی برمی‌گردد."
+           if on else "با کلیک، همهٔ عددهای صفحه به حالت «اگر» می‌روند: گویی هر پاسخ با تازه‌ترین مدل همان خانواده که در آن لحظه آمده بود داده شده بود.")
+    scn = (f'<a class="tog scn{" on" if on else ""}" id="scnt" href="{html.escape(scenario_href(key, view))}" title="{html.escape(tip)}">'
+           f'{"☑" if on else "☐"} اگر مدل تازه به کار رفته بود</a>')
     save = (f'<a class="save" id="dl" href="{html.escape(dl)}" download="{html.escape(fname)}" '
             f'title="همین گزارش با همهٔ زبانه‌ها، بی‌این نوار، در یک فایل HTML مستقل">ذخیرهٔ HTML</a>')
     return (f'{NAV_CSS}<nav class="pick" aria-label="انتخاب بازه">'
             f'<form method="get" action="{path}"><span class="lab">بازهٔ گزارش</span><select name="type" onchange="this.form.submit()" aria-label="نوع بازه">{opts}</select>{dates}{hidden}</form>'
             f'<a href="{html.escape(prev_l)}">→ قبلی</a><a class="{"" if nxt_ok else "off"}" href="{html.escape(next_l)}">بعدی ←</a>'
             f'<a href="{html.escape(now_l)}">اکنون</a><span class="sp"></span>'
-            f'<a class="tog" href="{html.escape(toggle)}">{"گزارش کامل" if view == "system" else "خلاصهٔ سیستم (بی‌نام پروژه‌ها)"}</a>{save}{err}</nav>'
+            f'<a class="tog" href="{html.escape(toggle)}">{"گزارش کامل" if view == "system" else "خلاصهٔ سیستم (بی‌نام پروژه‌ها)"}</a>{scn}{save}{err}</nav>'
             + dl_message(fname))
 
 
@@ -455,6 +473,9 @@ def render(params, download=False):
     if not download and data.get("current_window"):
         data["current_window"] = dict(data["current_window"], href="/")
     out = report_render.render_html(data, None if download else FONT_URL)
+    # the «what if» switch beside the gap sentence and in the banner: a link here, nothing in a saved file
+    out = (re.sub(r'<a class="scn-go"[^>]*>.*?</a>', "", out, flags=re.S) if download
+           else out.replace('href="#scn"', f'href="{html.escape(scenario_href(key, view))}"'))
     if not download:
         out = out.replace('<div class="wrap">', '<div class="wrap">' + nav_html(params, key, now, fname, error), 1)
         auto = AUTO_JS.replace("@@MS@@", str(AUTO_MIN * 60000)) if is_running(key, now) else ""

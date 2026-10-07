@@ -176,25 +176,35 @@ def systems():
 
 
 def central_variant(params):
-    """(x, s): «all» when the left-out projects are counted in, and the one system the page is limited to (`?s=`, 2026-10-07);
-    None for the default page (every system, left-out projects left out)."""
+    """(x, s, m): «all» when the left-out projects are counted in, the one system the page is limited to (`?s=`, 2026-10-07),
+    and «new» for the «what if» view (`?m=new`, the same day); None for the default page (every system, left-out projects
+    left out, real models)."""
     x = "all" if params.get("x") == "all" else None
     sy = params.get("s")
     sy = sy if sy and sy in systems() else None
-    return (x, sy) if x or sy else None
+    m = "new" if params.get("m") == "new" else None
+    return (x, sy, m) if x or sy or m else None
+
+
+def vparts(var):
+    """A variant as (x, s, m); a key saved before the «what if» view (x, s) reads as m = None."""
+    v = tuple(var or ())
+    return v + (None,) * (3 - len(v))
 
 
 def var_params(var):
-    x, sy = var or (None, None)
-    return {"x": x, "s": sy}
+    x, sy, m = vparts(var)
+    return {"x": x, "s": sy, "m": m}
 
 
 def central_settings_for(var):
     """The left-out projects are hidden unless counted in; with one system chosen, every other system is hidden too. The
     limit, the official number, the estimate and the forecast stay the account's: the engine hides rows only from what a page
     shows."""
-    x, sy = var or (None, None)
+    x, sy, m = vparts(var)
     s = eng.load_settings()
+    if m == "new":
+        s["scenario"] = "new"
     hide = []
     for p in projects_all():
         base = p[:-len(MARK)] if p.endswith(MARK) else p
@@ -211,7 +221,7 @@ _page_data = rs.page_data
 def central_page_data(params, now):
     data, key, error = _page_data(params, now)
     sy = systems()
-    x, only = key[4] or (None, None)
+    x, only, _ = vparts(key[4])
     data["central"] = {"systems": sy, "excluded_counted": x == "all", "only": only}
     if isinstance(data.get("validity"), dict):
         data["validity"] = dict(data["validity"], systems_included=sy)
@@ -234,7 +244,7 @@ _nav_html = rs.nav_html
 def central_nav_html(params, key, now, fname, error=None):
     # no «خلاصهٔ سیستم» toggle: the central ledger has no project names to hide, and hiding systems would leave nothing
     out = re.sub(r'<a class="tog"[^>]*>.*?</a>', "", _nav_html(params, key, now, fname, error), count=1)
-    x, only = key[4] or (None, None)
+    x, only, _ = vparts(key[4])
     sy = systems()
     if len(sy) > 1:  # suggestion 5 (2026-10-07): one system's report; the select sits outside the form, so changing it keeps the period,
         # and the form carries `s` as a hidden input, so changing the type keeps the system
@@ -261,7 +271,7 @@ _file_name = rs.file_name
 
 
 def central_file_name(data, key, view):
-    only = (key[4] or (None, None))[1]
+    only = vparts(key[4])[1]
     name = _file_name(data, key, view)
     return name[:-5] + "-" + re.sub(r"[^A-Za-z0-9_-]", "_", only) + ".html" if only else name
 
@@ -272,7 +282,7 @@ _render = rs.render
 def central_render(params, download=False):
     params = {k: v for k, v in params.items() if k not in ("view", "k")}
     out, fname = _render(params, download)
-    only = (central_variant(params) or (None, None))[1]
+    only = vparts(central_variant(params))[1]
     if only:  # the heading says it too, so a saved or printed page cannot be taken for the whole account
         out = out.replace("</h1>", f' <span class="only">· فقط سیستم «{html.escape(only)}»</span></h1>', 1)
     parts = re.split(r"(<!--keep-->.*?<!--/keep-->)", out, flags=re.S)

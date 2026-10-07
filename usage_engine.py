@@ -158,6 +158,7 @@ class Pricer:
         self.seen = {}         # model -> first response in the ledger (local time)
         self.provisional = {}  # model seen in use but missing from prices.json -> the model whose prices it borrows
         self.learned = False
+        self._succ = {}        # model -> [(available from, candidate)], newest first: successor() is asked once per response
 
     def learn(self, conn):
         """Once per build (2026-10-07): when each model was first used, and a provisional price for a model that is in use but
@@ -187,6 +188,7 @@ class Pricer:
             self.models[n] = {"input": self.models[base]["input"], "output": self.models[base]["output"],
                               "cache_read": self.models[base]["cache_read"], "provisional": base}
             self.provisional[n] = base
+        self._succ.clear()
 
     def available(self, model):
         """When a model could first be used: `released` in prices.json, else its first response in the ledger."""
@@ -218,20 +220,36 @@ class Pricer:
         a response is old only if something newer existed when it was sent, with no grace period); without it, any model
         known or seen in use."""
         n = norm_model(model)
-        fam, ver = model_version(n)
-        cands, todo = set(), [n]
-        while todo:  # explicit superseded_by links, followed through
-            s_ = (self.models.get(todo.pop()) or {}).get("superseded_by")
-            if s_ in self.models and s_ not in cands and s_ != n:
-                cands.add(s_)
-                todo.append(s_)
-        if fam:
-            cands |= {k for k in self.models if model_version(k)[0] == fam and model_version(k)[1] > ver}
-        if ts is not None:
-            cands = {k for k in cands if self.available(k) is not None and self.available(k) <= ts}
-        if not cands:
-            return None
-        return max(cands, key=lambda k: (model_version(k)[1] or (0, 0), k in self.models and not self.models[k].get("provisional")))
+        c = self._succ.get(n)
+        if c is None:
+            fam, ver = model_version(n)
+            cands, todo = set(), [n]
+            while todo:  # explicit superseded_by links, followed through
+                s_ = (self.models.get(todo.pop()) or {}).get("superseded_by")
+                if s_ in self.models and s_ not in cands and s_ != n:
+                    cands.add(s_)
+                    todo.append(s_)
+            if fam:
+                cands |= {k for k in self.models if model_version(k)[0] == fam and model_version(k)[1] > ver}
+            order = sorted(cands, key=lambda k: (model_version(k)[1] or (0, 0), k in self.models and not self.models[k].get("provisional")),
+                           reverse=True)
+            c = self._succ[n] = [(self.available(k), k) for k in order]
+        for av, k in c:
+            if ts is None or (av is not None and av <= ts):
+                return k
+        return None
+
+
+def what_if(pricer, model, t, v, speed, c, scen):
+    """A record's model and cost, real and «what if» (2026-10-07, private/model-upgrade-scenario-design.md): `cs` is what the
+    response would have cost on the newest model of its family already out when it was sent, on the same tokens. `cost` and
+    `model` are what the page shows (the «what if» ones when `scen`); `cost0` is always the real cost, which calibrates, since
+    dollars per 1 % are a property of the limit, not of how it was used."""
+    nx = pricer.successor(model, t)
+    cs = pricer.cost(nx, *v, speed)[0] if nx else c
+    shown = nx if (scen and nx) else model
+    return {"model": norm_model(shown), "m0": norm_model(model), "mn": nx, "cost": cs if scen else c, "cost0": c, "cs": cs,
+            "tc": pricer.type_costs(shown, tuple(v), speed)}
 
 
 # ---------------------------------------------------------------- ledger
@@ -1028,6 +1046,7 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
     last = math.floor((min(end_at, now) - timedelta(seconds=1) - ws0) / timedelta(days=7))
     wins = [(ws0 + timedelta(days=7 * k), ws0 + timedelta(days=7 * (k + 1))) for k in range(last - count + 1, last + 1)]
     have_from = recs[0]["ts"] if recs else min(end_at, now)
+    scen = settings.get("scenario") == "new"
     older = []
     if wins[0][0] < have_from:
         for (ts, proj, model, speed, i, o, w5, w1, rd) in conn.execute(
@@ -1037,14 +1056,15 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
             if t < wins[0][0] or t >= have_from:
                 continue
             c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
-            older.append({"ts": t, "proj": proj, "model": norm_model(model), "v": [i, o, w5, w1, rd], "cost": c, "ok": ok})
+            older.append({"ts": t, "proj": proj, "v": [i, o, w5, w1, rd], "ok": ok,
+                          **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
         older.sort(key=lambda r: r["ts"])
     allr = older + [r for r in recs if r["ts"] <= now]
     events = load_limit_events(conn, wins[0][0], max(end_at, now) + timedelta(days=1))
     tss = [r["ts"] for r in allr]
     cum = [0.0]
     for r in allr:
-        cum.append(cum[-1] + r["cost"])
+        cum.append(cum[-1] + r["cost0"])
 
     def cost_range(x, y):
         return cum[bisect.bisect_left(tss, y)] - cum[bisect.bisect_left(tss, x)]
@@ -1058,15 +1078,89 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
         cal = calibrate(wa, wb, now, snaps, events, allr, cost_range)
         u = cal["usd_per_pct"]
         bp = collections.defaultdict(float)
+        lost = collections.defaultdict(float)  # what the old models cost beyond the newer ones (chart «مدل قدیمی در هفته‌های اخیر»)
         for r in rs:
-            bp[names.get(r["proj"], short(r["proj"]))] += r["cost"]
+            n = names.get(r["proj"], short(r["proj"]))
+            bp[n] += r["cost"]
+            if r["cost0"] > r["cs"]:
+                lost[n] += r["cost0"] - r["cs"]
         tot = sum(bp.values())
+        lt = sum(lost.values())
         out.append({"start": wa.strftime(FMT), "end": wb.strftime(FMT), "partial": wb > now, "usd_per_pct": round(u, 2) if u else None,
                     "calibration": None if not u else {"official": "measured"}.get(cal["source"], cal["source"]),
                     "cost_usd": round(tot, 2), "pct_points": round(tot / u, 2) if u else None,
                     "resets": len([x for x in cal["resets"] if x["resumed_at"] <= now]),
                     "by_project": {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None}
-                                   for k, v in sorted(bp.items(), key=lambda kv: -kv[1])}})
+                                   for k, v in sorted(bp.items(), key=lambda kv: -kv[1])},
+                    "lost_usd": round(lt, 2), "lost_pct_points": round(lt / u, 3) if u else None,
+                    "lost_by_project": {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None}
+                                        for k, v in sorted(lost.items(), key=lambda kv: -kv[1])}})
+    return out
+
+
+def scenario_rows(rows, names, wfun):
+    """Per project, real and «what if» usage in API-equivalent dollars and, when every row has a weight, in % of the weekly
+    limit; and which old model would have moved to which newer one."""
+    have_w = wfun is not None and all(wfun(r) is not None for r in rows)
+    by = collections.defaultdict(lambda: [0.0, 0.0, 0.0, 0.0])
+    pairs = collections.defaultdict(lambda: [0, 0.0, 0.0])
+    for r in rows:
+        w = wfun(r) if have_w else 0.0
+        b = by[names.get(r["proj"], short(r["proj"]))]
+        b[0] += r["cost0"]
+        b[1] += r["cs"]
+        b[2] += r["cost0"] * w
+        b[3] += r["cs"] * w
+        if r["mn"]:
+            z = pairs[(r["m0"], r["mn"])]
+            z[0] += 1
+            z[1] += r["cost0"] - r["cs"]
+            z[2] += (r["cost0"] - r["cs"]) * w
+    gap_usd = sum(b[0] - b[1] for b in by.values())
+    gap_pct = sum(b[2] - b[3] for b in by.values()) if have_w else None
+    projects = []
+    for n, b in sorted(by.items(), key=lambda kv: -(kv[1][0] - kv[1][1])):
+        g = (b[2] - b[3]) if have_w else (b[0] - b[1])
+        tot = gap_pct if have_w else gap_usd
+        projects.append({"name": n, "real_usd": round(b[0], 2), "new_usd": round(b[1], 2), "gap_usd": round(b[0] - b[1], 2),
+                         "real_pct": round(b[2], 2) if have_w else None, "new_pct": round(b[3], 2) if have_w else None,
+                         "gap_pct": round(b[2] - b[3], 2) if have_w else None, "share_of_gap": round(g / tot, 4) if tot and tot > 0 else 0})
+    return {"by_project": projects, "gap_usd": round(gap_usd, 2), "gap_shown_pct": round(gap_pct, 2) if gap_pct is not None else None,
+            "real_shown_pct": round(sum(b[2] for b in by.values()), 2) if have_w else None,
+            "new_shown_pct": round(sum(b[3] for b in by.values()), 2) if have_w else None,
+            "responses_moved": sum(z[0] for z in pairs.values()),
+            "pairs": [{"from": a, "to": b, "responses": z[0], "gap_usd": round(z[1], 2), "gap_pct": round(z[2], 2) if have_w else None}
+                      for (a, b), z in sorted(pairs.items(), key=lambda kv: -kv[1][1])]}
+
+
+def scenario_limit(rows, events, start, end, now, upp, cost_range0, burn_new, hours_left, real_hit100, new_hit100):
+    """When the weekly limit was reached (or is forecast to be), really and «what if». With a weekly-limit refusal in the
+    window, the real meter stood at 100 % at the first one; the «what if» meter is the real one less what the newer models
+    would have saved since the window began, so it reaches 100 % later, or not at all. Without one, both are forecasts."""
+    if not upp:
+        return None
+    upto = min(end, now + timedelta(microseconds=1))
+    hits = sorted(e["at"] for e in events if e["kind"] == "weekly" and start <= e["at"] < upto)
+    if not hits:
+        return {"real_at": real_hit100, "real_kind": "forecast" if real_hit100 else None,
+                "new_at": new_hit100, "new_kind": "forecast" if new_hit100 else None}
+    th = hits[0]
+    m0 = 100 - cost_range0(start, th) / upp
+    out = {"real_at": th.strftime(FMT), "real_kind": "hit", "new_at": None, "new_kind": None}
+    acc = 0.0
+    for r in rows:
+        if not start <= r["ts"] < upto:
+            continue
+        acc += r["cs"]
+        if m0 + acc / upp >= 100:
+            out.update(new_at=r["ts"].strftime(FMT), new_kind="hit")
+            return out
+    m_now = m0 + acc / upp
+    out["new_peak_pct"] = round(m_now, 1)
+    if burn_new and hours_left > 0:
+        h = (100 - m_now) / burn_new * 24
+        if h < hours_left:
+            out.update(new_at=(now + timedelta(hours=h)).strftime(FMT), new_kind="forecast")
     return out
 
 
@@ -1077,6 +1171,7 @@ def project_colors(conn, names):
 
 def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=None):
     pricer.learn(conn)
+    scen = settings.get("scenario") == "new"  # the «what if» view: every response on the newest model already out then
     start, end, source, label, rolled = compute_window(now, weeks_ago, live, settings)
     prev_start = start - timedelta(days=7)
     real_now = now
@@ -1104,9 +1199,9 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         if t < load_from or t > real_now:
             continue
         c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
-        recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "model": norm_model(model), "speed": speed,
-                     "v": [i, o, w5, w1, rd], "cost": c, "ok": ok, "web": (wsr, wfr),
-                     "tc": pricer.type_costs(model, (i, o, w5, w1, rd), speed), "src": src, "eff": eff, "th": th, "skill": skill})
+        recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "speed": speed, "v": [i, o, w5, w1, rd], "ok": ok,
+                     "web": (wsr, wfr), "src": src, "eff": eff, "th": th, "skill": skill,
+                     **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
     recs.sort(key=lambda r: r["ts"])
     hide = hidden_projects(settings)
     cur_all = [r for r in recs if start <= r["ts"] < end and r["ts"] <= now]
@@ -1117,30 +1212,50 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         if not r["ok"] and r["model"] != "<synthetic>":
             unknown[r["model"]] += 1
 
-    # cumulative cost for calibration lookups
+    # cumulative cost for calibration lookups: the real cost calibrates (and always does); the shown one draws the meter
     tss = [r["ts"] for r in recs]
-    cum = [0.0]
+    cum0, cumn = [0.0], [0.0]
     for r in recs:
-        cum.append(cum[-1] + r["cost"])
+        cum0.append(cum0[-1] + r["cost0"])
+        cumn.append(cumn[-1] + r["cs"])
 
-    def cost_range(a, b):
-        return cum[bisect.bisect_left(tss, b)] - cum[bisect.bisect_left(tss, a)]
+    def ranger(cm):
+        return lambda a, b: cm[bisect.bisect_left(tss, b)] - cm[bisect.bisect_left(tss, a)]
+    cost_range0, cost_range_new = ranger(cum0), ranger(cumn)
+    cost_range = cost_range_new if scen else cost_range0
 
     events = load_limit_events(conn, min(prev_start, load_from), max(end, real_now) + timedelta(days=1))
-    cal = calibrate(start, end, now, snaps, events, recs, cost_range)
+    cal = calibrate(start, end, now, snaps, events, recs, cost_range0)
     in_win, valid_in, chosen, fallback = cal["in_win"], cal["valid_in"], cal["chosen"], cal["fallback"]
-    usd_per_pct, spread, now_pct = cal["usd_per_pct"], cal["spread"], cal["now_pct"]
-
-    total_cost = sum(r["cost"] for r in cur)
-    last24 = sum(r["cost"] for r in cur_all if r["ts"] >= now - timedelta(hours=24))
-    burn = last24 / usd_per_pct if usd_per_pct else None
+    usd_per_pct, spread = cal["usd_per_pct"], cal["spread"]
     hours_left = max(0.0, (end - now).total_seconds() / 3600)
-    at_reset = now_pct + burn * hours_left / 24 if (burn is not None and now_pct is not None) else None
-    hit100 = None
-    if burn and now_pct is not None and now_pct < 100:
-        h = (100 - now_pct) / burn * 24
-        if h < hours_left:
-            hit100 = (now + timedelta(hours=h)).strftime("%Y-%m-%d %H:%M")
+    upto_ = min(end, now + timedelta(microseconds=1))
+    base = max([start] + [x["resumed_at"] for x in cal["resets"] if x["resumed_at"] <= now])
+
+    def saved(a):  # % points of the limit the newer models would not have used since `a`
+        return (cost_range0(a, upto_) - cost_range_new(a, upto_)) / usd_per_pct if usd_per_pct else 0.0
+
+    def outlook(nowp, key):
+        last24 = sum(r[key] for r in cur_all if r["ts"] >= now - timedelta(hours=24))
+        b_ = last24 / usd_per_pct if usd_per_pct else None
+        ar = nowp + b_ * hours_left / 24 if (b_ is not None and nowp is not None) else None
+        h100 = None
+        if b_ and nowp is not None and nowp < 100:
+            h = (100 - nowp) / b_ * 24
+            if h < hours_left:
+                h100 = (now + timedelta(hours=h)).strftime("%Y-%m-%d %H:%M")
+        return b_, ar, h100
+
+    # the meter really and «what if»: the same official number, less what the newer models would have saved since the
+    # last reset (the estimate) or since the window began (what the window consumed)
+    real = {"now": cal["now_pct"], "consumed": cal["consumed_pct"]}
+    real["burn"], real["at_reset"], real["hit100"] = outlook(real["now"], "cost0")
+    new = {"now": real["now"] - saved(base) if real["now"] is not None else None,
+           "consumed": real["consumed"] - saved(start) if real["consumed"] is not None else None}
+    new["burn"], new["at_reset"], new["hit100"] = outlook(new["now"], "cs")
+    shown = new if scen else real
+    now_pct, burn, at_reset, hit100, consumed = shown["now"], shown["burn"], shown["at_reset"], shown["hit100"], shown["consumed"]
+    total_cost = sum(r["cost"] for r in cur)
 
     latest = in_win[-1] if in_win else None
     official = {"percent": latest["percent"] if latest else None,
@@ -1266,7 +1381,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     old_models = old_model_rows(cur, names, pricer, settings, usd_per_pct, total_cost)
     segs, assumed = plan_segments(load_plan_history(conn), start, end, settings)
     sub_cost = subscription_cost(segs)
-    subscription = subscription_block(segs, assumed, sub_cost, cal["consumed_pct"], 100.0, total_cost, sum(pr.get("est_pct_points") or 0 for pr in projects))
+    subscription = subscription_block(segs, assumed, sub_cost, consumed, 100.0, total_cost, sum(pr.get("est_pct_points") or 0 for pr in projects))
     if subscription.get("per_pct_usd") is not None:
         for pr in projects:
             pr["real_cost_usd"] = round((pr["est_pct_points"] or 0) * subscription["per_pct_usd"], 2) if pr.get("est_pct_points") is not None else None
@@ -1338,7 +1453,26 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         old_models=old_models, span_label=f"{start:%Y-%m-%d %H:%M} to {min(end, now):%Y-%m-%d %H:%M}")
     data["calibration"]["resets"] = resets_public(cal["resets"])
     data["calibration"]["observations"] = cal["observations"]
-    data["estimate"]["window_consumed_pct"] = round(cal["consumed_pct"], 1) if cal["consumed_pct"] is not None else None
+    data["estimate"]["window_consumed_pct"] = round(consumed, 1) if consumed is not None else None
+    # the «what if» view (2026-10-07): both sides in every page, so the real one can say what the newer models would have saved
+    # and the «what if» one can show what was real behind it
+    rnd = lambda v, d=1: round(v, d) if v is not None else None
+    per_real = (subscription_block(segs, assumed, sub_cost, real["consumed"], 100.0, 0, 0) if scen else subscription).get("per_pct_usd")
+    sc = scenario_rows(cur, names, (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
+    gap = saved(start) if usd_per_pct else None
+    el_days = elapsed_h / 24
+    avg_real = (cost_range0(start, upto_) / usd_per_pct) / el_days if (usd_per_pct and el_days > 0) else None
+    sc.update({"mode": "new" if scen else None, "kind": "window",
+               "real": {k: rnd(real[k]) for k in ("now", "at_reset", "consumed", "burn")} | {"hit100": real["hit100"]},
+               "new": {k: rnd(new[k]) for k in ("now", "at_reset", "consumed", "burn")} | {"hit100": new["hit100"]},
+               "gap_pct_points": rnd(gap, 2), "gap_days_work": rnd(gap / avg_real, 2) if gap is not None and avg_real else None,
+               "gap_days_limit": rnd(gap * 7 / 100, 2), "burn_avg_real": rnd(avg_real),
+               "per_pct_usd": per_real, "gap_usd_subscription": rnd(gap * per_real, 2) if gap is not None and per_real is not None else None,
+               "limit": scenario_limit(cur_all, events, start, end, now, usd_per_pct, cost_range0, new["burn"], hours_left,
+                                       real["hit100"], new["hit100"])})
+    data["scenario"] = sc
+    if scen:
+        data["chart_line_real"] = meter_line(start, min(end, now), [d["to"] for d in days], cal["resets"], cost_range0, usd_per_pct)
     data["hidden"] = hidden_block(cur_all, hide, names, (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
     data["compare"] = compare_data(cur, start, end, now, names, lambda r: weight(r, usd_per_pct), prev, prev_start, start,
                                    (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
@@ -1567,6 +1701,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     """Usage over any [ps, pe): a billing month, a Jalali week or month, or a custom range. Each response is turned into % of the
     weekly limit with the rate of its own Claude window, so periods that cut across windows add up correctly."""
     pricer.learn(conn)
+    scen = settings.get("scenario") == "new"
     hist = load_plan_history(conn)
     upto = min(pe, now)
     names = project_names(conn)
@@ -1588,14 +1723,13 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         if t < lo or t > now:
             continue
         c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
-        recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "model": norm_model(model), "speed": speed,
-                     "v": [i, o, w5, w1, rd], "cost": c, "ok": ok, "tc": pricer.type_costs(model, (i, o, w5, w1, rd), speed),
-                     "src": src, "eff": eff, "th": th, "skill": skill})
+        recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "speed": speed, "v": [i, o, w5, w1, rd], "ok": ok,
+                     "src": src, "eff": eff, "th": th, "skill": skill, **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
     recs.sort(key=lambda r: r["ts"])
     tss = [r["ts"] for r in recs]
     cum = [0.0]
     for r in recs:
-        cum.append(cum[-1] + r["cost"])
+        cum.append(cum[-1] + r["cost0"])  # the real cost calibrates each window, in the «what if» view too
 
     def cost_range(a, b):
         return cum[bisect.bisect_left(tss, b)] - cum[bisect.bisect_left(tss, a)]
@@ -1718,8 +1852,15 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     segs, assumed = plan_segments(hist, ps, pe, settings)
     period_days = (pe - ps).total_seconds() / 86400
     capacity = period_days / 7 * 100
-    sub = subscription_block(segs, assumed, subscription_cost(segs, period_days if ptype == "billing" else None), total_pts, capacity,
-                             total_cost, total_pts or 0)
+    sub_cost = subscription_cost(segs, period_days if ptype == "billing" else None)
+    sub = subscription_block(segs, assumed, sub_cost, total_pts, capacity, total_cost, total_pts or 0)
+    sc = scenario_rows(cur, names, lambda r: r.get("w"))
+    per_real = (subscription_block(segs, assumed, sub_cost, sc["real_shown_pct"], capacity, 0, 0) if scen else sub).get("per_pct_usd")
+    gap = sc["gap_shown_pct"]
+    sc.update({"mode": "new" if scen else None, "kind": "period", "capacity_pct": round(capacity, 2), "gap_pct_points": gap,
+               "gap_share_of_capacity": round(gap / capacity, 4) if gap is not None and capacity else None,
+               "gap_days_limit": round(gap * 7 / 100, 2) if gap is not None else None, "per_pct_usd": per_real,
+               "gap_usd_subscription": round(gap * per_real, 2) if gap is not None and per_real is not None else None})
     if sub.get("per_pct_usd") is not None:
         for pr in projects:
             pr["real_cost_usd"] = round((pr["est_pct_points"] or 0) * sub["per_pct_usd"], 2)
@@ -1761,6 +1902,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         "unknown_models": dict(collections.Counter(r["model"] for r in cur if not r["ok"] and r["model"] != "<synthetic>")),
         "files": [], "technical": {},
         "hidden": hidden_block(cur_all, hide, names, lambda r: r.get("w")),
+        "scenario": sc,
     }
 
 
@@ -1866,6 +2008,9 @@ def system_view(public):
     v["project_colors"] = {}
     for w in v.get("trend_weeks") or []:
         w["by_project"] = {}
+        w["lost_by_project"] = {}
+    if v.get("scenario"):
+        v["scenario"]["by_project"] = []
     v["top_sessions"] = []
     for d in v.get("days") or []:
         d["by_project_cost_usd"] = {}

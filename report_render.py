@@ -825,7 +825,135 @@ def font_css(url=None):
 def render_html(D, font_url=None):
     """The report page, in topic tabs, the efficiency analysis included (2026-10-06). `font_url`: see font_css."""
     page = render_monthly_html(D) if D.get("kind") in ("monthly", "period") else _report_page(D)
-    return tabify(page, D).replace("</head>", font_css(font_url) + "</head>", 1)
+    scn = scenario_html(D)
+    if scn:  # placed right under the header; tabify keeps the banner above the tabs and moves the gap section to the summary
+        page = page.replace("</header>", "</header>" + scn, 1)
+    out = tabify(page, D).replace("</head>", (SCN_CSS if scn else "") + font_css(font_url) + "</head>", 1)
+    if (D.get("scenario") or {}).get("mode") == "new":
+        out = out.replace("<title>", "<title>فرضی · ", 1)
+    return out
+
+
+# ================================================================= the «what if» view (2026-10-07, private/model-upgrade-scenario-design.md)
+SCN_CSS = """<style>
+.scnb{position:relative;background:#fff4d6;color:#3d2b00;border:1px solid #f2b33d;border-inline-start:6px solid #e0a020;border-radius:12px;
+ padding:14px 18px;margin:0 0 18px;line-height:1.95}
+.scnb::before{content:"";position:fixed;top:0;left:0;right:0;height:5px;background:#f2b33d;z-index:40;pointer-events:none}
+.scnb h2{margin:0 0 6px;font-size:1.08rem;color:inherit}
+.scnb p,.scng p{margin:5px 0}
+.scnb .scna{font-size:.86rem;opacity:.88}
+.scnb bdi.lat,.scng bdi.lat{direction:ltr;unicode-bidi:isolate;white-space:nowrap}
+a.scn-go{display:inline-block;margin-top:8px;padding:6px 14px;border-radius:9px;background:#f2b33d;color:#2b1d00;font-weight:700;text-decoration:none}
+a.scn-go:hover{filter:brightness(1.06)}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .scnb{background:#3a2c0c;color:#f6e3b4;border-color:#8a6a1e;border-inline-start-color:#e0a020}}
+:root[data-theme="dark"] .scnb{background:#3a2c0c;color:#f6e3b4;border-color:#8a6a1e;border-inline-start-color:#e0a020}
+@media print{.scnb::before{display:none}a.scn-go{display:none}}
+</style>"""
+
+
+def _scn_lines(D):
+    """The «what if» figures as sentences (HTML): what would not have been used, by whom, and what it did to the limit."""
+    S = D.get("scenario") or {}
+    gap = S.get("gap_pct_points")
+    out = []
+    if S.get("kind") == "window":
+        past = bool((D.get("window_extra") or {}).get("is_past_window") or (D.get("window") or {}).get("weeks_ago"))
+        R, N = S.get("real") or {}, S.get("new") or {}
+        span = "این پنجره" if past else "این هفته تا اکنون"
+        if gap is None or R.get("now") is None:
+            out.append(f"در {span} {usd(S.get('gap_usd') or 0)} ارزش معادل API کمتر مصرف می‌شد.")
+        else:
+            reset = (R.get("consumed") or 0) - (R.get("now") or 0) > 0.5
+            if past or reset:
+                t = f"در {span} {fa(gap, 1)} واحد درصد از سقف کمتر مصرف می‌شد: کل مصرف پنجره {P(N['consumed'], 1)} به‌جای {P(R['consumed'], 1)} بود"
+                if reset and not past:
+                    t += f" و برآورد اکنون {P(N['now'], 1)} به‌جای {P(R['now'], 1)} است"
+            else:
+                t = f"در {span} {fa(gap, 1)} واحد درصد از سقف کمتر مصرف می‌شد: برآورد اکنون {P(N['now'], 1)} به‌جای {P(R['now'], 1)} است"
+                if N.get("at_reset") is not None and R.get("at_reset") is not None:
+                    t += f" و پیش‌بینی پایان هفته {P(N['at_reset'], 1)} به‌جای {P(R['at_reset'], 1)}"
+            t += "."
+            extra = []
+            if S.get("gap_days_work"):
+                extra.append(f"حدود {fa(S['gap_days_work'], 1)} روز کار با آهنگ میانگین {'این پنجره' if past else 'این هفته'}")
+            if S.get("gap_usd_subscription") is not None:
+                extra.append(f"{usd2(S['gap_usd_subscription'])} از هزینهٔ اشتراک")
+            if extra:
+                t += " این فاصله برابر " + " و ".join(extra) + " است."
+            out.append(t)
+    else:
+        if gap is None:
+            out.append(f"در این بازه {usd(S.get('gap_usd') or 0)} ارزش معادل API کمتر مصرف می‌شد.")
+        else:
+            t = (f"در این بازه {fa(gap, 1)} واحد درصد از سقف هفتگی کمتر مصرف می‌شد: {P(S['new_shown_pct'], 1)} به‌جای {P(S['real_shown_pct'], 1)}، "
+                 f"از ظرفیت {P(S['capacity_pct'], 0)} این بازه. این فاصله {share(S.get('gap_share_of_capacity') or 0)} از ظرفیت بازه و برابر حدود "
+                 f"{fa(S.get('gap_days_limit') or 0, 1)} روز از سقف هفتگی است")
+            if S.get("gap_usd_subscription") is not None:
+                t += f"، یا {usd2(S['gap_usd_subscription'])} از هزینهٔ اشتراک"
+            out.append(t + ".")
+    # who: each project's part of the gap
+    rows = [p for p in S.get("by_project") or [] if ((p.get("gap_pct") if gap is not None else p.get("gap_usd")) or 0) > 0.005]
+    if len(rows) == 1:
+        out.append(f'همهٔ این فاصله از پروژهٔ <bdi class="lat">{esc(rows[0]["name"])}</bdi> است.')
+    elif rows:
+        out.append("سهم پروژه‌ها از این فاصله: " + "، ".join(
+            f'<bdi class="lat">{esc(p["name"])}</bdi> {fa(p["gap_pct"], 1) + " واحد درصد" if gap is not None else usd(p["gap_usd"])} ({share(p["share_of_gap"])})'
+            for p in rows) + ".")
+    # the limit: when it was reached, and when it would have been
+    L = S.get("limit") or {}
+    if L.get("real_at"):
+        ra = T(L["real_at"])
+        na = T(L["new_at"]) if L.get("new_at") else None
+        later = f"{dur((na - ra).total_seconds() / 60)} دیرتر، " if na and na > ra else ""
+        if L.get("real_kind") == "hit":
+            t = f"سقف هفتگی که {jfull(ra)} ساعت {hm(ra)} پر شد"
+            if L.get("new_kind") == "hit":
+                t += f"، {later}{jfull(na)} ساعت {hm(na)} پر می‌شد."
+            elif L.get("new_kind") == "forecast":
+                t += f"، تا اکنون پر نمی‌شد؛ با آهنگ ۲۴ ساعت گذشته {jfull(na)} ساعت {hm(na)} پر می‌شد."
+            else:
+                past = S.get("kind") == "window" and bool((D.get("window_extra") or {}).get("is_past_window"))
+                t += (" تا پایان پنجره پر نمی‌شد و بازنشانی رایگان سقف هفتگی لازم نمی‌شد." if past
+                      else "، تا اکنون پر نمی‌شد و پیش‌بینی می‌شود تا بازنشانی هم پر نشود.")
+            out.append(t)
+        else:
+            t = f"پیش‌بینی می‌شود سقف هفتگی {jfull(ra)} ساعت {hm(ra)} پر شود؛ با مدل تازه "
+            t += f"{later}{jfull(na)} ساعت {hm(na)} پر می‌شد." if na else "تا بازنشانی پر نمی‌شد."
+            out.append(t)
+    return out
+
+
+def _scn_pairs(S):
+    return "، ".join(f'<bdi class="lat">{esc(x["from"])}</bdi> ← <bdi class="lat">{esc(x["to"])}</bdi>: {fa(x["responses"])} پاسخ'
+                     for x in S.get("pairs") or [])
+
+
+def scenario_html(D):
+    """In the «what if» view, the coloured banner that says the page is hypothetical, with the gap to the real one; in the real
+    view, a short section in the summary tab with the same gap and a link to the «what if» view, when there is a gap."""
+    S = D.get("scenario")
+    if not S:
+        return ""
+    served = D.get("served")
+    has_gap = (S.get("gap_pct_points") or 0) >= 0.05 if S.get("gap_pct_points") is not None else (S.get("gap_usd") or 0) >= 0.5
+    if S.get("mode") == "new":
+        body = "".join(f"<p>{x}</p>" for x in _scn_lines(D)) if has_gap else \
+            "<p>در این بازه هیچ پاسخی پس از آمدن مدل تازه‌تر همان خانواده با مدل قدیمی داده نشده است، پس این صفحه با گزارش واقعی یکی است.</p>"
+        pairs = _scn_pairs(S)
+        note = ("در این محاسبه فرض شده مدل تازه برای همان کار همان تعداد توکن مصرف می‌کرد و فقط قیمت هر توکن عوض می‌شد. "
+                "عدد رسمی Claude و ضریب تبدیل دلار به درصد همان عددهای واقعی است، چون ویژگی سقف‌اند، نه مصرف."
+                + (f" جابه‌جایی‌ها: {pairs}." if pairs else ""))
+        back = '<a class="scn-go" href="#scn">بازگشت به گزارش واقعی</a>' if served else ""
+        return (f'<div class="scnb" role="note"><h2>این گزارش فرضی است: اگر به‌جای مدل‌های قدیمی مدل تازه به کار رفته بود</h2>'
+                f'{body}<p class="scna">{note}</p>{back}</div>')
+    if not has_gap:
+        return ""
+    go = '<a class="scn-go" href="#scn">دیدن همهٔ گزارش در حالت «اگر»</a>' if served else ""
+    pairs = _scn_pairs(S)
+    lede = ("پاسخ‌هایی که پس از آمدن مدل تازه‌تر همان خانواده هنوز با مدل قدیمی داده شدند، اینجا با قیمت مدل تازه دوباره حساب شده‌اند"
+            + (f" ({pairs})" if pairs else "") + ". فرض این است که مدل تازه همان تعداد توکن مصرف می‌کرد.")
+    return (f'<section id="scngap" class="scng"><h2>اگر مدل تازه به کار رفته بود</h2><p class="lede">{lede}</p>'
+            + "".join(f"<p>{x}</p>" for x in _scn_lines(D)) + go + "</section>")
 
 
 def _report_page(D):
@@ -857,7 +985,12 @@ def _report_page(D):
     if D.get("chart_line") and rate:
         # the meter as the records see it, back to zero where it was reset mid-window
         line = [[ms(T(tm)), v] for tm, v in D["chart_line"]]
-    chart = {"rate": rate, "start": ms(ws), "end": ms(we), "now": ms(gen), "line": line, "nowEst": now_pct, "atReset": at_reset,
+    S_ = D.get("scenario") or {}
+    real_ = {}
+    if S_.get("mode") == "new" and D.get("chart_line_real") and rate:  # the «what if» view: the real meter stays visible, faint
+        real_ = {"lineReal": [[ms(T(tm)), v] for tm, v in D["chart_line_real"]], "nowReal": (S_.get("real") or {}).get("now"),
+                 "atResetReal": (S_.get("real") or {}).get("at_reset")}
+    chart = {**real_, "rate": rate, "start": ms(ws), "end": ms(we), "now": ms(gen), "line": line, "nowEst": now_pct, "atReset": at_reset,
              "hit": ms(hit) if hit and ST in ("critical",) else None, "hitLabel": hm(hit) if hit else "", "ticks": ticks,
              "days": day_json, "hours": hours_v, "hoursUsd": hours_usd,
              "proj": ([{"name": p["name"], "c": pc[p["name"]]} for p in projects] if not g["SYSV"] else [{"name": "کل سیستم", "c": "bar"}]),
@@ -1561,7 +1694,65 @@ def compare_html(D, pc, pct, ctx):
     out.append(_style_html(D, C, pc, pctc, F))
     out.append(_phours_html(D, C, pc, pctc, F, ctx["TZ"]))
     out.append(_mtime_html(D, C, pc, pctc, F))
+    out.append(_lost_html(D, pc, pct, ctx))
     return "".join(out)
+
+
+def _lost_html(D, pc, pct, ctx):
+    """«هزینهٔ ماندن روی مدل قدیمی در هفته‌های اخیر» (item 7 of private/model-upgrade-scenario-design.md, 2026-10-07; models tab,
+    both views): for each recent Claude window, how much of its limit went on responses sent with an old model while a newer
+    one of the same family was already out, beyond what the newer one would have cost, by project."""
+    W = D.get("trend_weeks") or []
+    if len(W) < 2 or not any((w.get("lost_usd") or 0) >= 0.01 for w in W):
+        return ""
+    wpct = pct and all(w.get("lost_pct_points") is not None for w in W)
+    tot = [((w.get("lost_pct_points") if wpct else w.get("lost_usd")) or 0) for w in W]
+    names = []
+    for w in W:
+        for n in w.get("lost_by_project") or {}:
+            if n not in names:
+                names.append(n)
+    slots = {n: _slot(n, pc, D) for n in names}
+    named = [n for n in names if slots[n] != "so"]
+    other = [n for n in names if slots[n] == "so"]
+    top = max(tot) or 1
+    step = _nice(top * 1.12)
+    ymax = math.ceil(top * 1.12 / step) * step
+    ps, pe = T(D["compare"]["start"]), ctx["pend"]
+    fmt = (lambda v: fa(v, 1) + " واحد درصد") if wpct else usd
+    cols = ""
+    for w, t in zip(W, tot):
+        wa, wb = T(w["start"]), T(w["end"])
+        bp = w.get("lost_by_project") or {}
+
+        def val(n):
+            x = bp.get(n) or {}
+            return (x.get("pct_points") if wpct else x.get("cost_usd")) or 0
+        segs = [(slots[n], val(n), n) for n in named if val(n) > 0]
+        ov = sum(val(n) for n in other)
+        if ov > 0:
+            segs.append(("so", ov, other[0] if len(other) == 1 else f"سایر ({fa(len(other))} پروژه)"))
+        span = f"{jdm(wa)} تا {jdm(wb - dt.timedelta(minutes=1))}"
+        seg_html = "".join(f'<i class="{c}" style="flex:{v:.4f} 1 0" data-tip="{esc(f"{n} · {span}: {fmt(v)}")}"></i>' for c, v, n in segs)
+        h = t / ymax * 100
+        cls = ("part " if w.get("partial") else "") + ("inr" if wa < pe and wb > ps else "")
+        lab = jdm(wa) + ("<br>تا اکنون" if w.get("partial") else "")
+        ttip = (f"{span}: {fmt(t)}" + (f"، {usd(w.get('lost_usd') or 0)} ارزش API" if wpct else "") + (" (تا اکنون)" if w.get("partial") else "")
+                if t > 0 else f"{span}: هیچ پاسخی با مدل قدیمی پس از آمدن مدل تازه‌تر")
+        val_txt = (fa(t, 1) if wpct else fa(t, 0)) if t > 0 else "۰"
+        cols += (f'<div class="wc {cls.strip()}" data-tip="{esc(ttip)}"><div class="ws" style="height:{h:.2f}%">{seg_html}</div>'
+                 f'<div class="wt" style="bottom:{h:.2f}%">{val_txt}</div><div class="wl">{lab}</div></div>')
+    lines = [("هر ستون یک پنجرهٔ هفتگی Claude است و بلندی‌اش نشان می‌دهد چند واحد درصد از سقف آن هفته" if wpct
+              else "هر ستون یک پنجرهٔ هفتگی Claude است و بلندی‌اش نشان می‌دهد چند دلار ارزش معادل API")
+             + " صرف ماندن روی مدل قدیمی شد: پاسخ‌هایی که پس از آمدن مدل تازه‌تر همان خانواده هنوز با مدل قدیمی داده شدند، منهای هزینهٔ همان پاسخ‌ها روی مدل تازه. "
+               "رنگ‌ها پروژه‌ها هستند و هر پنجره با ضریب تبدیل خودش سنجیده شده است."]
+    lines.append(f"جمع {fa(len(W))} پنجرهٔ اخیر {fmt(sum(tot))} است.")
+    nz = [i for i, t in enumerate(tot) if t > 0]
+    if nz and nz[-1] < len(W) - 1:
+        lines.append(f"از پنجرهٔ {jdm(T(W[nz[-1] + 1]['start']))} به بعد صفر است، یعنی دیگر پاسخی با مدل قدیمی داده نشده است.")
+    allp = [(slots[n], f'<bdi class="lat">{esc(n)}</bdi>') for n in named] + ([("so", "سایر پروژه‌ها" if len(other) > 1 else f'<bdi class="lat">{esc(other[0])}</bdi>')] if other else [])
+    return (f'<section id="mlost"><h2>هزینهٔ ماندن روی مدل قدیمی در هفته‌های اخیر</h2><p class="lede">{esc(" ".join(lines))}</p>'
+            f'{legend_html(allp)}<div class="wkc">{cols}</div></section>')
 
 
 def _fold(vals, pc, D):
@@ -2691,9 +2882,9 @@ def render_efficiency_html(D):
 
 # ================================================================= topic tabs (2026-10-06, private/report-pages-split-design.md)
 TABS = [
-    ("summary", "خلاصه", ["verdict", "callout", "sshare", "status", "pbox", "limits", "cost"]),
+    ("summary", "خلاصه", ["verdict", "callout", "scngap", "sshare", "status", "pbox", "limits", "cost"]),
     ("projects", "پروژه‌ها", ["pshare", "pcum", "projects", "pcompare", "ptrend", "pstyle", "phours"]),
-    ("models", "مدل‌ها", ["models", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
+    ("models", "مدل‌ها", ["models", "mlost", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
     ("sessions", "نشست‌ها و زیرعامل‌ها", ["sessions", "agents"]),
     ("context", "زمینه و حافظهٔ نهان", ["tokens", "context", "cache"]),
@@ -2702,7 +2893,7 @@ TABS = [
 ]
 TAB_TITLE = {k: t for k, t, _ in TABS}
 TAB_OF = {sid: k for k, _, ids in TABS for sid in ids}
-COMMON = ("header", "wbar", "cw", "script", "style")
+COMMON = ("header", "scn", "wbar", "cw", "script", "style")
 
 TAB_CSS = """<style>
 .tabbar{--tb-bg:#e3ebf6;--tb-ink:#1d4f91;--tb-hover:#d2dff0;--tb-on:#1d4f91;--tb-on-ink:#fff;
@@ -2794,6 +2985,8 @@ def _kid_key(tag, a):
         return tag
     if "wbar" in cls:
         return "wbar"
+    if "scnb" in cls:
+        return "scn"
     if "cw" in cls:
         return "cw"
     if "verdict" in cls:
@@ -2940,6 +3133,7 @@ svg .seg{stroke:var(--surface);stroke-width:2}
 svg .future{fill:none;stroke:var(--axis);stroke-dasharray:4 4}
 svg .hit{fill:transparent}
 svg .line.pre{stroke:var(--muted);stroke-dasharray:5 4}
+svg .ghost{stroke-opacity:.3}.legend i.ghost{opacity:.35}
 svg .preband{fill:var(--muted);opacity:.08}
 svg .rsl{stroke:var(--ink2);stroke-width:1.5;stroke-dasharray:3 3}
 svg .mkp{fill:var(--muted);stroke:var(--surface);stroke-width:2}
@@ -3090,7 +3284,7 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 <h2>وضعیت و پیش‌بینی</h2>
 <div class="tiles">@@TILES@@</div>
 <div class="chartbox" id="c-fc" role="img" aria-label="نمودار مصرف انباشتهٔ هفته و پیش‌بینی تا بازنشانی"></div>
-<div class="legend" id="lg-fc"><span><i></i>مصرف انباشته (ثبت‌های همین رایانه)</span><span id="lg-dash"><i class="dash crit"></i>پیش‌بینی با آهنگ ۲۴ ساعت گذشته</span><span><i class="crit"></i>سقف ۱۰۰٪</span><span id="lg-band"><b class="band"></b>پس از رسیدن به سقف تا بازنشانی</span><span id="lg-pre"><i class="dash pre"></i>پیش از بازنشانی رایگان؛ دیگر حساب نمی‌شود</span></div>
+<div class="legend" id="lg-fc"><span><i></i>مصرف انباشته (ثبت‌های همین رایانه)</span><span id="lg-dash"><i class="dash crit"></i>پیش‌بینی با آهنگ ۲۴ ساعت گذشته</span><span><i class="crit"></i>سقف ۱۰۰٪</span><span id="lg-band"><b class="band"></b>پس از رسیدن به سقف تا بازنشانی</span><span id="lg-pre"><i class="dash pre"></i>پیش از بازنشانی رایگان؛ دیگر حساب نمی‌شود</span><span id="lg-real"><i class="ghost"></i>مصرف و پیش‌بینی واقعی (کم‌رنگ)</span></div>
 <p class="note">@@CALIB@@</p>
 @@RESETNOTE@@
 </section>
@@ -3198,12 +3392,14 @@ function drawForecast(){
  var fcOn=D.state!=="past";
  if(D.state==="none"||!HAS){document.getElementById("c-fc").style.display="none";document.getElementById("lg-fc").style.display="none";return}
  document.getElementById("lg-band").style.display=(D.hit&&fcOn)?"":"none";document.getElementById("lg-dash").style.display=fcOn?"":"none";
- document.getElementById("lg-pre").style.display=D.resetAt?"":"none";
+ document.getElementById("lg-pre").style.display=D.resetAt?"":"none";document.getElementById("lg-real").style.display=D.lineReal?"":"none";
  var w=document.getElementById("c-fc").clientWidth||320,narrow=w<520,h=narrow?250:290;
  mount("c-fc",h,function(svg,w,h){
   if(D.state==="none"){return}
   var ml=narrow?34:40,mr=narrow?10:16,mt=14,mb=narrow?28:30;
-  var lastv=D.line[D.line.length-1][1];var top=fcOn?Math.max(D.atReset,D.nowEst,lastv):lastv;var ymax=Math.max(110,Math.ceil((top+4)/10)*10);
+  var lastv=D.line[D.line.length-1][1];var top=fcOn?Math.max(D.atReset,D.nowEst,lastv):lastv;
+  if(D.lineReal){top=Math.max(top,D.lineReal[D.lineReal.length-1][1],fcOn&&D.atResetReal!=null?D.atResetReal:0,fcOn&&D.nowReal!=null?D.nowReal:0)}
+  var ymax=Math.max(110,Math.ceil((top+4)/10)*10);
   var X=function(t){return ml+(t-D.start)/(D.end-D.start)*(w-ml-mr)},Y=function(v){return mt+(1-v/ymax)*(h-mt-mb)};
   [0,25,50,75].forEach(function(v){svg.appendChild(el("line",{x1:ml,x2:w-mr,y1:Y(v),y2:Y(v),class:v?"grid":"axis"}));
     svg.appendChild(el("text",{x:ml-6,y:Y(v)+4,"text-anchor":"end"},fa(v)))});
@@ -3219,6 +3415,9 @@ function drawForecast(){
    if(pre.length>1)svg.appendChild(el("path",{d:pth(pre),class:"line pre"}));
    svg.appendChild(el("line",{x1:rx,x2:rx,y1:mt,y2:h-mb,class:"rsl"}));
    svg.appendChild(el("text",{x:rx+5,y:mt+12,"text-anchor":"start",class:"t-ink"},"بازنشانی "+D.resetLabel))}
+  if(D.lineReal){svg.appendChild(el("path",{d:pth(D.lineReal),class:"line ghost"}));
+   if(fcOn&&D.nowReal!=null&&D.atResetReal!=null){var lr=D.lineReal[D.lineReal.length-1];
+    svg.appendChild(el("path",{d:"M"+X(lr[0]).toFixed(1)+" "+Y(lr[1]).toFixed(1)+"L"+X(D.now).toFixed(1)+" "+Y(D.nowReal).toFixed(1)+"L"+X(D.end).toFixed(1)+" "+Y(D.atResetReal).toFixed(1),class:"fc ghost"}))}}
   if(post.length>1)svg.appendChild(el("path",{d:pth(post),class:"line"}));
   var last=D.line[D.line.length-1];
   if(fcOn)svg.appendChild(el("path",{d:"M"+X(last[0]).toFixed(1)+" "+Y(last[1]).toFixed(1)+"L"+X(D.now).toFixed(1)+" "+Y(D.nowEst).toFixed(1)+"L"+X(D.end).toFixed(1)+" "+Y(D.atReset).toFixed(1),class:D.hit?"fc over":"fc"}));
