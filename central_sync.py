@@ -10,7 +10,9 @@ What leaves this computer: one row per API response (time, model, token counts, 
 (tool name, error flag, lines changed), subagent runs (type and requested model), compactions and API errors, refused
 requests, the official usage numbers and the plan. What never leaves it: project names, folder paths, session titles,
 subagent descriptions and tool error texts. Sessions and log files are sent as salted hashes, so the server can tell two
-sessions apart but cannot name them; the server labels every row with the system name its key belongs to.
+sessions apart but cannot name them; the server labels every row with the system name its key belongs to. The account each
+row was sent with goes as a hash without a salt (usage_engine.account_id), the same on every system, so the server can keep
+each account's limit apart (2026-10-07).
 
 A project left out (--exclude, for work that has nothing to do with what the central report is for) is still sent, as
 numbers like the rest, together with the hashed list of its sessions: the account's weekly limit counts it, so the server
@@ -44,13 +46,13 @@ RESEND_HOURS = 3  # rows this recent are sent again if they changed: a response 
 # Each table: the columns sent (local names; a function of the row for the anonymised ones), its time column, and how
 # rows are picked: "rowid" = new rows only (plus recent ones again when `recent`), "all" = the whole table every run.
 TABLES = {
-    "plan_history": {"cols": "observed_utc, account_uuid, tier, org_type, subscription_created_at", "mode": "all"},
-    "usage_snapshots": {"cols": "fetched_ms, fetched_utc, window_start, window_end, percent, claude_code_share, raw", "mode": "rowid"},
-    "limit_events": {"cols": "key, ts, kind, text, session", "mode": "rowid"},
+    "plan_history": {"cols": "observed_utc, account_uuid, tier, org_type, subscription_created_at, account", "mode": "all"},
+    "usage_snapshots": {"cols": "fetched_ms, fetched_utc, window_start, window_end, percent, claude_code_share, raw, account", "mode": "rowid"},
+    "limit_events": {"cols": "key, ts, kind, text, session, account", "mode": "rowid"},
     "agent_runs": {"cols": "source, session, agent_id, agent_type, requested_model, tool_use_id, shape, depth", "mode": "rowid"},
     "session_events": {"cols": "key, ts, session, is_subagent, kind, a, b, c, text", "mode": "rowid"},
     "responses": {"cols": "key, ts, session, is_subagent, model, speed, input, output, cache_write_5m, cache_write_1h, cache_read, "
-                          "web_search, web_fetch, source, effort, thinking, skill, agent", "mode": "rowid", "recent": "ts"},
+                          "web_search, web_fetch, source, effort, thinking, skill, agent, account", "mode": "rowid", "recent": "ts"},
     "tool_calls": {"cols": "id, ts, session, is_subagent, source, name, response_key, is_error, lines_add, lines_rm",
                    "mode": "rowid", "recent": "ts"},
 }
@@ -82,7 +84,7 @@ def shape_row(table, r, an):
     """One local row -> the row as sent, with every name and text that could identify a project removed or hashed."""
     r = list(r)
     if table == "plan_history":
-        r[1] = an.h(r[1])
+        r[1] = eng.user_id(r[1])  # unsalted, like the account: the same user on two systems is one user on the server
     elif table == "usage_snapshots":
         try:  # Claude's own usage cache: keep the numbers, drop the account id beside them
             raw = json.loads(r[6])
@@ -209,6 +211,12 @@ def sync(cfg, ledger, dry_run=False):
         conn.execute("DELETE FROM central_sent WHERE ts<?", (since,))
         an = Anon(cfg["salt"])
         sent = {}
+        if not dry_run and not conn.execute("SELECT 1 FROM meta WHERE key='central_accounts_v1'").fetchone():
+            # once (2026-10-07): every row again, now with its account; the server only adds the account to rows it has
+            for t in ("usage_snapshots", "limit_events", "responses"):
+                cursor_set(conn, t, 0)
+            conn.execute("DELETE FROM central_sent")
+            conn.execute("INSERT OR REPLACE INTO meta VALUES ('central_accounts_v1', ?)", (datetime.now().strftime(eng.FMT),))
         SENT_BYTES[0] = 0
         # first, so the rows sent below are filed under the right side; sent again only when it changes
         rows, nproj = excluded_sessions(conn, cfg, an)

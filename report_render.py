@@ -831,6 +831,10 @@ def render_html(D, font_url=None):
     out = tabify(page, D).replace("</head>", (SCN_CSS if scn else "") + font_css(font_url) + "</head>", 1)
     if (D.get("scenario") or {}).get("mode") == "new":
         out = out.replace("<title>", "<title>فرضی · ", 1)
+    acc = D.get("account") or {}
+    if (acc.get("count") or 0) > 1 and acc.get("name"):
+        # several accounts (2026-10-07): each has its own limit, so the heading says whose page this is, in a saved file too
+        out = out.replace("</h1>", f' <span class="acct">· {esc(acc["name"])}</span></h1>', 1).replace("</title>", f" · {esc(acc['name'])}</title>", 1)
     return out
 
 

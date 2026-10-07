@@ -8,6 +8,7 @@ import bisect
 import collections
 import csv
 import functools
+import hashlib
 import json
 import math
 import os
@@ -24,10 +25,12 @@ CONFIG = os.path.join(HOME, ".claude.json")
 LEDGER = os.path.join(ROOT, "data", "usage-ledger.sqlite")
 # The version of the central sync (central_sync.py), sent with every push so the central server can show which systems run an
 # older copy; raise it whenever the sync changes in a way a system should pick up.
-SYNC_VERSION = "2026-10-07"
+SYNC_VERSION = "2026-10-07b"
 PRICES_FILE = os.path.join(ROOT, "prices.json")
 SETTINGS_FILE = os.path.join(ROOT, "report-settings.json")
 RUNLOG = os.path.join(ROOT, "data", "run-log.txt")
+# names given to accounts (account_names); the central server keeps its own beside its ledger. Never in git.
+ACCOUNT_NAMES_FILE = os.path.join(ROOT, "data", "account-names.json")
 
 DEFAULT_SETTINGS = {
     "alerts_enabled": True,
@@ -75,10 +78,13 @@ CREATE TABLE IF NOT EXISTS session_events (key TEXT PRIMARY KEY, ts TEXT NOT NUL
   kind TEXT, a INTEGER, b INTEGER, c INTEGER, text TEXT);
 CREATE INDEX IF NOT EXISTS session_events_ts ON session_events(ts);
 CREATE TABLE IF NOT EXISTS project_paths (project TEXT PRIMARY KEY, cwd TEXT);
+CREATE TABLE IF NOT EXISTS session_accounts (session TEXT, ts TEXT, account TEXT, PRIMARY KEY (session, ts));
 """
 # columns added to responses on 2026-10-06 (efficiency analysis); older ledgers get them with ALTER TABLE
 RESPONSE_EXTRA = [("effort", "TEXT"), ("thinking", "INTEGER"), ("skill", "TEXT"), ("agent", "TEXT")]
 TOKEN_TYPES = ["input", "output", "cache_write_5m", "cache_write_1h", "cache_read"]
+# tables whose rows say which account they belong to (2026-10-07, private/account-identity-design.md): column `account`
+ACCOUNT_TABLES = ("responses", "limit_events", "usage_snapshots", "plan_history")
 
 
 # ---------------------------------------------------------------- helpers
@@ -262,7 +268,26 @@ def open_ledger(path=LEDGER):
     for col, typ in RESPONSE_EXTRA:
         if col not in have:
             conn.execute(f"ALTER TABLE responses ADD COLUMN {col} {typ}")
+    for t in ACCOUNT_TABLES:
+        if "account" not in {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}:
+            try:
+                conn.execute(f"ALTER TABLE {t} ADD COLUMN account TEXT")
+            except sqlite3.OperationalError:
+                pass  # another connection added it a moment ago
+    conn.execute("CREATE INDEX IF NOT EXISTS responses_account ON responses(account, ts)")
     return conn
+
+
+def account_id(org_uuid):
+    """The id a row's account goes by: Claude's organisation id (the subscription and its limits belong to it), hashed
+    without a salt, so one account has the same id on every system and the central server can tell accounts apart without
+    ever seeing the id itself (a random 122-bit uuid: the hash cannot be turned back into it)."""
+    return hashlib.sha256(("claude-org:" + org_uuid).encode("utf-8")).hexdigest()[:16] if org_uuid else None
+
+
+def user_id(account_uuid):
+    """The same for the user account id kept in plan_history (sent to the central server in place of the id)."""
+    return hashlib.sha256(("claude-account:" + account_uuid).encode("utf-8")).hexdigest()[:16] if account_uuid else None
 
 
 def classify(rel):
@@ -327,10 +352,10 @@ def limit_event(o, rel_path, off, slug, sess):
     return (o.get("uuid") or f"{rel_path}@{off}", ts, limit_kind(text), text, slug, sess)
 
 
-EVENT_INSERT = "INSERT OR IGNORE INTO limit_events VALUES (?,?,?,?,?,?)"
+EVENT_INSERT = "INSERT OR IGNORE INTO limit_events (key, ts, kind, text, project, session) VALUES (?,?,?,?,?,?)"
 
 
-DETAIL_MARKS = (b'"usage"', b'"rate_limit"', b'"tool_result"', b'"compact_boundary"', b'"api_error"')
+DETAIL_MARKS = (b'"usage"', b'"rate_limit"', b'"tool_result"', b'"compact_boundary"', b'"api_error"', b'"credential_org"')
 
 
 def block_text(c):
@@ -430,6 +455,11 @@ def parse_chunk(data, base_offset, rel_path, slug, sess, sub, events=None, ext=N
         if ext is not None:
             if ext.get("min_ts") is None or ts < ext["min_ts"]:
                 ext["min_ts"] = ts
+            att = o.get("attachment") if o.get("type") == "attachment" else None
+            if isinstance(att, dict) and att.get("type") == "credential_org" and isinstance(att.get("organizationUuid"), str):
+                # Claude Code names the account a session works with at its start (since 2026-09-29)
+                ext.setdefault("orgs", []).append((sess, ts, account_id(att["organizationUuid"])))
+                continue
             k_ = (f"{m['id']}|{o.get('requestId') or ''}" if isinstance(m, dict) and m.get("id") else None)
             parse_details(o, ts, rel_path, slug, sess, sub, k_ if isinstance(us, dict) else None, ext)
         if not isinstance(us, dict):
@@ -449,14 +479,14 @@ def parse_chunk(data, base_offset, rel_path, slug, sess, sub, events=None, ext=N
                      o.get("effort") if isinstance(o.get("effort"), str) else None,
                      int(otd.get("thinking_tokens") or 0) if isinstance(otd, dict) else 0,
                      o.get("attributionSkill") if isinstance(o.get("attributionSkill"), str) else None,
-                     o.get("attributionAgent") if isinstance(o.get("attributionAgent"), str) else None))
+                     o.get("attributionAgent") if isinstance(o.get("attributionAgent"), str) else None, None))
     return rows, titles, nlines
 
 
 UPSERT = """
 INSERT INTO responses (key, ts, project, session, is_subagent, model, speed, input, output, cache_write_5m,
-  cache_write_1h, cache_read, web_search, web_fetch, source, effort, thinking, skill, agent)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  cache_write_1h, cache_read, web_search, web_fetch, source, effort, thinking, skill, agent, account)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(key) DO UPDATE SET
   ts=min(ts, excluded.ts),
   input=max(input, excluded.input), output=max(output, excluded.output),
@@ -465,13 +495,14 @@ ON CONFLICT(key) DO UPDATE SET
   web_fetch=max(web_fetch, excluded.web_fetch),
   model=COALESCE(model, excluded.model), speed=COALESCE(speed, excluded.speed),
   effort=COALESCE(effort, excluded.effort), thinking=max(COALESCE(thinking, 0), COALESCE(excluded.thinking, 0)),
-  skill=COALESCE(skill, excluded.skill), agent=COALESCE(agent, excluded.agent)
+  skill=COALESCE(skill, excluded.skill), agent=COALESCE(agent, excluded.agent), account=COALESCE(excluded.account, account)
 WHERE excluded.ts < ts OR excluded.input > input OR excluded.output > output
   OR excluded.cache_write_5m > cache_write_5m OR excluded.cache_write_1h > cache_write_1h
   OR excluded.cache_read > cache_read OR excluded.web_search > web_search OR excluded.web_fetch > web_fetch
   OR (model IS NULL AND excluded.model IS NOT NULL) OR (speed IS NULL AND excluded.speed IS NOT NULL)
   OR (effort IS NULL AND excluded.effort IS NOT NULL) OR thinking IS NULL OR excluded.thinking > thinking
   OR (skill IS NULL AND excluded.skill IS NOT NULL) OR (agent IS NULL AND excluded.agent IS NOT NULL)
+  OR (excluded.account IS NOT NULL AND excluded.account IS NOT account)
 """
 TOOL_USE = """
 INSERT INTO tool_calls (id, ts, project, session, is_subagent, source, name, response_key) VALUES (?,?,?,?,?,?,?,?)
@@ -511,6 +542,9 @@ def ingest(conn, stats):
         conn.execute("UPDATE files SET offset=0, size=-1")
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('efficiency_v1', ?)", (datetime.now().strftime(FMT),))
         stats["efficiency_backfill"] = True
+    if not conn.execute("SELECT 1 FROM meta WHERE key='accounts_v1'").fetchone():
+        stats["account_lines_backfilled"] = backfill_accounts(conn)
+    new_orgs = set()
     known = {r[0]: r for r in conn.execute("SELECT path,size,mtime,offset FROM files")}
     have_path = {p for (p,) in conn.execute("SELECT project FROM project_paths")}
     files = scan_files()
@@ -567,6 +601,11 @@ def ingest(conn, stats):
             conn.executemany(TOOL_RESULT, ext["results"])
         if ext["sev"]:
             conn.executemany(SESSION_EVENT, ext["sev"])
+        if ext.get("orgs"):
+            c0 = conn.total_changes
+            conn.executemany("INSERT OR IGNORE INTO session_accounts VALUES (?,?,?)", ext["orgs"])
+            if conn.total_changes != c0:
+                new_orgs.update(x[0] for x in ext["orgs"])
         if ext["cwd"]:
             conn.execute("INSERT OR REPLACE INTO project_paths VALUES (?,?)", (slug, ext["cwd"]))
             have_path.add(slug)
@@ -579,7 +618,87 @@ def ingest(conn, stats):
         conn.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?)", (rel, st.st_size, st.st_mtime, off + end + 1))
     n1 = conn.execute("SELECT count(*) FROM responses").fetchone()[0]
     stats["responses_added"] = n1 - n0
+    assign_accounts(conn, new_orgs)
     return stats
+
+
+def backfill_accounts(conn):
+    """Once per ledger (2026-10-07): the account lines of every log file still on disk, which were not kept before."""
+    n = 0
+    for relparts, e in scan_files():
+        cls = classify(relparts)
+        if cls is None:
+            continue
+        _, sess, _ = cls
+        try:
+            with open(e.path, "rb") as f:
+                buf = f.read()
+        except OSError:
+            continue
+        if b'"credential_org"' not in buf:
+            continue
+        for line in buf.split(b"\n"):
+            if b'"credential_org"' not in line:
+                continue
+            try:
+                o = json.loads(line)
+                att = o.get("attachment") or {}
+                if att.get("type") == "credential_org" and att.get("organizationUuid") and o.get("timestamp"):
+                    conn.execute("INSERT OR IGNORE INTO session_accounts VALUES (?,?,?)",
+                                 (sess, utc_str(o["timestamp"]), account_id(att["organizationUuid"])))
+                    n += 1
+            except Exception:
+                continue
+    conn.execute("INSERT OR REPLACE INTO meta VALUES ('accounts_v1', ?)", (datetime.now().strftime(FMT),))
+    return n
+
+
+def assign_accounts(conn, sessions=()):
+    """Give every row without an account the one it was sent with: the session's own account line at or before it, else
+    the session's first one, else the account the system was signed in to then (plan_history), else the first one known.
+    `sessions` got a new account line in this run: their rows are assigned again (an account can change mid-session)."""
+    acc = read_account()
+    if acc and acc.get("account_uuid") and acc.get("org_uuid"):
+        # plan rows recorded before 2026-10-07 have the user id only; the one signed in now has this organisation
+        conn.execute("UPDATE plan_history SET account=? WHERE account IS NULL AND account_uuid=?",
+                     (account_id(acc["org_uuid"]), acc["account_uuid"]))
+    for fm, raw in conn.execute("SELECT fetched_ms, raw FROM usage_snapshots WHERE account IS NULL").fetchall():
+        try:
+            au = json.loads(raw).get("accountUuid")
+        except Exception:
+            au = None
+        a = snapshot_account(conn, au)
+        if a:
+            conn.execute("UPDATE usage_snapshots SET account=? WHERE fetched_ms=?", (a, fm))
+    sessions = sorted(sessions)
+    for t in ("responses", "limit_events"):
+        for i in range(0, len(sessions), 500):
+            ch = sessions[i:i + 500]
+            conn.execute(f"UPDATE {t} SET account=NULL WHERE session IN ({','.join('?' * len(ch))})", ch)
+    first_plan = conn.execute("SELECT account FROM plan_history WHERE account IS NOT NULL ORDER BY observed_utc LIMIT 1").fetchone()
+    first_sess = conn.execute("SELECT account FROM session_accounts ORDER BY ts LIMIT 1").fetchone()
+    last = (first_plan or first_sess or [None])[0]
+    if last is None:
+        return  # nothing says which account this system works with: leave the rows as they are
+    for t in ("responses", "limit_events"):
+        conn.execute(f"""UPDATE {t} SET account = COALESCE(
+            (SELECT s.account FROM session_accounts s WHERE s.session={t}.session AND s.ts<={t}.ts ORDER BY s.ts DESC LIMIT 1),
+            (SELECT s.account FROM session_accounts s WHERE s.session={t}.session ORDER BY s.ts LIMIT 1),
+            (SELECT p.account FROM plan_history p WHERE p.account IS NOT NULL AND p.observed_utc<={t}.ts ORDER BY p.observed_utc DESC LIMIT 1),
+            ?) WHERE account IS NULL""", (last,))
+
+
+def snapshot_account(conn, account_uuid):
+    """The account (hashed organisation) of an official number, from the user id stored with it: the one signed in now,
+    or the plan rows of that user."""
+    acc = read_account()
+    if acc and acc.get("org_uuid") and (not account_uuid or acc.get("account_uuid") == account_uuid):
+        return account_id(acc["org_uuid"])
+    if not account_uuid:
+        return None
+    r = conn.execute("SELECT account FROM plan_history WHERE account_uuid=? AND account IS NOT NULL ORDER BY observed_utc DESC LIMIT 1",
+                     (account_uuid,)).fetchone()
+    return r[0] if r else None
 
 
 def backfill_limit_events(conn):
@@ -625,24 +744,29 @@ def read_account():
     if not isinstance(a, dict):
         return None
     return {"account_uuid": a.get("accountUuid"), "tier": a.get("organizationRateLimitTier") or a.get("userRateLimitTier"),
-            "org_type": a.get("organizationType"), "subscription_created_at": a.get("subscriptionCreatedAt")}
+            "org_type": a.get("organizationType"), "subscription_created_at": a.get("subscriptionCreatedAt"),
+            "org_uuid": a.get("organizationUuid")}
 
 
 def record_account(conn, acc):
     """One plan_history row each time the account, plan or subscription date differs from the last row."""
     if not acc:
         return
-    cur = (acc["account_uuid"], acc["tier"], acc["org_type"], acc["subscription_created_at"])
-    last = conn.execute("SELECT account_uuid,tier,org_type,subscription_created_at FROM plan_history "
+    cur = (acc["account_uuid"], acc["tier"], acc["org_type"], acc["subscription_created_at"], account_id(acc.get("org_uuid")))
+    last = conn.execute("SELECT account_uuid,tier,org_type,subscription_created_at,account FROM plan_history "
                         "ORDER BY observed_utc DESC LIMIT 1").fetchone()
     if last != cur:
-        conn.execute("INSERT OR REPLACE INTO plan_history VALUES (?,?,?,?,?)",
+        conn.execute("INSERT OR REPLACE INTO plan_history (observed_utc, account_uuid, tier, org_type, subscription_created_at, account) "
+                     "VALUES (?,?,?,?,?,?)",
                      (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), *cur))
 
 
-def load_plan_history(conn):
-    return [{"at": local(r[0]), "account": r[1], "tier": r[2], "org_type": r[3], "sub_created": r[4]}
-            for r in conn.execute("SELECT observed_utc,account_uuid,tier,org_type,subscription_created_at FROM plan_history ORDER BY observed_utc")]
+def load_plan_history(conn, af=None):
+    """The plan rows, of one account when `af` (AccountScope) has chosen one; a row without an account counts as the
+    default account's (a system whose sync tool predates accounts)."""
+    return [{"at": local(r[0]), "account": r[1], "tier": r[2], "org_type": r[3], "sub_created": r[4], "acct": r[5]}
+            for r in conn.execute("SELECT observed_utc,account_uuid,tier,org_type,subscription_created_at,account FROM plan_history "
+                                  "ORDER BY observed_utc") if af is None or af.ok(r[5])]
 
 
 def plan_info(h, settings):
@@ -708,21 +832,144 @@ def read_live_snapshot():
 
 
 def record_snapshot(conn, s):
-    conn.execute("INSERT OR IGNORE INTO usage_snapshots VALUES (?,?,?,?,?,?,?)",
+    conn.execute("INSERT OR IGNORE INTO usage_snapshots (fetched_ms, fetched_utc, window_start, window_end, percent, claude_code_share, raw, "
+                 "account) VALUES (?,?,?,?,?,?,?,?)",
                  (s["fetched_ms"], datetime.fromtimestamp(s["fetched_ms"] / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-                  s["window_start"], s["window_end"], s["percent"], s["share"], json.dumps(s["raw"], ensure_ascii=False)))
+                  s["window_start"], s["window_end"], s["percent"], s["share"], json.dumps(s["raw"], ensure_ascii=False),
+                  snapshot_account(conn, (s.get("raw") or {}).get("accountUuid"))))
 
 
-def load_snapshots(conn):
+def snap_dict(fm, ws, we, pct, share, raw, acct):
+    try:
+        raw = json.loads(raw or "{}")
+        rows = raw["utilization"]["seven_day_breakdown"].get("rows") or []
+    except Exception:
+        raw, rows = {}, []
+    return {"fetched_ms": fm, "window_start": ws, "window_end": we, "percent": pct, "share": share, "raw": raw, "rows": rows, "account": acct}
+
+
+def load_snapshots(conn, af=None):
+    return [{k: v for k, v in snap_dict(*r).items() if k != "raw"} for r in conn.execute(
+            "SELECT fetched_ms, window_start, window_end, percent, claude_code_share, raw, account FROM usage_snapshots ORDER BY fetched_ms")
+            if af is None or af.ok(r[6])]
+
+
+# ---------------------------------------------------------------- accounts (2026-10-07)
+class AccountScope:
+    """Which account a page is for. Each account has its own weekly window, official number, calibration, forecast and
+    billing month, so a page shows one account: `sel`, or everything when the ledger knows at most one account (sel None).
+    A row without an account (sent by a sync tool older than accounts) counts as the default account's."""
+
+    def __init__(self, ids, default, sel):
+        self.ids, self.default, self.sel = ids, default, sel
+
+    def ok(self, a):
+        return self.sel is None or (a or self.default) == self.sel
+
+    @property
+    def id(self):
+        return self.sel or self.default
+
+
+def account_ids(conn):
+    """Every account in the ledger, in the order of its first response."""
+    return [a for a, _ in conn.execute("SELECT account, MIN(ts) m FROM responses WHERE account IS NOT NULL GROUP BY account ORDER BY m")]
+
+
+def default_account(conn, ids, now=None):
+    """The account a page shows when none is chosen: the one with the most responses in the last 7 days, else the last used."""
+    if len(ids) <= 1:
+        return ids[0] if ids else None
+    since = to_utc_str((now or datetime.now()) - timedelta(days=7))
+    rows = conn.execute("SELECT account, COUNT(*) FROM responses WHERE ts>=? AND account IS NOT NULL GROUP BY account", (since,)).fetchall()
+    if rows:
+        return max(rows, key=lambda r: (r[1], -ids.index(r[0]) if r[0] in ids else -len(ids)))[0]
+    r = conn.execute("SELECT account FROM responses WHERE account IS NOT NULL ORDER BY ts DESC LIMIT 1").fetchone()
+    return r[0] if r else ids[0]
+
+
+def account_scope(conn, settings, now=None):
+    """settings["account"]: the account chosen (the viewers' «حساب» picker), settings["default_account"]: the default the
+    viewer already worked out (so a build and the picker agree on it)."""
+    ids = account_ids(conn)
+    default = settings.get("default_account") if settings.get("default_account") in ids else default_account(conn, ids, now)
+    sel = None
+    if len(ids) > 1:
+        sel = settings.get("account") if settings.get("account") in ids else default
+    return AccountScope(ids, default, sel)
+
+
+def live_for(conn, live, af):
+    """The official number a page of one account starts from: the live one when it is that account's, else the newest one
+    stored for that account (None when it has none: the window then comes from the fallback reset day)."""
+    if af is None or af.sel is None:
+        return live
+    if live:
+        a = live.get("account")
+        if a is None and live.get("fetched_ms") is not None:
+            r = conn.execute("SELECT account FROM usage_snapshots WHERE fetched_ms=?", (live["fetched_ms"],)).fetchone()
+            a = r[0] if r else None
+        if (a or af.default) == af.sel:
+            return live
+    r = conn.execute("SELECT fetched_ms, window_start, window_end, percent, claude_code_share, raw, account FROM usage_snapshots "
+                     "WHERE account=? OR (? AND account IS NULL) ORDER BY fetched_ms DESC LIMIT 1", (af.sel, af.sel == af.default)).fetchone()
+    return snap_dict(*r) if r else None
+
+
+def fa_digits(x):
+    return str(x).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
+def account_names(conn, ids=None):
+    """{account id: name}: the name given with `--name-account` (ACCOUNT_NAMES_FILE), else «حساب n» in order of first use."""
+    ids = account_ids(conn) if ids is None else ids
+    own = load_json(ACCOUNT_NAMES_FILE, {}) or {}
+    return {a: str(own.get(a) or "").strip() or f"حساب {fa_digits(i + 1)}" for i, a in enumerate(ids)}
+
+
+def save_account_name(conn, prefix, name):
+    """Name an account (an id or its first characters); an empty name gives it back its automatic one. Returns its id."""
+    ids = account_ids(conn)
+    hit = [a for a in ids if a.startswith(prefix.strip().lower())]
+    if len(hit) != 1:
+        raise ValueError(f"{len(hit)} accounts start with {prefix!r}; ids: {', '.join(ids)}")
+    own = load_json(ACCOUNT_NAMES_FILE, {}) or {}
+    if name.strip():
+        own[hit[0]] = name.strip()
+    else:
+        own.pop(hit[0], None)
+    os.makedirs(os.path.dirname(ACCOUNT_NAMES_FILE) or ".", exist_ok=True)
+    with open(ACCOUNT_NAMES_FILE, "w", encoding="utf-8") as f:
+        json.dump(own, f, ensure_ascii=False, indent=1)
+    return hit[0]
+
+
+def accounts_overview(conn, settings, now=None):
+    """Every account with its name, plan and subscription date, as the pickers and the CLI list them."""
+    ids = account_ids(conn)
+    default = default_account(conn, ids, now)
+    names = account_names(conn, ids)
     out = []
-    for fm, ws, we, pct, share, raw in conn.execute(
-            "SELECT fetched_ms, window_start, window_end, percent, claude_code_share, raw FROM usage_snapshots ORDER BY fetched_ms"):
-        try:
-            rows = json.loads(raw)["utilization"]["seven_day_breakdown"].get("rows") or []
-        except Exception:
-            rows = []
-        out.append({"fetched_ms": fm, "window_start": ws, "window_end": we, "percent": pct, "share": share, "rows": rows})
-    return out
+    for a in ids:
+        h = conn.execute("SELECT tier, org_type, subscription_created_at FROM plan_history WHERE account=? ORDER BY observed_utc DESC LIMIT 1",
+                         (a,)).fetchone()
+        p = plan_info({"tier": h[0], "org_type": h[1]}, settings) if h else None
+        first, last, n = conn.execute("SELECT MIN(ts), MAX(ts), COUNT(*) FROM responses WHERE account=?", (a,)).fetchone()
+        out.append({"id": a, "name": names[a], "plan": (p or {}).get("name") or (h[0] if h else None),
+                    "sub_created": h[2] if h else None, "default": a == default, "responses": n, "first": first, "last": last})
+    return {"ids": ids, "default": default, "accounts": out}
+
+
+def account_block(conn, af, settings):
+    """data["account"]: the account a page is for, when the ledger knows more than one (the heading names it)."""
+    if not af.ids:
+        return None
+    names = account_names(conn, af.ids)
+    h = conn.execute("SELECT tier, org_type, subscription_created_at FROM plan_history WHERE account=? ORDER BY observed_utc DESC LIMIT 1",
+                     (af.id,)).fetchone()
+    p = plan_info({"tier": h[0], "org_type": h[1]}, settings) if h else None
+    return {"id": af.id, "name": names.get(af.id), "plan": (p or {}).get("name") or (h[0] if h else None),
+            "sub_created": h[2] if h else None, "count": len(af.ids), "default": af.id == af.default}
 
 
 # ---------------------------------------------------------------- window
@@ -765,10 +1012,10 @@ def fetched_local(s):
     return datetime.fromtimestamp(s["fetched_ms"] / 1000)
 
 
-def load_limit_events(conn, a, b):
+def load_limit_events(conn, a, b, af=None):
     return [{"at": local(ts), "kind": k, "text": t, "project": p}
-            for ts, k, t, p in conn.execute("SELECT ts,kind,text,project FROM limit_events WHERE ts>=? AND ts<? ORDER BY ts",
-                                            (to_utc_str(a), to_utc_str(b)))]
+            for ts, k, t, p, ac in conn.execute("SELECT ts,kind,text,project,account FROM limit_events WHERE ts>=? AND ts<? ORDER BY ts",
+                                                (to_utc_str(a), to_utc_str(b))) if af is None or af.ok(ac)]
 
 
 def find_resets(events, recs, snaps_in, start, end):
@@ -1037,7 +1284,7 @@ def model_time(per, a, b, upto, names, wfun):
     return {"step_hours": step, "buckets": buckets, "projects": out}
 
 
-def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, names, count=8):
+def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, names, count=8, af=None):
     """The last `count` Claude windows up to the one holding `end_at`, each with every project's usage (2026-10-07): the trend
     chart of the comparison tab. Each window is calibrated on its own, as the period pages' «هفته‌های این بازه» are, so its
     % points are the ones that window's own limit counted. `recs` (loaded by the caller, sorted) are extended backwards
@@ -1049,18 +1296,18 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
     scen = settings.get("scenario") == "new"
     older = []
     if wins[0][0] < have_from:
-        for (ts, proj, model, speed, i, o, w5, w1, rd) in conn.execute(
-                "SELECT ts,project,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read FROM responses WHERE ts>=? AND ts<?",
+        for (ts, proj, model, speed, i, o, w5, w1, rd, acct) in conn.execute(
+                "SELECT ts,project,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,account FROM responses WHERE ts>=? AND ts<?",
                 (to_utc_str(wins[0][0] - timedelta(hours=1)), to_utc_str(have_from))):
             t = local_s(ts)
-            if t < wins[0][0] or t >= have_from:
+            if t < wins[0][0] or t >= have_from or (af is not None and not af.ok(acct)):
                 continue
             c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
             older.append({"ts": t, "proj": proj, "v": [i, o, w5, w1, rd], "ok": ok,
                           **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
         older.sort(key=lambda r: r["ts"])
     allr = older + [r for r in recs if r["ts"] <= now]
-    events = load_limit_events(conn, wins[0][0], max(end_at, now) + timedelta(days=1))
+    events = load_limit_events(conn, wins[0][0], max(end_at, now) + timedelta(days=1), af)
     tss = [r["ts"] for r in allr]
     cum = [0.0]
     for r in allr:
@@ -1172,6 +1419,11 @@ def project_colors(conn, names):
 def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=None):
     pricer.learn(conn)
     scen = settings.get("scenario") == "new"  # the «what if» view: every response on the newest model already out then
+    af = account_scope(conn, settings, now)  # one account's page when the ledger knows several (2026-10-07)
+    if af.sel:
+        live = live_for(conn, live, af)
+        extra_snap = live if extra_snap is not None else None
+        settings = dict(settings, _sessions=None)
     start, end, source, label, rolled = compute_window(now, weeks_ago, live, settings)
     prev_start = start - timedelta(days=7)
     real_now = now
@@ -1179,7 +1431,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         now = min(now, end)
     names = project_names(conn)
 
-    snaps = load_snapshots(conn)
+    snaps = load_snapshots(conn, af)
     if extra_snap and not any(s["fetched_ms"] == extra_snap["fetched_ms"] for s in snaps):
         snaps.append({k: extra_snap[k] for k in ("fetched_ms", "window_start", "window_end", "percent", "share", "rows")})
     snaps = [s for s in snaps if s["fetched_ms"] / 1000 <= real_now.timestamp()]
@@ -1192,17 +1444,19 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     recs = []
     lo = to_utc_str(load_from - timedelta(hours=1))
     unknown = collections.Counter()
-    for (key, ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, wsr, wfr, src, eff, th, skill) in conn.execute(
+    for (key, ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, wsr, wfr, src, eff, th, skill, acct) in conn.execute(
             "SELECT key,ts,project,session,is_subagent,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,"
-            "web_search,web_fetch,source,effort,thinking,skill FROM responses WHERE ts>=? ORDER BY ts", (lo,)):
+            "web_search,web_fetch,source,effort,thinking,skill,account FROM responses WHERE ts>=? ORDER BY ts", (lo,)):
         t = local_s(ts)
-        if t < load_from or t > real_now:
+        if t < load_from or t > real_now or not af.ok(acct):
             continue
         c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
         recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "speed": speed, "v": [i, o, w5, w1, rd], "ok": ok,
                      "web": (wsr, wfr), "src": src, "eff": eff, "th": th, "skill": skill,
                      **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
     recs.sort(key=lambda r: r["ts"])
+    if af.sel:  # the tool calls, compactions and API errors the efficiency analysis reads: this account's sessions only
+        settings["_sessions"] = {r["sess"] for r in recs}
     hide = hidden_projects(settings)
     cur_all = [r for r in recs if start <= r["ts"] < end and r["ts"] <= now]
     cur = [r for r in cur_all if r["proj"] not in hide]  # what the report shows; the limit, the rate and the forecast use cur_all
@@ -1224,7 +1478,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     cost_range0, cost_range_new = ranger(cum0), ranger(cumn)
     cost_range = cost_range_new if scen else cost_range0
 
-    events = load_limit_events(conn, min(prev_start, load_from), max(end, real_now) + timedelta(days=1))
+    events = load_limit_events(conn, min(prev_start, load_from), max(end, real_now) + timedelta(days=1), af)
     cal = calibrate(start, end, now, snaps, events, recs, cost_range0)
     in_win, valid_in, chosen, fallback = cal["in_win"], cal["valid_in"], cal["chosen"], cal["fallback"]
     usd_per_pct, spread = cal["usd_per_pct"], cal["spread"]
@@ -1379,7 +1633,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         m["projects_cost_usd"] = dict(sorted(m["projects_cost_usd"].items(), key=lambda kv: -kv[1]))
     tokens_breakdown = token_breakdown(cur, names, usd_per_pct)
     old_models = old_model_rows(cur, names, pricer, settings, usd_per_pct, total_cost)
-    segs, assumed = plan_segments(load_plan_history(conn), start, end, settings)
+    segs, assumed = plan_segments(load_plan_history(conn, af), start, end, settings)
     sub_cost = subscription_cost(segs)
     subscription = subscription_block(segs, assumed, sub_cost, consumed, 100.0, total_cost, sum(pr.get("est_pct_points") or 0 for pr in projects))
     if subscription.get("per_pct_usd") is not None:
@@ -1476,8 +1730,9 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     data["hidden"] = hidden_block(cur_all, hide, names, (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
     data["compare"] = compare_data(cur, start, end, now, names, lambda r: weight(r, usd_per_pct), prev, prev_start, start,
                                    (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
-    data["trend_weeks"] = trend_weeks(conn, real_now, live, settings, pricer, recs, snaps, end, hide, names)
+    data["trend_weeks"] = trend_weeks(conn, real_now, live, settings, pricer, recs, snaps, end, hide, names, af=af)
     data["project_colors"] = project_colors(conn, names)
+    data["account"] = account_block(conn, af, settings)
     return data
 
 
@@ -1661,7 +1916,7 @@ def billing_period(hist, now, months_ago):
 
 
 def build_monthly(conn, now, months_ago, live, settings, pricer):
-    hist = load_plan_history(conn)
+    hist = load_plan_history(conn, account_scope(conn, settings, now))  # each account's billing month starts on its own date
     ps, pe, anchor_src = billing_period(hist, now, months_ago)
     pps, _, _ = billing_period(hist, now, months_ago + 1)
     return build_period(conn, ps, pe, now, live, settings, pricer, "billing", prev=(pps, ps),
@@ -1702,7 +1957,11 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     weekly limit with the rate of its own Claude window, so periods that cut across windows add up correctly."""
     pricer.learn(conn)
     scen = settings.get("scenario") == "new"
-    hist = load_plan_history(conn)
+    af = account_scope(conn, settings, now)
+    if af.sel:
+        live = live_for(conn, live, af)
+        settings = dict(settings, _sessions=None)
+    hist = load_plan_history(conn, af)
     upto = min(pe, now)
     names = project_names(conn)
     pps, ppe = prev if prev else (ps, ps)
@@ -1713,19 +1972,21 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     while ws0 + timedelta(days=7 * k) < pe:
         windows.append((ws0 + timedelta(days=7 * k), ws0 + timedelta(days=7 * (k + 1))))
         k += 1
-    snaps = [s for s in load_snapshots(conn) if fetched_local(s) <= now]
+    snaps = [s for s in load_snapshots(conn, af) if fetched_local(s) <= now]
     lo = min([lo_need, windows[0][0]] + [local(s["window_start"]) for s in snaps])
     recs = []
-    for (key, ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, src, eff, th, skill) in conn.execute(
+    for (key, ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, src, eff, th, skill, acct) in conn.execute(
             "SELECT key,ts,project,session,is_subagent,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,"
-            "source,effort,thinking,skill FROM responses WHERE ts>=? ORDER BY ts", (to_utc_str(lo - timedelta(hours=1)),)):
+            "source,effort,thinking,skill,account FROM responses WHERE ts>=? ORDER BY ts", (to_utc_str(lo - timedelta(hours=1)),)):
         t = local_s(ts)
-        if t < lo or t > now:
+        if t < lo or t > now or not af.ok(acct):
             continue
         c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
         recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "speed": speed, "v": [i, o, w5, w1, rd], "ok": ok,
                      "src": src, "eff": eff, "th": th, "skill": skill, **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
     recs.sort(key=lambda r: r["ts"])
+    if af.sel:
+        settings["_sessions"] = {r["sess"] for r in recs}
     tss = [r["ts"] for r in recs]
     cum = [0.0]
     for r in recs:
@@ -1734,7 +1995,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     def cost_range(a, b):
         return cum[bisect.bisect_left(tss, b)] - cum[bisect.bisect_left(tss, a)]
 
-    events = load_limit_events(conn, lo, max(pe, now) + timedelta(days=1))
+    events = load_limit_events(conn, lo, max(pe, now) + timedelta(days=1), af)
     hide = hidden_projects(settings)
     cur_all = [r for r in recs if ps <= r["ts"] < upto]
     cur = [r for r in cur_all if r["proj"] not in hide]
@@ -1877,8 +2138,8 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
               "days_total": round(period_days, 2), "days_elapsed": round(max(0, (upto - ps).total_seconds()) / 86400, 2)}
     period.update(extra or {})
     extras = {"compare": compare_data(cur, ps, pe, now, names, lambda r: r.get("w"), before if prev else None, pps, ppe, lambda r: r.get("w")),
-              "trend_weeks": trend_weeks(conn, now, live, settings, pricer, recs, snaps, pe, hide, names),
-              "project_colors": project_colors(conn, names)}
+              "trend_weeks": trend_weeks(conn, now, live, settings, pricer, recs, snaps, pe, hide, names, af=af),
+              "project_colors": project_colors(conn, names), "account": account_block(conn, af, settings)}
     return extras | {
         "kind": "period", "view": "full", "system": {"name": system_name(settings)},
         "generated_at": now.strftime(FMT),
@@ -1933,6 +2194,7 @@ def refresh_ledger(conn, live):
         ingest(conn, stats)
         if live:
             record_snapshot(conn, live)
+        record_account(conn, read_account())
         conn.execute("COMMIT")
     except BaseException:
         try:

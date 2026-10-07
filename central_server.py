@@ -15,6 +15,15 @@ Keys (DIR/keys.json): owner keys see the report and /status; share keys see the 
 Both page keys also see /systems, «وضعیت سیستم‌ها»: when each system last reached the server and how fresh its data is.
 A page key is given once in the address (/?k=KEY), kept in a cookie, and dropped from the address.
 
+Several accounts (2026-10-07): every row carries the account it was sent with (a hash, the same on every system). Each
+account has its own weekly window, official number, calibration, forecast and billing month, so a page shows one account,
+chosen in the picker (?a=, default: the most used in the last 7 days); accounts get the names «حساب ۱», «حساب ۲» in order of
+first use, and --name-account gives one another name (kept in DIR/account-names.json). Rows from a sync tool older than
+accounts count as the default account's.
+
+  python central_server.py --data DIR --accounts                  (every account: id, name, plan, systems)
+  python central_server.py --data DIR --name-account ID "NAME"    (ID or its first characters; "" gives back «حساب n»)
+
 Projects a system leaves out (central_sync.py --exclude) arrive as a hashed list of their sessions; every row of those
 sessions is filed under «<system> · کنارگذاشته» instead of the system. The pages leave those rows out of everything they
 show (the engine's hide_projects) but not out of the limit, the estimate and the forecast, and say how much was left out.
@@ -49,15 +58,19 @@ SEEN = {"seq": 0}
 PUSH_LOCK = threading.Lock()
 KEYS_FILE = [None]
 
-# What a system sends for each table (central_sync.TABLES), and how a row is stored. `project` is added from the key.
+# What a system sends for each table (central_sync.TABLES), and how a row is stored. `project` is added from the key. The
+# last column `account` came on 2026-10-07: a row one value shorter is from an older sync tool and is stored without it.
+# A row sent again gives the stored one its account (the one-time resend of central_sync.py).
 TABLES = {
-    "plan_history": ("observed_utc, account_uuid, tier, org_type, subscription_created_at", "OR IGNORE", False),
-    "usage_snapshots": ("fetched_ms, fetched_utc, window_start, window_end, percent, claude_code_share, raw", "OR IGNORE", False),
-    "limit_events": ("key, ts, kind, text, session", "OR IGNORE", True),
+    "plan_history": ("observed_utc, account_uuid, tier, org_type, subscription_created_at, account",
+                     "ON CONFLICT(observed_utc) DO UPDATE SET account=COALESCE(excluded.account, account), account_uuid=excluded.account_uuid", False),
+    "usage_snapshots": ("fetched_ms, fetched_utc, window_start, window_end, percent, claude_code_share, raw, account",
+                        "ON CONFLICT(fetched_ms) DO UPDATE SET account=COALESCE(account, excluded.account)", False),
+    "limit_events": ("key, ts, kind, text, session, account", "ON CONFLICT(key) DO UPDATE SET account=COALESCE(excluded.account, account)", True),
     "agent_runs": ("source, session, agent_id, agent_type, requested_model, tool_use_id, shape, depth", "OR REPLACE", True),
     "session_events": ("key, ts, session, is_subagent, kind, a, b, c, text", "OR IGNORE", True),
     "responses": ("key, ts, session, is_subagent, model, speed, input, output, cache_write_5m, cache_write_1h, cache_read, "
-                  "web_search, web_fetch, source, effort, thinking, skill, agent", None, True),
+                  "web_search, web_fetch, source, effort, thinking, skill, agent, account", None, True),
     "tool_calls": ("id, ts, session, is_subagent, source, name, response_key, is_error, lines_add, lines_rm", "OR REPLACE", True),
 }
 TS_COL = {"limit_events": 1, "session_events": 1, "responses": 1, "tool_calls": 1}
@@ -116,18 +129,11 @@ def central_live():
     """The latest official number any system sent, shaped like eng.read_live_snapshot()."""
     conn = eng.open_ledger(rs.LEDGER[0])
     try:
-        r = conn.execute("SELECT fetched_ms, window_start, window_end, percent, claude_code_share, raw FROM usage_snapshots "
+        r = conn.execute("SELECT fetched_ms, window_start, window_end, percent, claude_code_share, raw, account FROM usage_snapshots "
                          "ORDER BY fetched_ms DESC LIMIT 1").fetchone()
     finally:
         conn.close()
-    if not r:
-        return None
-    try:
-        raw = json.loads(r[5] or "{}")
-        rows = raw["utilization"]["seven_day_breakdown"].get("rows") or []
-    except Exception:
-        raw, rows = {}, []
-    return {"fetched_ms": r[0], "window_start": r[1], "window_end": r[2], "percent": r[3], "share": r[4], "raw": raw, "rows": rows}
+    return eng.snap_dict(*r) if r else None  # a page of another account takes that account's newest (eng.live_for)
 
 
 def central_refresh(force=False):
@@ -176,35 +182,41 @@ def systems():
 
 
 def central_variant(params):
-    """(x, s, m): «all» when the left-out projects are counted in, the one system the page is limited to (`?s=`, 2026-10-07),
-    and «new» for the «what if» view (`?m=new`, the same day); None for the default page (every system, left-out projects
-    left out, real models)."""
+    """(x, s, m, a): «all» when the left-out projects are counted in, the one system the page is limited to (`?s=`, 2026-10-07),
+    «new» for the «what if» view (`?m=new`, the same day), and the account when it is not the default one (`?a=`, the same
+    day); None for the default page (every system, left-out projects left out, real models, the default account)."""
     x = "all" if params.get("x") == "all" else None
     sy = params.get("s")
     sy = sy if sy and sy in systems() else None
     m = "new" if params.get("m") == "new" else None
-    return (x, sy, m) if x or sy or m else None
+    a = rs.chosen_account(params)
+    return (x, sy, m, a) if x or sy or m or a else None
 
 
 def vparts(var):
-    """A variant as (x, s, m); a key saved before the «what if» view (x, s) reads as m = None."""
+    """A variant as (x, s, m, a); a key saved before the «what if» view or the accounts reads with None for what it lacks."""
     v = tuple(var or ())
-    return v + (None,) * (3 - len(v))
+    return v + (None,) * (4 - len(v))
 
 
 def var_params(var):
-    x, sy, m = vparts(var)
-    return {"x": x, "s": sy, "m": m}
+    x, sy, m, a = vparts(var)
+    return {"x": x, "s": sy, "m": m, "a": a}
+
+
+def var_account(var):
+    return vparts(var)[3]
 
 
 def central_settings_for(var):
     """The left-out projects are hidden unless counted in; with one system chosen, every other system is hidden too. The
     limit, the official number, the estimate and the forecast stay the account's: the engine hides rows only from what a page
     shows."""
-    x, sy, m = vparts(var)
+    x, sy, m, a = vparts(var)
     s = eng.load_settings()
     if m == "new":
         s["scenario"] = "new"
+    rs.set_account(s, a)
     hide = []
     for p in projects_all():
         base = p[:-len(MARK)] if p.endswith(MARK) else p
@@ -221,7 +233,7 @@ _page_data = rs.page_data
 def central_page_data(params, now):
     data, key, error = _page_data(params, now)
     sy = systems()
-    x, only, _ = vparts(key[4])
+    x, only, _, _ = vparts(key[4])
     data["central"] = {"systems": sy, "excluded_counted": x == "all", "only": only}
     if isinstance(data.get("validity"), dict):
         data["validity"] = dict(data["validity"], systems_included=sy)
@@ -244,7 +256,7 @@ _nav_html = rs.nav_html
 def central_nav_html(params, key, now, fname, error=None):
     # no «خلاصهٔ سیستم» toggle: the central ledger has no project names to hide, and hiding systems would leave nothing
     out = re.sub(r'<a class="tog"[^>]*>.*?</a>', "", _nav_html(params, key, now, fname, error), count=1)
-    x, only, _ = vparts(key[4])
+    x, only, _, _ = vparts(key[4])
     sy = systems()
     if len(sy) > 1:  # suggestion 5 (2026-10-07): one system's report; the select sits outside the form, so changing it keeps the period,
         # and the form carries `s` as a hidden input, so changing the type keeps the system
@@ -381,6 +393,8 @@ def store(system, table, rows, nbytes=0, client=None):
     cols, conflict, has_project = TABLES[table]
     names = [c.strip() for c in cols.split(",")]
     n = len(names)
+    if isinstance(rows, list) and names[-1] == "account":
+        rows = [r + [None] if isinstance(r, list) and len(r) == n - 1 else r for r in rows]  # a sync tool older than accounts
     if not isinstance(rows, list) or any(not isinstance(r, list) or len(r) != n for r in rows):
         raise ValueError(f"{table}: each row must have {n} values")
     for r in rows:
@@ -400,7 +414,10 @@ def store(system, table, rows, nbytes=0, client=None):
                 sql, data = eng.UPSERT, [(r[0], r[1], proj(r), *r[2:]) for r in rows]
             else:
                 allc = names + (["project"] if has_project else [])
-                sql = f"INSERT {conflict} INTO {table} ({', '.join(allc)}) VALUES ({','.join('?' * len(allc))})"
+                if conflict.startswith("ON CONFLICT"):
+                    sql = f"INSERT INTO {table} ({', '.join(allc)}) VALUES ({','.join('?' * len(allc))}) {conflict}"
+                else:
+                    sql = f"INSERT {conflict} INTO {table} ({', '.join(allc)}) VALUES ({','.join('?' * len(allc))})"
                 data = [tuple(r) + ((proj(r),) if has_project else ()) for r in rows]
             conn.execute("BEGIN IMMEDIATE")
             conn.executemany(sql, data)
@@ -479,6 +496,19 @@ def systems_status(now_utc=None):
         rows = conn.execute("SELECT project, COUNT(*), COUNT(DISTINCT session), MIN(ts), MAX(ts) FROM responses GROUP BY project").fetchall()
         in_win = dict(conn.execute("SELECT project, COUNT(*) FROM responses WHERE ts>=? GROUP BY project",
                                    (win[0].strftime("%Y-%m-%dT%H:%M:%S"),)).fetchall()) if win else {}
+        by_acct = conn.execute("SELECT project, account, MIN(ts), MAX(ts) FROM responses GROUP BY project, account").fetchall()
+        anames = eng.account_names(conn)
+        since_q = lambda projs, a, after: conn.execute(
+            f"SELECT MIN(ts) FROM responses WHERE project IN ({','.join('?' * len(projs))}) AND account IS ? AND ts>?", (*projs, a, after)).fetchone()[0]
+        accts = {}  # system -> (account, since, name); the account of its newest response, since its last change
+        per = {}
+        for proj, a, lo, hi in by_acct:
+            per.setdefault(proj[:-len(MARK)] if proj.endswith(MARK) else proj, []).append((a, lo, hi))
+        for name, xs in per.items():
+            a, lo, hi = max(xs, key=lambda x: x[2])
+            other = max((x[2] for x in xs if x[0] != a), default=None)
+            since = since_q([name, name + MARK], a, other) if other else lo
+            accts[name] = (a, since, anames.get(a) if a else None, len({x[0] for x in xs}))
     finally:
         conn.close()
     sy = {}
@@ -486,7 +516,8 @@ def systems_status(now_utc=None):
     def entry(name):
         return sy.setdefault(name, {"name": name, "responses": 0, "sessions": 0, "first": None, "last": None, "in_window": 0,
                                     "excluded_responses": 0, "push": None, "excluded_projects": 0, "registered": False,
-                                    "last_snapshot_ms": None, "bytes_24": 0, "posts_24": 0, "runs_24": 0, "client": None})
+                                    "last_snapshot_ms": None, "bytes_24": 0, "posts_24": 0, "runs_24": 0, "client": None,
+                                    "account": None})
     for proj, n, ns, a, b in rows:
         hidden = proj.endswith(MARK)
         e = entry(proj[:-len(MARK)] if hidden else proj)
@@ -500,6 +531,8 @@ def systems_status(now_utc=None):
             e["in_window"] += in_win.get(proj, 0)
     for name in load_keys()["systems"].values():
         entry(name)["registered"] = True
+    for name, acc in accts.items():
+        entry(name)["account"] = acc
     for name, st in pushes.items():
         e = entry(name)
         e["push"] = st.get("last_push_utc")
@@ -693,6 +726,15 @@ def systems_page(now_utc=None):
             return f'<span class="badge warn">کهنه</span><span class="rel">git pull لازم است</span>'
         return '<span class="badge ok">به‌روز</span>'
 
+    def acct(e):
+        if not e["account"]:
+            return '<span class="none">—</span>'
+        a, since, name, n = e["account"]
+        if not a:  # every row of this system came from a sync tool older than accounts
+            return '<span class="none">نامشخص</span><span class="rel">ابزار ارسالش کهنه است</span>'
+        t = _utc(since) if since else None
+        return f'{esc(name)}' + (f'<span class="rel">از {at(t)}</span>' if t and n > 1 else "")
+
     win = S["window"]
     wl = f" (از {rr.jdm(_loc(win[0]))}، {rr.hm(_loc(win[0]))})" if win else ""
     rows = ""
@@ -705,6 +747,7 @@ def systems_page(now_utc=None):
         first = _loc(_utc(e["first"])) if e["first"] else None
         fy = f"{rr.jdm(first)} {fa(rr.g2j(first.year, first.month, first.day)[0], 0, False)}" if first else "—"
         rows += (f'<tr><td class="first"><span class="nm">{nm(e)}</span><span class="badge {cls}">{ic} {lab}</span></td>'
+                 f'<td data-label="حساب"><span class="v">{acct(e)}</span></td>'
                  f'<td data-label="آخرین تماس"><span class="v">{when(e["push"])}</span></td>'
                  f'<td data-label="آخرین مصرف Claude Code"><span class="v">{when(e["last"])}</span></td>'
                  f'<td class="n" data-label="در پنجرهٔ جاری"><span class="v">{inw}</span></td>'
@@ -714,10 +757,14 @@ def systems_page(now_utc=None):
                  f'<td class="n" data-label="پروژهٔ کنارگذاشته"><span class="v">{ex}</span></td>'
                  f'<td class="n" data-label="حجم ارسال روزانه"><span class="v">{vol(e)}</span></td>'
                  f'<td data-label="نسخهٔ ابزار"><span class="v">{ver(e)}</span></td></tr>')
-    table = (f'<section><h2>سیستم‌ها</h2><table><thead><tr><th>سیستم</th><th>آخرین تماس</th><th>آخرین مصرف Claude Code</th>'
+    table = (f'<section><h2>سیستم‌ها</h2><table><thead><tr><th>سیستم</th><th>حساب</th><th>آخرین تماس</th><th>آخرین مصرف Claude Code</th>'
              f'<th>در پنجرهٔ جاری{wl}</th><th>داده از</th><th>پاسخ‌ها</th><th>نشست‌ها</th><th>پروژهٔ کنارگذاشته</th><th>حجم ارسال روزانه</th><th>نسخهٔ ابزار</th></tr></thead>'
              f'<tbody>{rows}</tbody></table></section>')
     notes = ('<section><h2>این ستون‌ها چه می‌گویند</h2><ul class="notes">'
+             '<li><b>حساب</b> حساب Claude است که سیستم آخرین پاسخش را با آن گرفته است، با نامی که در سامانه دارد. '
+             'هر حساب سقف هفتگی، عدد رسمی و پیش‌بینی خودش را دارد و گزارش هر حساب جداست؛ حساب را در نوار بالای گزارش انتخاب کنید. '
+             'اگر سیستمی با بیش از یک حساب کار کرده باشد، زمان آغاز حساب کنونی‌اش هم آمده است. «نامشخص» یعنی ابزار ارسال آن سیستم '
+             'کهنه‌تر از آن است که حساب را بفرستد.</li>'
              '<li><b>آخرین تماس</b> زمانی است که سیستم آخرین بار به سامانه داده فرستاد. هر سیستم روشن هر ۵ دقیقه می‌فرستد، حتی وقتی مصرف تازه‌ای ندارد. '
              f'تا {fa(ACTIVE_MIN)} دقیقه پس از آن «فعال» است، تا یک روز «ساکت» (معمولاً خاموش یا در خواب)، و پس از آن «قطع».</li>'
              '<li><b>آخرین مصرف Claude Code</b> زمان آخرین پاسخی است که Claude Code روی آن سیستم گرفته است. سیستم فعال ممکن است ساعت‌ها مصرف نداشته باشد: '
@@ -851,6 +898,7 @@ def setup(data_dir):
     if os.path.exists(own):
         eng.SETTINGS_FILE = own
     KEYS_FILE[0] = os.path.join(data_dir, "keys.json")
+    eng.ACCOUNT_NAMES_FILE = os.path.join(data_dir, "account-names.json")
     eng.read_live_snapshot = central_live
     rs.refresh = central_refresh
     rs.page_data = central_page_data
@@ -860,6 +908,7 @@ def setup(data_dir):
     rs.variant = central_variant
     rs.settings_for = central_settings_for
     rs.var_params = var_params
+    rs.var_account = var_account
     rs.file_name = central_file_name
 
 
@@ -871,6 +920,8 @@ def main(argv=None):
     ap.add_argument("--new-key", choices=["owner", "share", "system"])
     ap.add_argument("name", nargs="?", help="with --new-key system: the system's name as the report shows it")
     ap.add_argument("--list-keys", action="store_true")
+    ap.add_argument("--accounts", action="store_true", help="list every account: id, name, plan, systems")
+    ap.add_argument("--name-account", nargs=2, metavar=("ID", "NAME"), help='name an account; "" gives back its automatic name')
     ap.add_argument("--no-prewarm", action="store_true")
     a = ap.parse_args(argv)
     for st in (sys.stdout, sys.stderr):
@@ -892,6 +943,23 @@ def main(argv=None):
             k[a.new_key].append(key)
         save_keys(k)
         print(key)
+        return 0
+    if a.accounts or a.name_account:
+        conn = eng.open_ledger(rs.LEDGER[0])
+        try:
+            if a.name_account:
+                print("named " + eng.save_account_name(conn, a.name_account[0], a.name_account[1]))
+            ov = eng.accounts_overview(conn, eng.load_settings())
+            for x in ov["accounts"]:
+                sy = sorted({p[:-len(MARK)] if p.endswith(MARK) else p for (p,) in
+                             conn.execute("SELECT DISTINCT project FROM responses WHERE account=?", (x["id"],))})
+                print(f"{x['id']}  {x['name']}{'  (default)' if x['default'] else ''}  plan {x['plan'] or '?'}  "
+                      f"since {x['sub_created'] or '?'}  {x['responses']:,} responses  systems: {', '.join(sy)}")
+            n0 = conn.execute("SELECT COUNT(*) FROM responses WHERE account IS NULL").fetchone()[0]
+            if n0:
+                print(f"{n0:,} responses without an account (older sync tools); they count as the default account's")
+        finally:
+            conn.close()
         return 0
     if a.list_keys:
         k = load_keys()

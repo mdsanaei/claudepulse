@@ -172,24 +172,99 @@ def q(params, path="/", **kw):
     return path + "?" + urllib.parse.urlencode(d)
 
 
+ACCOUNTS = {"t": 0.0, "v": None}  # eng.accounts_overview, kept a minute
+ACCOUNTS_TTL = 60
+
+
+def accounts():
+    """Every account in the ledger with its name and plan, and the default one. When the default changes (another account
+    became the most used of the last 7 days), the cached pages built for «no account chosen» meant the old one: drop them."""
+    with LOCK:
+        if ACCOUNTS["v"] is not None and time.time() - ACCOUNTS["t"] < ACCOUNTS_TTL:
+            return ACCOUNTS["v"]
+    conn = eng.open_ledger(LEDGER[0])
+    try:
+        v = eng.accounts_overview(conn, eng.load_settings())
+    finally:
+        conn.close()
+    with LOCK:
+        old = ACCOUNTS["v"]
+        if old is not None and old["default"] != v["default"]:
+            for k in [k for k in CACHE if var_account(k[4]) is None]:
+                CACHE.pop(k, None)
+        ACCOUNTS.update(t=time.time(), v=v)
+    return v
+
+
+def chosen_account(params):
+    """The account `?a=` names, or None for the default one (also when it names the default: one cache entry, not two)."""
+    a = params.get("a")
+    if not a:
+        return None
+    v = accounts()
+    return a if a in v["ids"] and a != v["default"] else None
+
+
+def set_account(s, a):
+    """Settings for a build of account `a` (None = the default), with the default the picker uses, so both agree on it."""
+    v = accounts()
+    if len(v["ids"]) > 1:
+        s["default_account"] = v["default"]
+        s["account"] = a or v["default"]
+
+
+def lparts(var):
+    """This viewer's variant as (m, a): None, "new" (the «what if» view, as before accounts), or (m, account)."""
+    if isinstance(var, tuple):
+        return var
+    return var, None
+
+
 def variant(params):
     """A second dimension of the cache key besides the period: "new" for the «what if» view (`?m=new`, 2026-10-07: every
-    response repriced on the newest model of its family already out when it was sent), else None. The central server's
-    variant also says whether the projects a system marked as unrelated are left out, and which system (central_server.py)."""
-    return "new" if params.get("m") == "new" else None
+    response repriced on the newest model of its family already out when it was sent), else None; with an account other
+    than the default chosen (`?a=`, the same day), (m, account). The central server's variant also says whether the projects
+    a system marked as unrelated are left out, and which system (central_server.py)."""
+    m = "new" if params.get("m") == "new" else None
+    a = chosen_account(params)
+    return (m, a) if a else m
+
+
+def var_account(var):
+    """The account a variant names (None = the default)."""
+    return lparts(var)[1]
 
 
 def settings_for(var):
     """The settings a build of this variant uses."""
+    m, a = lparts(var)
     s = eng.load_settings()
-    if var == "new":
+    if m == "new":
         s["scenario"] = "new"
+    set_account(s, a)
     return s
 
 
 def var_params(var):
     """The query parameters that name a variant, for the picker's links and form (the central server's carry more)."""
-    return {"m": var}
+    m, a = lparts(var)
+    return {"m": m, "a": a}
+
+
+def account_pick(key, view):
+    """The «حساب» select of the picker, when the ledger knows more than one account: each option is a whole link, so the
+    period, the view and the tab survive (the form carries `a` hidden, so a type change keeps the account)."""
+    v = accounts()
+    if len(v["ids"]) < 2:
+        return ""
+    cur = same_period(key, view)
+    sel = var_account(key[4]) or v["default"]
+    o = "".join(f'<option value="{html.escape(q(dict(cur, a=None if x["id"] == v["default"] else x["id"]), "/"))}"'
+                f'{" selected" if x["id"] == sel else ""}>{html.escape(x["name"] + (f" ({x['plan']})" if x["plan"] else ""))}</option>'
+                for x in v["accounts"])
+    keep = "(/^#tab-[a-z]+$/.test(location.hash)?location.hash:'')"
+    return (f'<label class="acctpick" style="display:inline-flex;gap:8px;align-items:center" title="هر حساب سقف هفتگی، عدد رسمی و پیش‌بینی خودش را دارد">'
+            f'<span class="lab">حساب</span><select aria-label="حساب" onchange="location.href=this.value+{keep}">{o}</select></label>')
 
 
 def scenario_href(key, view):
@@ -284,7 +359,7 @@ def nav_html(params, key, now, fname, error=None):
     return (f'{NAV_CSS}<nav class="pick" aria-label="انتخاب بازه"><div class="pr">'
             f'<form method="get" action="{path}"><span class="lab">بازهٔ گزارش</span><select name="type" onchange="this.form.submit()" aria-label="نوع بازه">{opts}</select>{dates}{hidden}</form>'
             f'<a href="{html.escape(prev_l)}">→ قبلی</a><a class="{"" if nxt_ok else "off"}" href="{html.escape(next_l)}">بعدی ←</a>'
-            f'<a href="{html.escape(now_l)}">اکنون</a><span class="sp"></span><!--r1--></div>'
+            f'<a href="{html.escape(now_l)}">اکنون</a>{account_pick(key, view)}<span class="sp"></span><!--r1--></div>'
             f'<div class="pr pr2"><span class="lab">نمایش</span>'
             f'<a class="tog" href="{html.escape(toggle)}">{"گزارش کامل" if view == "system" else "خلاصهٔ سیستم (بی‌نام پروژه‌ها)"}</a><!--r2-->{scn}'
             f'<span class="sp"></span>{save}</div>{err}</nav>'
