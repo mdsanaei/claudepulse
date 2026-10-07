@@ -89,6 +89,42 @@ DL_JS = """<script>
 </script>"""
 
 
+# While a new period is being fetched (2026-10-07; an uncached one can take several seconds, on the central server up to
+# fifteen), the page says so: a moving bar along the top, a pill with the seconds counting, the report dimmed and the picker
+# disabled. It starts on a change of the type, a submit of the dates and a click on any picker link except «ذخیرهٔ HTML»
+# (which downloads, the page stays) and clicks that open a new tab; it is cleared when the browser shows the page again
+# from its back-forward cache.
+LOAD_JS = """<style>
+.ldbar{position:fixed;top:0;left:0;right:0;height:4px;z-index:50;overflow:hidden;display:none;background:rgba(29,79,145,.18)}
+.ldbar i{position:absolute;top:0;bottom:0;width:35%;background:#2a78d6;animation:ldmove 1.1s ease-in-out infinite}
+@keyframes ldmove{0%{left:-35%}100%{left:100%}}
+.ldpill{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:51;display:none;align-items:center;gap:10px;background:#1d4f91;color:#fff;
+ border-radius:999px;padding:9px 18px;font-size:.95rem;font-weight:600;box-shadow:0 4px 18px rgba(0,0,0,.25);white-space:nowrap;border:2px solid rgba(255,255,255,.85)}
+.ldpill b{display:inline-block;width:16px;height:16px;border-radius:50%;border:2.5px solid rgba(255,255,255,.35);border-top-color:#fff;animation:ldspin .8s linear infinite}
+@keyframes ldspin{to{transform:rotate(360deg)}}
+body.loading .ldbar{display:block}body.loading .ldpill{display:flex}
+body.loading .wrap>*:not(nav.pick){opacity:.35;pointer-events:none;transition:opacity .2s}
+body.loading nav.pick{opacity:.7;pointer-events:none}
+@media (prefers-reduced-motion:reduce){.ldbar i{animation:none;left:0;width:100%}.ldpill b{animation:none}}
+</style>
+<div class="ldbar" aria-hidden="true"><i></i></div><div class="ldpill" role="status" aria-live="polite"><b></b><span>در حال بارگذاری نتایج بازهٔ تازه…</span><span class="lds"></span></div>
+<script>
+(function(){
+ var F="۰۱۲۳۴۵۶۷۸۹",timer=null;function fa(n){return String(n).replace(/[0-9]/g,function(d){return F[d]})}
+ function start(){if(document.body.classList.contains("loading"))return;document.body.classList.add("loading");
+  var t0=Date.now(),s=document.querySelector(".ldpill .lds");
+  timer=setInterval(function(){var k=Math.floor((Date.now()-t0)/1000);s.textContent=k>=2?"("+fa(k)+" ثانیه)":""},500)}
+ function stop(){document.body.classList.remove("loading");if(timer){clearInterval(timer);timer=null}}
+ document.querySelectorAll("nav.pick select").forEach(function(x){x.addEventListener("change",start)});
+ document.querySelectorAll("nav.pick form").forEach(function(f){f.addEventListener("submit",start)});
+ document.querySelectorAll("nav.pick a").forEach(function(a){a.addEventListener("click",function(e){
+  if(a.id==="dl"||a.classList.contains("off")||a.hasAttribute("download")||e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
+  var h=a.getAttribute("href")||"";if(!h||h.charAt(0)==="#")return;start()})});
+ window.addEventListener("pageshow",function(e){if(e.persisted)stop()});
+})();
+</script>"""
+
+
 # A page of a period that is still running reloads itself every few minutes, so new usage shows up without a click: only
 # while the tab is visible, not within a minute of the reader scrolling, clicking or typing, and not with text selected or
 # a field in focus. The tab (#tab-…) is in the address and survives; the scroll position is put back from sessionStorage.
@@ -363,7 +399,7 @@ def render(params, download=False):
     if not download:
         out = out.replace('<div class="wrap">', '<div class="wrap">' + nav_html(params, key, now, fname, error), 1)
         auto = AUTO_JS.replace("@@MS@@", str(AUTO_MIN * 60000)) if is_running(key, now) else ""
-        out = out.replace("</body>", DL_JS + auto + "</body>", 1)
+        out = out.replace("</body>", DL_JS + LOAD_JS + auto + "</body>", 1)
     return out, fname
 
 
