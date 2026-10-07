@@ -22,6 +22,9 @@ HOME = os.path.expanduser("~")
 LOGS = os.path.join(HOME, ".claude", "projects")
 CONFIG = os.path.join(HOME, ".claude.json")
 LEDGER = os.path.join(ROOT, "data", "usage-ledger.sqlite")
+# The version of the central sync (central_sync.py), sent with every push so the central server can show which systems run an
+# older copy; raise it whenever the sync changes in a way a system should pick up.
+SYNC_VERSION = "2026-10-07"
 PRICES_FILE = os.path.join(ROOT, "prices.json")
 SETTINGS_FILE = os.path.join(ROOT, "report-settings.json")
 RUNLOG = os.path.join(ROOT, "data", "run-log.txt")

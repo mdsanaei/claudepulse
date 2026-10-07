@@ -39,7 +39,7 @@ import usage_engine as eng  # noqa: E402
 
 CONFIG_FILE = os.path.join(eng.ROOT, "data", "central.json")
 BATCH = 3000
-RESEND_HOURS = 3  # rows this recent are sent again: a response or tool call can still be completed by a later log line
+RESEND_HOURS = 3  # rows this recent are sent again if they changed: a response or tool call can still be completed by a later log line
 
 # Each table: the columns sent (local names; a function of the row for the anonymised ones), its time column, and how
 # rows are picked: "rowid" = new rows only (plus recent ones again when `recent`), "all" = the whole table every run.
@@ -133,30 +133,46 @@ def cursor_set(conn, table, v):
     conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("central_rowid_" + table, str(v)))
 
 
-def batches(conn, table, an):
-    """(rows, max rowid) batches of what the server has not had yet, oldest first."""
+def row_hash(row):
+    return hashlib.sha256(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
+def batches(conn, table, an, since):
+    """(rows, max rowid, marks) batches of what the server has not had yet, oldest first. A recent row (`since` or later) that
+    was sent before goes again only if it changed since then (2026-10-07: before, every recent row went again every run,
+    which was ~30x the new data); `marks` are the (table, key, hash, ts) of the recent rows, recorded once the batch is in."""
     t = TABLES[table]
     if t["mode"] == "all":
         rows = conn.execute(f"SELECT {t['cols']} FROM {table}").fetchall()
         if rows:
-            yield [shape_row(table, r, an) for r in rows], None
+            yield [shape_row(table, r, an) for r in rows], None, []
         return
     cur = cursor_get(conn, table)
-    if t.get("recent") and cur:
-        since = (datetime.now(timezone.utc) - timedelta(hours=RESEND_HOURS)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        rows = conn.execute(f"SELECT {t['cols']} FROM {table} WHERE rowid<=? AND {t['recent']}>=?", (cur, since)).fetchall()
-        for i in range(0, len(rows), BATCH):
-            yield [shape_row(table, r, an) for r in rows[i:i + BATCH]], None
+    rec = t.get("recent")
+
+    def marked(shaped):
+        """[(row, mark or None)]: a mark for each row recent enough to be sent again later."""
+        return [(r, (table, r[0], row_hash(r), r[1]) if rec and r[1] and r[1] >= since else None) for r in shaped]
+    if rec and cur:
+        old = dict(conn.execute("SELECT k, h FROM central_sent WHERE tbl=?", (table,)))
+        rows = conn.execute(f"SELECT {t['cols']} FROM {table} WHERE rowid<=? AND {rec}>=?", (cur, since)).fetchall()
+        todo = [(r, m) for r, m in marked([shape_row(table, r, an) for r in rows]) if m and old.get(m[1]) != m[2]]
+        for i in range(0, len(todo), BATCH):
+            part = todo[i:i + BATCH]
+            yield [r for r, _ in part], None, [m for _, m in part]
     while True:
         rows = conn.execute(f"SELECT rowid, {t['cols']} FROM {table} WHERE rowid>? ORDER BY rowid LIMIT ?", (cur, BATCH)).fetchall()
         if not rows:
             return
         cur = rows[-1][0]
-        yield [shape_row(table, r[1:], an) for r in rows], cur
+        part = marked([shape_row(table, r[1:], an) for r in rows])
+        yield [r for r, _ in part], cur, [m for _, m in part if m]
 
 
 def post(cfg, payload):
+    payload["client"] = eng.SYNC_VERSION  # the server shows which systems run an older copy of this tool
     body = gzip.compress(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    SENT_BYTES[0] += len(body)
     req = urllib.request.Request(cfg["url"].rstrip("/") + "/api/push", data=body, method="POST", headers={
         "Content-Type": "application/json", "Content-Encoding": "gzip", "Authorization": "Bearer " + cfg["key"],
         "User-Agent": "claude-usage-radar-sync/1"})
@@ -181,12 +197,19 @@ def refresh(conn):
     return stats
 
 
+SENT_BYTES = [0]
+
+
 def sync(cfg, ledger, dry_run=False):
     conn = eng.open_ledger(ledger)
     try:
         refresh(conn)
+        conn.execute("CREATE TABLE IF NOT EXISTS central_sent (tbl TEXT, k TEXT, h TEXT, ts TEXT, PRIMARY KEY (tbl, k))")
+        since = (datetime.now(timezone.utc) - timedelta(hours=RESEND_HOURS)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        conn.execute("DELETE FROM central_sent WHERE ts<?", (since,))
         an = Anon(cfg["salt"])
         sent = {}
+        SENT_BYTES[0] = 0
         # first, so the rows sent below are filed under the right side; sent again only when it changes
         rows, nproj = excluded_sessions(conn, cfg, an)
         stamp = hashlib.sha256(json.dumps([rows, nproj, cfg["url"]]).encode()).hexdigest()
@@ -200,7 +223,7 @@ def sync(cfg, ledger, dry_run=False):
             conn.execute("INSERT OR REPLACE INTO meta VALUES ('central_excluded', ?)", (stamp,))
             sent["excluded_sessions"] = len(rows)
         for table in TABLES:
-            for rows, top in batches(conn, table, an):
+            for rows, top, marks in batches(conn, table, an, since):
                 if dry_run:
                     sample = os.path.join(eng.ROOT, "data", f"central-sample-{table}.json")
                     with open(sample, "w", encoding="utf-8") as f:
@@ -214,8 +237,12 @@ def sync(cfg, ledger, dry_run=False):
                 if not res.get("ok"):
                     raise RuntimeError(f"server refused {table}: {res}")
                 sent[table] = sent.get(table, 0) + len(rows)
+                if marks:
+                    conn.executemany("INSERT OR REPLACE INTO central_sent VALUES (?,?,?,?)", marks)
                 if top is not None:
                     cursor_set(conn, table, top)
+        if not dry_run:
+            sent["bytes"] = SENT_BYTES[0]
         return sent
     finally:
         conn.close()
@@ -286,7 +313,8 @@ def main(argv=None):
     except Exception:
         eng.log_line(f"{stamp} central sync FAILED\n{traceback.format_exc()}")
         raise
-    summary = ", ".join(f"{k} {v}" for k, v in sent.items() if v) or "nothing new"
+    nb = sent.pop("bytes", None)
+    summary = (", ".join(f"{k} {v}" for k, v in sent.items() if v) or "nothing new") + (f"; {nb / 1024:.1f} KB sent" if nb else "")
     eng.log_line(f"{stamp} central sync{' (dry run)' if a.dry_run else ''}: {summary} in {time.time() - t0:.1f}s")
     say(summary)
     return 0

@@ -163,13 +163,32 @@ def systems():
 
 
 def central_variant(params):
-    return "all" if params.get("x") == "all" else None
+    """(x, s): «all» when the left-out projects are counted in, and the one system the page is limited to (`?s=`, 2026-10-07);
+    None for the default page (every system, left-out projects left out)."""
+    x = "all" if params.get("x") == "all" else None
+    sy = params.get("s")
+    sy = sy if sy and sy in systems() else None
+    return (x, sy) if x or sy else None
+
+
+def var_params(var):
+    x, sy = var or (None, None)
+    return {"x": x, "s": sy}
 
 
 def central_settings_for(var):
+    """The left-out projects are hidden unless counted in; with one system chosen, every other system is hidden too. The
+    limit, the official number, the estimate and the forecast stay the account's: the engine hides rows only from what a page
+    shows."""
+    x, sy = var or (None, None)
     s = eng.load_settings()
-    if var != "all":
-        s["hide_projects"] = [p for p in projects_all() if p.endswith(MARK)]
+    hide = []
+    for p in projects_all():
+        base = p[:-len(MARK)] if p.endswith(MARK) else p
+        if (sy and base != sy) or (x != "all" and p.endswith(MARK)):
+            hide.append(p)
+    if hide:
+        s["hide_projects"] = hide
     return s
 
 
@@ -179,11 +198,13 @@ _page_data = rs.page_data
 def central_page_data(params, now):
     data, key, error = _page_data(params, now)
     sy = systems()
-    data["central"] = {"systems": sy, "excluded_counted": key[4] == "all"}
+    x, only = key[4] or (None, None)
+    data["central"] = {"systems": sy, "excluded_counted": x == "all", "only": only}
     if isinstance(data.get("validity"), dict):
         data["validity"] = dict(data["validity"], systems_included=sy)
     if data.get("hidden"):  # a copy: the dict in the cache must not change
-        data["hidden"] = dict(data["hidden"], projects=[dict(p, system=p["name"][:-len(MARK)] if p["name"].endswith(MARK) else p["name"])
+        data["hidden"] = dict(data["hidden"], projects=[dict(p, system=p["name"][:-len(MARK)] if p["name"].endswith(MARK) else p["name"],
+                                                             unrelated=p["name"].endswith(MARK))
                                                         for p in data["hidden"]["projects"]])
     return data, key, error
 
@@ -200,8 +221,20 @@ _nav_html = rs.nav_html
 def central_nav_html(params, key, now, fname, error=None):
     # no «خلاصهٔ سیستم» toggle: the central ledger has no project names to hide, and hiding systems would leave nothing
     out = re.sub(r'<a class="tog"[^>]*>.*?</a>', "", _nav_html(params, key, now, fname, error), count=1)
+    x, only = key[4] or (None, None)
+    sy = systems()
+    if len(sy) > 1:  # suggestion 5 (2026-10-07): one system's report; the select sits outside the form, so changing it keeps the period,
+        # and the form carries `s` as a hidden input, so changing the type keeps the system
+        cur = rs.same_period(key, "full")
+        opts = [("", "همهٔ سیستم‌ها")] + [(n, n) for n in sy]
+        o = "".join(f'<option value="{html.escape(rs.q(dict(cur, s=v or None), "/"))}"{" selected" if (v or None) == only else ""}>{html.escape(lab)}</option>'
+                    for v, lab in opts)
+        keep = "(/^#tab-[a-z]+$/.test(location.hash)?location.hash:'')"
+        pick = (f'<label class="syspick" style="display:inline-flex;gap:8px;align-items:center"><span class="lab">سیستم</span>'
+                f'<select aria-label="سیستم" onchange="location.href=this.value+{keep}">{o}</select></label>')
+        out = out.replace("</form>", "</form>" + pick, 1)
     if getattr(ROLE, "v", None) == "owner" and any(p.endswith(MARK) for p in projects_all()):
-        on = key[4] != "all"
+        on = x != "all"
         href = rs.q(dict(rs.same_period(key, "full"), x=None if not on else "all"), "/")
         tip = ("روشن: مصرف پروژه‌هایی که سیستم‌ها غیرمرتبط اعلام کرده‌اند در سهم‌ها شمرده نمی‌شود. با کلیک شمرده می‌شود."
                if on else "خاموش: مصرف پروژه‌های غیرمرتبط هم شمرده می‌شود. با کلیک کنار گذاشته می‌شود.")
@@ -211,12 +244,24 @@ def central_nav_html(params, key, now, fname, error=None):
     return out.replace('<span class="sp"></span>', '<span class="sp"></span>' + systems_link(), 1)
 
 
+_file_name = rs.file_name
+
+
+def central_file_name(data, key, view):
+    only = (key[4] or (None, None))[1]
+    name = _file_name(data, key, view)
+    return name[:-5] + "-" + re.sub(r"[^A-Za-z0-9_-]", "_", only) + ".html" if only else name
+
+
 _render = rs.render
 
 
 def central_render(params, download=False):
     params = {k: v for k, v in params.items() if k not in ("view", "k")}
     out, fname = _render(params, download)
+    only = (central_variant(params) or (None, None))[1]
+    if only:  # the heading says it too, so a saved or printed page cannot be taken for the whole account
+        out = out.replace("</h1>", f' <span class="only">· فقط سیستم «{html.escape(only)}»</span></h1>', 1)
     parts = re.split(r"(<!--keep-->.*?<!--/keep-->)", out, flags=re.S)
     for i in range(0, len(parts), 2):  # odd parts are kept as written: they mean «project», not «system»
         for a, b in WORDS:
@@ -254,7 +299,25 @@ def read_body(handler):
     return json.loads(body.decode("utf-8"))
 
 
-def store_excluded(system, rows, nproj):
+def note_push(st, nbytes, client):
+    """Count what a push weighed (its compressed body), by hour for the last 48 hours: bytes, posts, and a mask of the 5-minute
+    slots that had a push, so /systems can say how much each system sends a day and per run (2026-10-07). `client`: the
+    version of the system's sync tool (eng.SYNC_VERSION there), absent before 2026-10-07."""
+    now = datetime.now(timezone.utc)
+    hk = now.strftime("%Y-%m-%dT%H")
+    bh = st.get("bytes_h") or {}
+    b = bh.get(hk) or [0, 0, 0]
+    b[0] += int(nbytes or 0)
+    b[1] += 1
+    b[2] |= 1 << (now.minute // 5)
+    bh[hk] = b
+    cut = (now - timedelta(hours=48)).strftime("%Y-%m-%dT%H")
+    st["bytes_h"] = {k: v for k, v in bh.items() if k >= cut}
+    if client:
+        st["client"] = str(client)[:40]
+
+
+def store_excluded(system, rows, nproj, nbytes=0, client=None):
     """A system's list of left-out sessions: replace it, and file every row of the system under the right side again."""
     if not isinstance(rows, list) or any(not isinstance(r, list) or len(r) != 1 or not isinstance(r[0], str) or len(r[0]) > 64 for r in rows):
         raise ValueError("excluded_sessions: each row must be one session hash")
@@ -274,6 +337,7 @@ def store_excluded(system, rows, nproj):
             st = json.loads((conn.execute("SELECT value FROM meta WHERE key=?", ("push:" + system,)).fetchone() or ["{}"])[0])
             st["excluded_projects"] = int(nproj or 0)
             st["excluded_sessions"] = len(new)
+            note_push(st, nbytes, client)
             conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("push:" + system, json.dumps(st)))
             conn.execute("COMMIT")
             EXCL[system] = new
@@ -290,7 +354,7 @@ def store_excluded(system, rows, nproj):
     return len(new)
 
 
-def store(system, table, rows):
+def store(system, table, rows, nbytes=0, client=None):
     cols, conflict, has_project = TABLES[table]
     names = [c.strip() for c in cols.split(",")]
     n = len(names)
@@ -320,6 +384,7 @@ def store(system, table, rows):
             st = json.loads((conn.execute("SELECT value FROM meta WHERE key=?", ("push:" + system,)).fetchone() or ["{}"])[0])
             st["last_push_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             st[table] = st.get(table, 0) + len(rows)
+            note_push(st, nbytes, client)
             if table == "usage_snapshots" and rows:  # which system sent the newest official number
                 st["last_snapshot_ms"] = max([st.get("last_snapshot_ms") or 0] + [r[0] for r in rows if isinstance(r[0], int)])
             conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("push:" + system, json.dumps(st)))
@@ -398,7 +463,7 @@ def systems_status(now_utc=None):
     def entry(name):
         return sy.setdefault(name, {"name": name, "responses": 0, "sessions": 0, "first": None, "last": None, "in_window": 0,
                                     "excluded_responses": 0, "push": None, "excluded_projects": 0, "registered": False,
-                                    "last_snapshot_ms": None})
+                                    "last_snapshot_ms": None, "bytes_24": 0, "posts_24": 0, "runs_24": 0, "client": None})
     for proj, n, ns, a, b in rows:
         hidden = proj.endswith(MARK)
         e = entry(proj[:-len(MARK)] if hidden else proj)
@@ -417,6 +482,13 @@ def systems_status(now_utc=None):
         e["push"] = st.get("last_push_utc")
         e["excluded_projects"] = st.get("excluded_projects") or 0
         e["last_snapshot_ms"] = st.get("last_snapshot_ms")
+        e["client"] = st.get("client")
+        cut = (now_utc - timedelta(hours=24)).strftime("%Y-%m-%dT%H")
+        for hk, (nb, npost, mask) in (st.get("bytes_h") or {}).items():
+            if hk > cut:  # the last 24 whole and partial hours
+                e["bytes_24"] += nb
+                e["posts_24"] += npost
+                e["runs_24"] += bin(mask).count("1")
     for e in sy.values():
         pt = _utc(e["push"])
         e["push_min"] = (now_utc - pt).total_seconds() / 60 if pt else None
@@ -461,6 +533,7 @@ td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
 .none{color:var(--muted)}
 ul.notes{margin:0;padding-inline-start:20px;color:var(--ink2);font-size:.92rem}ul.notes li{margin:4px 0}
 bdi.lat{unicode-bidi:isolate}
+code{font-family:Consolas,monospace;direction:ltr;unicode-bidi:isolate;font-size:.86em;background:var(--neutral-bg);padding:0 5px;border-radius:4px}
 @media (max-width:760px){
  thead{display:none}table,tbody,tr,td{display:block;width:100%}
  tr{border-bottom:1px solid var(--border);padding:8px 0}tr:last-child{border-bottom:0}
@@ -483,6 +556,18 @@ SYS_JS = """<script>
  setInterval(function(){if(!document.hidden&&Date.now()-at>60000)location.reload()},5000);
 })();
 </script>"""
+
+
+def size(n):
+    """'۱٫۲ مگابایت': a byte count in Persian, one decimal from kilobytes up."""
+    n = float(n or 0)
+    if n < 1024:
+        return f"{rr.fa(n, 0)} بایت"
+    if n < 1024 * 1024:
+        return f"{rr.fa(n / 1024, 1 if n < 100 * 1024 else 0)} کیلوبایت"
+    if n < 1024 ** 3:
+        return f"{rr.fa(n / 1024 / 1024, 1)} مگابایت"
+    return f"{rr.fa(n / 1024 ** 3, 2)} گیگابایت"
 
 
 def systems_page(now_utc=None):
@@ -511,12 +596,16 @@ def systems_page(now_utc=None):
     lines = []
     for e in reg:
         if e["state"] == "quiet":
-            lines.append(f"{nm(e)} ساکت است: آخرین تماسش {ago(e['push_min'])} بود. معمولاً یعنی آن رایانه خاموش یا در خواب است؛ "
+            lines.append(f"سیستم {nm(e)} ساکت است: آخرین تماسش {ago(e['push_min'])} بود. معمولاً یعنی آن رایانه خاموش یا در خواب است؛ "
                          "با روشن شدنش، مصرف همین فاصله هم فرستاده می‌شود.")
         elif e["state"] == "off":
-            lines.append(f"{nm(e)} بیش از یک روز است که چیزی نفرستاده است (آخرین تماس {ago(e['push_min'])}). ارسال خودکار آن سیستم باید بررسی شود.")
+            lines.append(f"سیستم {nm(e)} بیش از یک روز است که چیزی نفرستاده است (آخرین تماس {ago(e['push_min'])}). ارسال خودکار آن سیستم باید بررسی شود.")
         elif e["state"] == "never":
-            lines.append(f"{nm(e)} کلید دارد، ولی هنوز هیچ داده‌ای نفرستاده است.")
+            lines.append(f"سیستم {nm(e)} کلید دارد، ولی هنوز هیچ داده‌ای نفرستاده است.")
+    stale = [e for e in reg if e["state"] in ("ok", "quiet") and (e["client"] or "") < eng.SYNC_VERSION]
+    if stale:
+        lines.append(("سیستم " if len(stale) == 1 else "سیستم‌های ") + " و ".join(nm(e) for e in stale) + (" نسخهٔ کهنهٔ ابزار ارسال را دارد" if len(stale) == 1 else " نسخهٔ کهنهٔ ابزار ارسال را دارند")
+                     + "؛ کار می‌کند، ولی بهبودهای تازه، از جمله ارسال سبک‌تر، تا یک بار در پوشهٔ ابزار <code>git pull</code> زده نشود به آن نمی‌رسد.")
     if not reg:
         head, band = "هنوز هیچ سیستمی به این سامانه وصل نشده است.", "neutral"
     elif len(ok) == len(reg):
@@ -531,6 +620,12 @@ def systems_page(now_utc=None):
     def tile(label, value, sub):
         return f'<div class="tile"><div class="tl">{label}</div><div class="tv">{value}</div><div class="ts">{sub}</div></div>'
     tiles = ""
+    # how long the push sizes have been measured (since 2026-10-07): the day and month figures are scaled up from that
+    keys_h = [hk for st in push_status().values() for hk in (st.get("bytes_h") or {})]
+    cov_h = 24.0
+    if keys_h:
+        first = datetime.strptime(min(keys_h), "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+        cov_h = min(24.0, max((now - first).total_seconds() / 3600, 0.25))
     lp = max((e for e in sy if e["push"]), key=lambda e: e["push"], default=None)
     if lp:
         t = _utc(lp["push"])
@@ -549,6 +644,31 @@ def systems_page(now_utc=None):
     if S["built"]:
         tiles += tile("ساخت گزارش جاری", rel(datetime.fromtimestamp(S["built"], timezone.utc)),
                       "صفحهٔ گزارش پس از هر دریافت تازه، در چند دقیقه دوباره ساخته می‌شود")
+    tb = sum(e["bytes_24"] for e in sy)
+    if keys_h and cov_h < 1:  # too short to scale up to a day: say what has come so far
+        tiles += tile("حجم دریافت", size(tb), f"از همهٔ سیستم‌ها در {fa(cov_h * 60, 0)} دقیقهٔ گذشته؛ برآورد روزانه پس از یک ساعت اندازه‌گیری می‌آید")
+    elif keys_h:
+        per_day = tb * 24 / cov_h
+        tiles += tile("حجم دریافت روزانه (برآورد)", size(per_day),
+                      f"از همهٔ سیستم‌ها؛ حدود {size(per_day * 30)} در ماه"
+                      + ("" if cov_h >= 24 else f"؛ از {fa(cov_h, 1)} ساعت اندازه‌گیری‌شده"))
+
+    def vol(e):
+        if not e["posts_24"]:
+            return '<span class="none">—</span>'
+        per_run = f'<span class="rel">حدود {size(e["bytes_24"] / max(e["runs_24"], 1))} در هر ارسال</span>'
+        if cov_h < 1:
+            return f'{size(e["bytes_24"])}<span class="rel">در {fa(cov_h * 60, 0)} دقیقهٔ گذشته</span>{per_run}'
+        return f'{size(e["bytes_24"] * 24 / cov_h)}{per_run}'
+
+    def ver(e):
+        if not e["registered"] or e["state"] == "never":
+            return '<span class="none">—</span>'
+        if not e["client"]:
+            return '<span class="badge warn">کهنه</span><span class="rel">پیش از ۱۵ مهر ۱۴۰۵؛ git pull لازم است</span>'
+        if e["client"] < eng.SYNC_VERSION:
+            return f'<span class="badge warn">کهنه</span><span class="rel">git pull لازم است</span>'
+        return '<span class="badge ok">به‌روز</span>'
 
     win = S["window"]
     wl = f" (از {rr.jdm(_loc(win[0]))}، {rr.hm(_loc(win[0]))})" if win else ""
@@ -568,9 +688,11 @@ def systems_page(now_utc=None):
                  f'<td class="n" data-label="داده از"><span class="v">{fy}</span></td>'
                  f'<td class="n" data-label="پاسخ‌ها"><span class="v">{fa(e["responses"]) if e["responses"] else "—"}</span></td>'
                  f'<td class="n" data-label="نشست‌ها"><span class="v">{fa(e["sessions"]) if e["sessions"] else "—"}</span></td>'
-                 f'<td class="n" data-label="پروژهٔ کنارگذاشته"><span class="v">{ex}</span></td></tr>')
+                 f'<td class="n" data-label="پروژهٔ کنارگذاشته"><span class="v">{ex}</span></td>'
+                 f'<td class="n" data-label="حجم ارسال روزانه"><span class="v">{vol(e)}</span></td>'
+                 f'<td data-label="نسخهٔ ابزار"><span class="v">{ver(e)}</span></td></tr>')
     table = (f'<section><h2>سیستم‌ها</h2><table><thead><tr><th>سیستم</th><th>آخرین تماس</th><th>آخرین مصرف Claude Code</th>'
-             f'<th>در پنجرهٔ جاری{wl}</th><th>داده از</th><th>پاسخ‌ها</th><th>نشست‌ها</th><th>پروژهٔ کنارگذاشته</th></tr></thead>'
+             f'<th>در پنجرهٔ جاری{wl}</th><th>داده از</th><th>پاسخ‌ها</th><th>نشست‌ها</th><th>پروژهٔ کنارگذاشته</th><th>حجم ارسال روزانه</th><th>نسخهٔ ابزار</th></tr></thead>'
              f'<tbody>{rows}</tbody></table></section>')
     notes = ('<section><h2>این ستون‌ها چه می‌گویند</h2><ul class="notes">'
              '<li><b>آخرین تماس</b> زمانی است که سیستم آخرین بار به سامانه داده فرستاد. هر سیستم روشن هر ۵ دقیقه می‌فرستد، حتی وقتی مصرف تازه‌ای ندارد. '
@@ -581,6 +703,11 @@ def systems_page(now_utc=None):
              'در بخش «سهم سیستم‌ها» با مصرف صفر و عدد هفتهٔ قبلش می‌آید.</li>'
              '<li><b>آخرین عدد رسمی Claude</b> درصد سقف هفتگی است که Claude Code یکی از سیستم‌ها آخرین بار از Anthropic گرفته و فرستاده است. '
              'برآورد گزارش از همین عدد و مصرف پس از آن ساخته می‌شود.</li>'
+             '<li><b>حجم ارسال روزانه</b> اندازهٔ فشردهٔ داده‌ای است که هر سیستم در یک روز به سامانه می‌فرستد، از روی ارسال‌های ۲۴ ساعت گذشته '
+             '(برای روزی که کامل اندازه‌گیری نشده، به یک روز کامل برگردانده شده است). سربار HTTPS چند درصد به آن می‌افزاید. '
+             'سیستمی که بیشتر روشن است یا بیشتر کار می‌کند، بیشتر می‌فرستد.</li>'
+             '<li><b>نسخهٔ ابزار</b> نسخهٔ ابزار ارسال روی هر سیستم است. «کهنه» یعنی بهبودهای تازهٔ ابزار هنوز به آن سیستم نرسیده است؛ '
+             'در پوشهٔ ابزار روی همان سیستم یک بار دستور <code>git pull</code> زده شود، از نوبت بعدی ارسال اثر می‌کند.</li>'
              '<li>زمان‌ها به وقت تهران است. این صفحه تا وقتی باز است، هر دقیقه خودش را تازه می‌کند.</li></ul></section>')
     nav = f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span><a class="tog" href="/systems">تازه کردن</a></nav>'
     ln = _loc(now)
@@ -676,13 +803,14 @@ class Handler(rs.Handler):
         if not (isinstance(role, tuple) and role[0] == "system"):
             return self._send(401, json.dumps({"ok": False, "error": "key"}), "application/json")
         try:
+            nb = int(self.headers.get("Content-Length") or 0)
             p = read_body(self)
             if p.get("table") == "excluded_sessions":
-                n = store_excluded(role[1], p.get("rows") or [], p.get("projects"))
+                n = store_excluded(role[1], p.get("rows") or [], p.get("projects"), nb, p.get("client"))
             elif p.get("table") not in TABLES:
                 raise ValueError("table")
             else:
-                n = store(role[1], p["table"], p.get("rows") or [])
+                n = store(role[1], p["table"], p.get("rows") or [], nb, p.get("client"))
         except (ValueError, KeyError, json.JSONDecodeError, zlib.error) as e:
             return self._send(400, json.dumps({"ok": False, "error": str(e)}), "application/json")
         except Exception:
@@ -708,6 +836,8 @@ def setup(data_dir):
     rs.render = central_render
     rs.variant = central_variant
     rs.settings_for = central_settings_for
+    rs.var_params = var_params
+    rs.file_name = central_file_name
 
 
 def main(argv=None):

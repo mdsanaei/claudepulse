@@ -160,23 +160,22 @@ WBAR_CSS = """<style>
  .wb-row{grid-template-columns:1fr 1fr;grid-template-areas:"a b" "m m";gap:8px 14px}
  .wb-d{font-size:.9rem}
 }
+@media (max-width:480px){.wb-cd .wb-big{font-size:1.45rem;white-space:normal}}
 </style>"""
 
 WBAR_JS = r"""<script>(function(){var b=document.querySelector(".wbar.live,.wbar.wait");if(!b)return;var F="۰۱۲۳۴۵۶۷۸۹";
 function fa(n){return String(n).replace(/\d/g,function(d){return F[d]})}
 function P(s){var m=s.match(/(\d+)-(\d+)-(\d+)T(\d+):(\d+)(?::(\d+))?/);return new Date(+m[1],m[2]-1,+m[3],+m[4],+m[5],+(m[6]||0))}
 function dhm(x){x=Math.max(0,Math.floor(x));var d=Math.floor(x/1440),h=Math.floor(x%1440/60),m=x%60,p=[];if(d)p.push(fa(d)+" روز");if(h)p.push(fa(h)+" ساعت");if(m)p.push(fa(m)+" دقیقه");return p.length?p.join(" و "):"کمتر از ۱ دقیقه"}
-function z(n){return (n<10?"0":"")+n}
-function cd(x){x=Math.max(0,Math.floor(x/1000));var d=Math.floor(x/86400),h=Math.floor(x%86400/3600),m=Math.floor(x%3600/60),s=x%60;
- return (d?fa(d)+" روز و ":"")+"<bdi>"+fa(z(h)+":"+z(m)+":"+z(s))+"</bdi>"}
+function cd(x){return dhm(x/6e4)}
 var a=P(b.getAttribute("data-s")),e=P(b.getAttribute("data-e")),tot=(e-a)/6e4,q=function(c){return b.querySelector(c)};
 function up(){var now=new Date(),el=Math.min(Math.max((now-a)/6e4,0),tot),f=tot?el/tot:1,pc=(f*100).toFixed(2)+"%";
 q(".wb-fill").style.width=pc;q(".wb-now").style.insetInlineStart=pc;
 if(now>=e){b.classList.remove("live","wait");b.classList.add("done");q(".wb-cd .wb-k").textContent="وضعیت";q(".wb-cd .wb-big").textContent="پایان یافته";
  q(".wb-cap").textContent=dhm(tot)+"، کامل گذشته است";clearInterval(t);return}
-if(now<a){q(".wb-cd .wb-big").innerHTML=cd(a-now);return}
+if(now<a){q(".wb-cd .wb-big").textContent=cd(a-now);return}
 if(b.classList.contains("wait")){b.classList.remove("wait");b.classList.add("live");q(".wb-cd .wb-k").textContent=b.getAttribute("data-until")}
-q(".wb-cd .wb-big").innerHTML=cd(e-now);q(".wb-cap").textContent=dhm(el)+" از "+dhm(tot)+" گذشته ("+fa(Math.floor(f*100))+"٪)"}
+q(".wb-cd .wb-big").textContent=cd(e-now);q(".wb-cap").textContent=dhm(el)+" از "+dhm(tot)+" گذشته ("+fa(Math.floor(f*100))+"٪)"}
 var t=setInterval(up,1000);up()})();</script>"""
 
 
@@ -202,17 +201,14 @@ def period_usage(D, plabel, cap):
     if pts is None or not cap:
         return {"label": f"ارزش معادل API این {plabel}", "value": usd(t["cost_usd"])}
     weeks = D.get("equivalent_full_weeks")
-    return {"label": f"مصرف از ظرفیت این {plabel}", "value": f"{fa(pts / cap * 100, 1)}٪", "meter": pts / cap * 100,
+    only = (D.get("central") or {}).get("only")
+    return {"label": f"مصرف «{only}» از ظرفیت این {plabel}" if only else f"مصرف از ظرفیت این {plabel}", "value": f"{fa(pts / cap * 100, 1)}٪", "meter": pts / cap * 100,
             "sub": f"معادل {fa(weeks or 0, 2)} هفتهٔ پر، از ظرفیت {fa(cap / 100, 2)} هفته"}
 
 
 def cd_text(seconds):
-    """'۲ روز و ۰۳:۲۳:۴۵': the countdown, as the page's script writes it."""
-    x = max(0, int(seconds))
-    d, r = divmod(x, 86400)
-    h, r = divmod(r, 3600)
-    m, s_ = divmod(r, 60)
-    return (f"{fa(d)} روز و " if d else "") + "<bdi>" + ("%02d:%02d:%02d" % (h, m, s_)).translate(FA) + "</bdi>"
+    """'۸ روز و ۹ ساعت و ۱۶ دقیقه': the time left, as the page's script writes it (no seconds, at the owner's request, 2026-10-07)."""
+    return dur_dhm(seconds / 60)
 
 
 def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None, usage=None, b_exact=None):
@@ -254,7 +250,7 @@ def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None, usage=None
     return (f'{WBAR_CSS}<div class="wbar {state}" data-s="{a:%Y-%m-%dT%H:%M:%S}" data-e="{be:%Y-%m-%dT%H:%M:%S}" data-until="{esc(until)}" '
             f'role="group" aria-label="مصرف و زمان مانده">'
             f'<div class="wb-hero">{use}<div class="wb-cd"><span class="wb-k">{key}</span><span class="wb-big">{val}</span>'
-            f'<span class="wb-sub">به وقت {esc(tz)}</span></div></div>'
+            f'<span class="wb-sub">{esc(tz)}</span></div></div>'
             f'<div class="wb-row">'
             f'<div class="wb-pt wb-a"><span class="wb-k">آغاز {word}</span><span class="wb-d">{jfullyear(a)}</span><span class="wb-t">ساعت <b>{hm(a)}</b></span></div>'
             f'<div class="wb-m"><div class="wb-track"><i class="wb-fill" style="width:{pc}"></i>{rs}<b class="wb-now" style="inset-inline-start:{pc}"></b></div>'
@@ -625,7 +621,7 @@ def _make(D):
                   else (f"{PR(top_cost / cost_total)} هزینهٔ {wk} مربوط به این {fa(len(top))} نشست از {fa(tot['sessions'])} نشست است." if cost_total else ""))
     peak_txt = (f"بیشترین مصرف در ساعت‌های {'، '.join(hlab(i) for i in peak3)} بوده است ({PR(sum(hours_usd[i] for i in peak3) / hour_total)} از کل هزینه)." if peak3 else "")
     if rate and not past and O and any(T(r["resumed_at"]) <= gen for r in (C.get("resets") or [])):
-        ptot_txt = (f"مجموع سهم پروژه‌ها {P(sum_pts, 1)} از سقف یک هفته است. این مجموع مصرف پیش از بازنشانی میانهٔ پنجره را هم در بر دارد، "
+        ptot_txt = (f"مجموع سهم پروژه‌ها {P(sum_pts, 1)} از سقف یک هفته است. این مجموع مصرف پیش از بازنشانی رایگان میانهٔ پنجره را هم در بر دارد، "
                     f"پس از عدد رسمی ({P(O['percent'])}) که فقط مصرف پس از بازنشانی را می‌شمارد بیشتر است. ضریب تبدیل کل عدد رسمی را به همین رایانه نسبت می‌دهد؛ "
                     "اگر دستگاه‌های دیگر هم مصرف داشته‌اند، این درصدها بیش از واقع‌اند، ولی نسبت پروژه‌ها به یکدیگر دقیق است.")
     elif rate and not past and O:
@@ -677,13 +673,13 @@ def _make(D):
         if r.get("hit_at"):
             h0, r0 = T(r["hit_at"]), T(r["resumed_at"])
             reset_txt += (f"در این پنجره سقف هفتگی {jfull(h0)} ساعت {hm(h0)} پر شد، ولی کار {dur((r0 - h0).total_seconds() / 60)} بعد دوباره آغاز شد؛ "
-                          "پس شمارندهٔ سقف در این فاصله از نو شروع شده است"
+                          "پس در این فاصله یک بازنشانی رایگان سقف هفتگی به کار رفته و شمارندهٔ سقف از نو شروع شده است"
                           + ("، و عدد رسمی بعدی هم این را تأیید می‌کند. " if r.get("confirmed") else " (هنوز عدد رسمی تازه‌ای این را تأیید نکرده است). "))
         else:
             r0 = T(r["resumed_at"])
-            reset_txt += f"عدد رسمی پس از {jfull(r0)} ساعت {hm(r0)} از {fa(r['level_before'])} درصد پایین آمد؛ پس شمارندهٔ سقف در میانهٔ پنجره بازنشانی شده است. "
+            reset_txt += f"عدد رسمی پس از {jfull(r0)} ساعت {hm(r0)} از {fa(r['level_before'])} درصد پایین آمد؛ پس در میانهٔ پنجره یک بازنشانی رایگان سقف هفتگی به کار رفته است. "
     if resets and consumed is not None:
-        reset_txt += (f"مصرف کل پنجره تا اکنون حدود {fa(consumed)} درصد سقف یک هفته است. ضریب تبدیل فقط از مصرفِ پس از بازنشانی ساخته شده است، "
+        reset_txt += (f"مصرف کل پنجره تا اکنون حدود {fa(consumed)} درصد سقف یک هفته است. ضریب تبدیل فقط از مصرف پس از بازنشانی ساخته شده است، "
                       "چون عدد رسمی فقط همان را می‌شمارد.")
 
     # real cost (subscription)
@@ -765,10 +761,11 @@ def _make(D):
         val_items.append(("قیمت‌ها", f"قیمت‌های API از «{VA['prices_source']}» آمده است. اگر Anthropic قیمتی را تغییر دهد، با به‌روز کردن prices.json همهٔ تاریخچه دوباره وزن‌دهی می‌شود."))
 
     METHOD.insert(2, ("هزینهٔ واقعی", "مبلغ اشتراک (از روی طرح حساب، که Claude Code در تنظیماتش نگه می‌دارد) به نسبت روزها میان هفته‌ها تقسیم می‌شود: "
-                      "سهم یک هفته = مبلغ ماهانه × ۱۲ ÷ ۵۲. هر ۱ درصد سقف یک‌صدم سهم هفته است؛ اگر در هفته‌ای بیش از یک سقف مصرف شود، سهم هفته به نسبت مصرف تقسیم می‌شود. "
+                      "سهم یک هفته = مبلغ ماهانه × ۱۲ ÷ ۵۲. هر ۱ درصد سقف یک‌صدم سهم هفته است؛ اگر در هفته‌ای بیش از یک سقف مصرف شود (با بازنشانی رایگان میانهٔ هفته)، سهم هفته به نسبت مصرف تقسیم می‌شود. "
                       "اگر طرح در میانهٔ هفته عوض شود، هر روز با طرح همان روز حساب می‌شود."))
     METHOD.insert(3, ("بازنشانی در میانهٔ پنجره", "اگر Claude Code پیام رسیدن به سقف هفتگی را ثبت کرده باشد و کار پیش از زمان بازنشانی دوباره ادامه یافته باشد، "
-                      "یا عدد رسمی در میانهٔ پنجره پایین بیاید، شمارنده از نو شروع شده است. در این حالت ضریب تبدیل فقط از مصرفِ پس از آن ساخته می‌شود."))
+                      "یا عدد رسمی در میانهٔ پنجره پایین بیاید، شمارنده از نو شروع شده است. چنین چیزی وقتی رخ می‌دهد که یک بازنشانی رایگان سقف هفتگی، که گاهی در اختیار حساب است، به کار برود. "
+                      "در این حالت ضریب تبدیل فقط از مصرف پس از آن ساخته می‌شود، و مصرف پیش از آن در سقف حساب نمی‌شود ولی در سهم پروژه‌ها و ارزش API می‌آید."))
     FILE_DESC.update({"system-summary.html": "خلاصهٔ سیستم بی‌نام پروژه‌ها، با نمودار؛ برای نشان دادن به دیگران",
                       "system-summary.json": "دادهٔ خلاصهٔ سیستم؛ همان که به گزارش مرکزی فرستاده می‌شود",
                       "claude-monthly-summary.html": "گزارش ماهانه با نمودار",
@@ -1483,7 +1480,11 @@ table.cst td{white-space:nowrap}table.cst th{white-space:normal;min-width:4.5em}
 .phm .hc{display:block;height:22px;border-radius:2px}
 .phm .h0{background:var(--h0)}.phm .h1{background:var(--h1)}.phm .h2{background:var(--h2)}.phm .h3{background:var(--h3)}.phm .h4{background:var(--h4)}.phm .h5{background:var(--h5)}
 @media (max-width:560px){.phm .hh.alt{visibility:hidden}.phm .hc{height:18px}}
-.shrow{display:grid;grid-template-columns:minmax(7em,11em) minmax(0,1fr);gap:4px 14px;align-items:start;padding:6px 0}
+.shrow{display:grid;grid-template-columns:minmax(7em,11em) minmax(0,1fr) 4.6em;gap:4px 12px;align-items:start;padding:6px 0}
+.shrow .shw{position:relative;min-width:0}
+.shrow .sht{font-weight:700;font-size:.86rem;padding-top:5px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.shrow.wk .sht{padding-top:0;font-size:.76rem;font-weight:600}
+.shlim{position:absolute;top:-3px;height:20px;border-inline-start:1.5px dashed var(--ink2);z-index:1;pointer-events:none}
 .shrow .shl{font-size:.82rem;color:var(--ink2);padding-top:5px}
 .shrow.wk{padding:2px 0}.shrow.wk .shl{padding-top:0;font-size:.76rem}.shrow.wk.inr .shl{color:var(--ink);font-weight:700}
 .shb{min-width:0}
@@ -1492,9 +1493,10 @@ table.cst td{white-space:nowrap}table.cst th{white-space:normal;min-width:4.5em}
 .shb .sbar i:first-child{border-radius:0 6px 6px 0}.shb .sbar i:last-child{border-radius:6px 0 0 6px}.shb .sbar i:only-child{border-radius:6px}
 .shb .slab{display:flex;gap:2px;margin-top:3px;font-size:.8rem;line-height:1.35;font-variant-numeric:tabular-nums}
 .shb .slab span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center}
+.shb .slab span.sall{flex:none;overflow:visible;text-align:start}
 .shb.sm .sbar{height:14px}.shb.sm .sbar i:first-child{border-radius:0 3px 3px 0}.shb.sm .sbar i:last-child{border-radius:3px 0 0 3px}.shb.sm .sbar i:only-child{border-radius:3px}
 .shb.sm .slab{font-size:.7rem;margin-top:1px;color:var(--ink2)}
-@media (max-width:560px){.shrow{grid-template-columns:minmax(0,1fr)}.shrow .shl{padding-top:0}table.cst .usdc{display:none}}
+@media (max-width:560px){.shrow{grid-template-columns:minmax(0,1fr) auto}.shrow .shl{padding-top:0;grid-column:1/-1}.shrow .sht{padding-top:0}table.cst .usdc{display:none}}
 </style>"""
 
 FAMILY = {"fable": ("m1", "Fable"), "sonnet": ("m2", "Sonnet"), "opus": ("m3", "Opus"), "haiku": ("mo", "سایر"), "other": ("mo", "سایر")}
@@ -1532,7 +1534,7 @@ def compare_html(D, pc, pct, ctx):
         return P(v, 1) if pctc else usd(v)
 
     out = [CMP_CSS]
-    out.append(_share_html(D, pc, ctx, a, upto, pend))
+    out.append(_share_html(D, pc, pct, ctx, a, upto, pend))
     out.append(_pairs_html(D, C, pc, pctc, ctx, a, upto, pend))
     out.append(_trend_html(D, pc, pct, ctx))
     out.append(_cum_html(D, C, pc, pctc, F, a, upto, pend))
@@ -1553,8 +1555,9 @@ def _fold(vals, pc, D):
     return named
 
 
-def _sbar(items, small=False):
-    """One 100 % bar of the projects' shares, with a row of labels under it that follows the same proportions."""
+def _sbar(items, small=False, frac=1.0):
+    """One bar of the projects' shares, `frac` of the full width long (its length is the whole usage, against the longest bar
+    beside it), with a row of labels under it that follows the same proportions."""
     tot = sum(v for _, _, v in items)
     if tot <= 0:
         return ""
@@ -1564,13 +1567,17 @@ def _sbar(items, small=False):
             continue
         r = v / tot
         segs += f'<i class="{k}" style="flex:{r:.5f} 1 0" data-tip="{esc(f"{n}: {share(r)} از کل، {usd(v)} ارزش API")}"></i>'
-        lab = (f'<bdi class="lat">{esc(n)}</bdi> <b>{share(r)}</b>' if r >= 0.14 and not small
-               else f"<b>{share(r)}</b>" if r >= (0.06 if small else 0.05) else "")
+        w = r * frac
+        lab = (f'<bdi class="lat">{esc(n)}</bdi> <b>{share(r)}</b>' if w >= 0.14 and not small
+               else f"<b>{share(r)}</b>" if w >= (0.06 if small else 0.05) else "")
         labs += f'<span style="flex:{r:.5f} 1 0">{lab}</span>'
-    return f'<div class="shb{" sm" if small else ""}"><div class="sbar">{segs}</div><div class="slab">{labs}</div></div>'
+    if not small and frac < 0.5:  # too short to write under each segment: one line of every share instead
+        labs = '<span class="sall">' + " · ".join(f'<bdi class="lat">{esc(n)}</bdi> <b>{share(v / tot)}</b>' for k, n, v in items if v > 0) + "</span>"
+    return (f'<div class="shb{" sm" if small else ""}" style="width:{max(frac, 0.004) * 100:.2f}%">'
+            f'<div class="sbar">{segs}</div><div class="slab">{labs}</div></div>')
 
 
-def _share_html(D, pc, ctx, a, upto, pend):
+def _share_html(D, pc, pct, ctx, a, upto, pend):
     """Each project's share of the whole usage (2026-10-07, the owner's «سهم هر سیستم به نسبت دو سیستم دیگر»): one 100 % bar
     for this period and one for the previous, a table of the shares and their change, and the shares of the recent weeks.
     A short copy (`sshare`) goes to the summary tab. Shares are of API-equivalent dollars, the same as «سهم از مصرف»."""
@@ -1605,11 +1612,23 @@ def _share_html(D, pc, ctx, a, upto, pend):
         moves = sorted(((v / tc - next((y[2] for y in pi if y[1] == n), 0) / tp, n) for _, n, v in ci), reverse=True)
         if moves and moves[0][0] >= 0.02:
             lines.append(f'بیشترین افزایش سهم را <bdi class="lat">{esc(moves[0][1])}</bdi> داشته است ({fa(moves[0][0] * 100, 0)} واحد درصد).')
-    lines.append("سهم‌ها از ارزش معادل API حساب شده‌اند.")
+    lines.append("طول هر نوار کل مصرف آن بازه است و عدد کنارش همان را می‌گوید" + (" (درصد از سقف هفتگی)" if pct and all(p.get("est_pct_points") is not None for p in D.get("projects") or []) else " (ارزش معادل API)")
+                 + "؛ رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از همان مصرف‌اند. سهم‌ها از ارزش معادل API حساب شده‌اند.")
 
-    def row(label, items):
-        return f'<div class="shrow"><div class="shl">{esc(label)}</div>{_sbar(items)}</div>'
-    pair = row(cur_lt, ci) + (row(prev_l + (" (کامل)" if running else ""), pi) if has_prev else "")
+    # how long each bar is: the whole usage of its period in the page's unit, so a lighter period has a shorter bar
+    pv_cur = [p.get("est_pct_points") for p in D.get("projects") or []]
+    upct = pct and all(v is not None for v in pv_cur)
+    tot_c = sum(pv_cur) if upct else tc
+    tot_p = sum((ctx.get("prev_full") or {}).values()) if has_prev else 0
+    if pct and not upct:
+        tot_p = tp  # the previous period in the page's unit only goes with the same unit here
+    fmt_t = (lambda v: P(v, 0 if v >= 10 else 1)) if upct else usd
+    big = max(tot_c, tot_p) or 1
+
+    def row(label, items, t, frac):
+        return (f'<div class="shrow"><div class="shl">{esc(label)}</div><div class="shw">{_sbar(items, False, frac)}</div>'
+                f'<div class="sht">{fmt_t(t)}</div></div>')
+    pair = row(cur_lt, ci, tot_c, tot_c / big) + (row(prev_l + (" (کامل)" if running else ""), pi, tot_p, tot_p / big) if has_prev else "")
     lg = legend_html([(k, f'<bdi class="lat">{esc(n)}</bdi>') for k, n, v in ci if v > 0 or (has_prev and any(y[1] == n and y[2] > 0 for y in pi))])
 
     trs = ""
@@ -1632,18 +1651,27 @@ def _share_html(D, pc, ctx, a, upto, pend):
     W = D.get("trend_weeks") or []
     wk = ""
     if len(W) >= 2:
-        for w in W:
+        wpct = pct and all(w.get("pct_points") is not None for w in W)
+        tots = [(w["pct_points"] if wpct else w["cost_usd"]) or 0 for w in W]
+        ymax = max(tots + ([100] if wpct else [])) or 1
+        lim = f'<b class="shlim" style="inset-inline-start:{100 / ymax * 100:.2f}%"></b>' if wpct else ""
+        for w, t in zip(W, tots):
             wa, wb = T(w["start"]), T(w["end"])
             items = _fold({n: x.get("cost_usd") or 0 for n, x in w["by_project"].items()}, pc, D)
             lab = f"{jdm(wa)} تا {jdm(wb - dt.timedelta(minutes=1))}" + (" (تا اکنون)" if w.get("partial") else "")
             inr = wa < pend and wb > a
-            bar = _sbar(items, True) or '<div class="shb sm"><span class="pm">بی‌مصرف</span></div>'
-            wk += f'<div class="shrow wk{" inr" if inr else ""}"><div class="shl">{esc(lab)}</div>{bar}</div>'
-        wk = (f'<h3>سهم هر پروژه در {fa(len(W))} پنجرهٔ هفتگی اخیر</h3><p class="note">هر نوار یک پنجرهٔ هفتگی Claude است و کل مصرف همان هفته را '
-              f'۱۰۰٪ می‌گیرد؛ پس این نوارها جابه‌جایی سهم‌ها را نشان می‌دهند، نه بالا و پایین رفتن مصرف را. هفته‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.</p>{wk}')
+            bar = _sbar(items, True, t / ymax) or '<span class="pm">بی‌مصرف</span>'
+            tt = ("≈" if wpct and w.get("calibration") == "borrowed" else "") + (P(t, 0) if wpct else usd(t))
+            wk += (f'<div class="shrow wk{" inr" if inr else ""}"><div class="shl">{esc(lab)}</div><div class="shw">{lim}{bar}</div>'
+                   f'<div class="sht">{tt}</div></div>')
+        wk = (f'<h3>سهم هر پروژه در {fa(len(W))} پنجرهٔ هفتگی اخیر</h3><p class="note">هر نوار یک پنجرهٔ هفتگی Claude است. '
+              + ("طول نوار مصرف کل آن هفته از سقف هفتگی است و عدد کنارش همان را می‌گوید؛ خط‌چین عمودی سقف ۱۰۰٪ است. " if wpct
+                 else "طول نوار ارزش معادل API کل آن هفته است و عدد کنارش همان را می‌گوید. ")
+              + "رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از مصرف همان هفته‌اند. هفته‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.</p>"
+              + wk)
 
     full = (f'<section id="pshare"><h2>سهم هر پروژه از کل مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{pair}{table}{wk}</section>')
-    short_ = (f'<section id="sshare"><h2>سهم پروژه‌ها از مصرف {esc(cur_l)}</h2><p class="lede">{first}</p>{row(cur_lt, ci)}'
+    short_ = (f'<section id="sshare"><h2>سهم پروژه‌ها از مصرف {esc(cur_l)}</h2><p class="lede">{first}</p>{row(cur_lt, ci, tot_c, 1.0)}'
               f'<p class="note"><a href="#tab-projects">مقایسه با {esc(prev_l)} و با هفته‌های اخیر، در زبانهٔ «{esc(TAB_TITLE["projects"])}»</a></p></section>')
     return short_ + full
 
@@ -1747,7 +1775,7 @@ def _trend_html(D, pc, pct, ctx):
         approx = "≈" if w.get("calibration") == "borrowed" else ""
         lab = jdm(wa) + ("<br>تا اکنون" if w.get("partial") else ("<br>بازنشانی" if w.get("resets") else ""))
         ttip = f"{span}: {fmt(t)}" + (f"، {usd(w['cost_usd'])} ارزش API" if wpct else "") + (" (تا اکنون)" if w.get("partial") else "") \
-            + (f"؛ {fa(w['resets'])} بار بازنشانی میانهٔ هفته" if w.get("resets") else "") + ("؛ ضریب از نزدیک‌ترین هفتهٔ اندازه‌گیری‌شده" if approx else "")
+            + (f"؛ {fa(w['resets'])} بار بازنشانی رایگان میانهٔ هفته" if w.get("resets") else "") + ("؛ ضریب از نزدیک‌ترین هفتهٔ اندازه‌گیری‌شده" if approx else "")
         cols += (f'<div class="wc {cls.strip()}" data-tip="{esc(ttip)}"><div class="ws" style="height:{h:.2f}%">{seg_html}</div>'
                  f'<div class="wt" style="bottom:{h:.2f}%">{approx}{fa(t, 0) + "٪" if wpct else fa(t, 0)}</div><div class="wl">{lab}</div></div>')
     lim = f'<div class="lim" style="bottom:{100 / ymax * 100:.2f}%"><span dir="rtl">سقف هفتگی ۱۰۰٪</span></div>' if wpct else ""
@@ -1758,7 +1786,7 @@ def _trend_html(D, pc, pct, ctx):
         avg = sum(done) / len(done)
         lines.append(f"میانگین {fa(len(done))} پنجرهٔ کامل {P(avg, 0) if wpct else usd(avg)} است.")
     if wpct and any(t > 100 for t in tot):
-        lines.append("ستونی که از ۱۰۰٪ بالاتر رفته، بازنشانی میانهٔ هفته داشته است و مصرف پیش و پس از آن هر دو شمرده شده است.")
+        lines.append("ستونی که از ۱۰۰٪ بالاتر رفته، در آن هفته یک بازنشانی رایگان سقف هفتگی به کار رفته است و مصرف پیش و پس از آن هر دو شمرده شده است.")
     lines.append("ستون‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.")
     allp = [(slots[n], f'<bdi class="lat">{esc(n)}</bdi>') for n in named] + ([("so", "سایر پروژه‌ها" if len(other) > 1 else f'<bdi class="lat">{esc(other[0])}</bdi>')] if other else [])
     return (f'<section id="ptrend"><h2>پروژه‌ها در هفته‌های اخیر</h2><p class="lede">{esc(" ".join(lines))}</p>'
@@ -1934,7 +1962,7 @@ def render_monthly_html(D):
     tiles += tile("ارزش معادل API", usd(tot["cost_usd"]), f"{fa(tot['responses'])} پاسخ، {fa(tot['sessions'])} نشست")
     wrows = "".join("<tr>" + "".join(f'<td{" class=n" if i in (1, 2, 3) else ""}>{c}</td>' for i, c in enumerate(r)) + "</tr>" for r in _mweeks_rows(D))
     weeks = (f'<section id="weeks"><h2>هفته‌های این بازه</h2><p class="lede">هفته‌ها همان پنجره‌های سقف هفتگی Claude‌اند؛ هفتهٔ اول و آخر ممکن است فقط بخشی در این بازه باشند.</p>'
-             f'<div class="inner"><table><thead><tr><th>هفته</th><th>از سقف هفتگی</th><th>ارزش معادل API</th><th>ضریب (هر ۱٪)</th><th>منبع ضریب</th><th>بازنشانی میانهٔ هفته</th></tr></thead>'
+             f'<div class="inner"><table><thead><tr><th>هفته</th><th>از سقف هفتگی</th><th>ارزش معادل API</th><th>ضریب (هر ۱٪)</th><th>منبع ضریب</th><th>بازنشانی رایگان میانهٔ هفته</th></tr></thead>'
              f'<tbody>{wrows}</tbody></table></div></section>')
     unit_pct = g["weeks_eq"] is not None
     proj = ""
@@ -2163,6 +2191,9 @@ def hidden_html(D):
     if not H:
         return ""
     weekly = D.get("kind") not in ("monthly", "period")
+    only = (D.get("central") or {}).get("only")
+    if only:
+        return only_html(D, H, only, weekly)
     who = []
     for p in H.get("projects") or []:
         if p.get("system"):
@@ -2180,6 +2211,27 @@ def hidden_html(D):
         body += "سهم‌ها، روزها و ساعت‌ها بی‌این مصرف حساب شده‌اند."
     return (f'<div class="callout hidden-note" role="note"><!--keep--><p class="vl">کنار گذاشته</p>'
             f'<h2>بخشی از مصرف کنار گذاشته شده است</h2><p>{esc(body)}</p><!--/keep--></div>')
+
+
+def only_html(D, H, only, weekly):
+    """The central report limited to one system (suggestion 5, 2026-10-07): what the page shows and what stays the account's."""
+    others = [p for p in H.get("projects") or [] if not p.get("unrelated")]
+    amount = (f"{fa(H['pct_points'], 1)} درصد از سقف هفتگی، با ارزش معادل API {usd(H['cost_usd'])}" if H.get("pct_points") is not None
+              else f"ارزش معادل API {usd(H['cost_usd'])}")
+    names = [f"«{p['system']}»" for p in others]
+    who = ("سیستم " if len(names) == 1 else "سیستم‌های ") + (" و ".join(names) if len(names) < 3 else "، ".join(names[:-1]) + " و " + names[-1]) if names else ""
+    if any(p.get("unrelated") for p in H.get("projects") or []):
+        who = (who + " و " if who else "") + "پروژه‌های غیرمرتبط"
+    body = (f"روزها، ساعت‌ها، مدل‌ها، نشست‌ها، ابزارها و سهم‌ها فقط مصرف سیستم «{only}» را نشان می‌دهند. "
+            f"مصرف {who} در این صفحه شمرده نشده است: {amount}، "
+            f"یعنی {fa(H['share_of_cost'] * 100, 1)}٪ از کل مصرف این {'پنجره' if weekly else 'بازه'}. ")
+    if weekly:
+        body += "سقف هفتگی، عدد رسمی، برآورد کنونی و پیش‌بینی همچنان مال کل حساب‌اند، چون سقف برای همهٔ سیستم‌ها یکی است."
+    else:
+        body += ("عدد بزرگ بالای صفحه سهم همین سیستم از ظرفیت کل حساب در این بازه است. "
+                 "درصدها از ضریب تبدیل هر پنجرهٔ هفتگی ساخته شده‌اند، که از مصرف همهٔ سیستم‌ها به دست می‌آید، چون سقف برای همهٔ سیستم‌ها یکی است.")
+    return (f'<div class="callout hidden-note" role="note"><!--keep--><p class="vl">فقط یک سیستم</p>'
+            f'<h2>این گزارش فقط سیستم «{esc(only)}» است</h2><p>{esc(body)}</p><!--/keep--></div>')
 
 
 def problems_box_html(D, rate):

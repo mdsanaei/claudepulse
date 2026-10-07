@@ -172,6 +172,11 @@ def settings_for(var):
     return eng.load_settings()
 
 
+def var_params(var):
+    """The query parameters that name a variant, for the picker's links and form (the central server's carry more)."""
+    return {"x": var}
+
+
 def resolved(params, now):
     """The period the request names, with custom dates filled in: (type, offset, from, to, variant)."""
     t = params.get("type") or "claude_week"
@@ -190,7 +195,7 @@ def resolved(params, now):
 def same_period(key, view):
     """The query string of a period, as the nav links and tabs use it."""
     t, off, fj, tj, var = key
-    return {"type": t, "offset": off or None, "from": fj, "to": tj, "view": "system" if view == "system" else None, "x": var}
+    return {"type": t, "offset": off or None, "from": fj, "to": tj, "view": "system" if view == "system" else None, **var_params(var)}
 
 
 def downloads_dir():
@@ -215,7 +220,7 @@ def nav_html(params, key, now, fname, error=None):
     t, off, fj, tj, var = key
     view = params.get("view") or "full"
     path = "/"
-    base = {"type": t, "view": view if view == "system" else None, "x": var}
+    base = {"type": t, "view": view if view == "system" else None, **var_params(var)}
     opts = "".join(f'<option value="{k}"{" selected" if k == t else ""}>{lab}</option>' for k, lab in TYPES)
     today = jalali.fmt_jdate(now)
     if t == "custom":
@@ -240,8 +245,8 @@ def nav_html(params, key, now, fname, error=None):
         nxt_ok = off > 0
     cur = same_period(key, view)
     toggle = q({**cur, "view": None if view == "system" else "system"}, path)
-    hidden = ('<input type="hidden" name="view" value="system">' if view == "system" else "") + (
-        f'<input type="hidden" name="x" value="{html.escape(var)}">' if var else "")
+    hidden = ('<input type="hidden" name="view" value="system">' if view == "system" else "") + "".join(
+        f'<input type="hidden" name="{k}" value="{html.escape(v)}">' for k, v in var_params(var).items() if v)
     err = f'<span class="err">{html.escape(error)}</span>' if error else ""
     dl = q(cur, "/download")
     save = (f'<a class="save" id="dl" href="{html.escape(dl)}" download="{html.escape(fname)}" '
