@@ -263,8 +263,8 @@ def central_nav_html(params, key, now, fname, error=None):
                if on else "خاموش: مصرف پروژه‌های غیرمرتبط هم شمرده می‌شود. با کلیک کنار گذاشته می‌شود.")
         link = (f'<!--keep--><a class="tog xt" href="{html.escape(href)}" title="{html.escape(tip)}">'
                 f'{"☑" if on else "☐"} کنار گذاشتن نتایج پروژه‌های غیرمرتبط</a><!--/keep-->')
-        out = out.replace('<span class="sp"></span>', '<span class="sp"></span>' + link, 1)
-    return out.replace('<span class="sp"></span>', '<span class="sp"></span>' + systems_link(), 1)
+        out = out.replace("<!--r2-->", link, 1)
+    return out.replace("<!--r1-->", systems_link(), 1)
 
 
 _file_name = rs.file_name

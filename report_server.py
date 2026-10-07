@@ -57,7 +57,10 @@ NAV_CSS = """<style>
 @media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){--nav-bg:#1b3f6b;--nav-line:rgba(255,255,255,.32)}}
 :root[data-theme="dark"]{--nav-bg:#1b3f6b;--nav-line:rgba(255,255,255,.32)}
 nav.pick{display:flex;flex-wrap:wrap;gap:10px;align-items:center;background:var(--nav-bg);color:var(--nav-ink);border-radius:14px;
- padding:11px 14px;margin:0 0 18px;font-size:.98rem;box-shadow:0 2px 10px rgba(0,0,0,.18)}
+ padding:12px 16px;margin:0 0 18px;font-size:.98rem;box-shadow:0 2px 10px rgba(0,0,0,.18)}
+nav.pick .pr{display:flex;flex-wrap:wrap;gap:10px;align-items:center;flex-basis:100%;min-width:0}
+nav.pick .pr2{border-top:1px solid rgba(255,255,255,.16);padding-top:10px}
+nav.pick .pr2 .lab{font-weight:600;opacity:.8}
 nav.pick form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0}
 nav.pick .lab{font-weight:700;white-space:nowrap}
 nav.pick select,nav.pick input,nav.pick button,nav.pick a{font:inherit;font-size:.95rem;border-radius:9px;padding:7px 12px;line-height:1.4}
@@ -275,11 +278,16 @@ def nav_html(params, key, now, fname, error=None):
            f'{"☑" if on else "☐"} اگر مدل تازه به کار رفته بود</a>')
     save = (f'<a class="save" id="dl" href="{html.escape(dl)}" download="{html.escape(fname)}" '
             f'title="همین گزارش با همهٔ زبانه‌ها، بی‌این نوار، در یک فایل HTML مستقل">ذخیرهٔ HTML</a>')
-    return (f'{NAV_CSS}<nav class="pick" aria-label="انتخاب بازه">'
+    # two rows (2026-10-07, when the bar had grown to two lines on its own): which period on the first, how to show it on
+    # the second; the central server adds its system select after the form, its status link at <!--r1-->, and its
+    # left-out projects switch at <!--r2-->
+    return (f'{NAV_CSS}<nav class="pick" aria-label="انتخاب بازه"><div class="pr">'
             f'<form method="get" action="{path}"><span class="lab">بازهٔ گزارش</span><select name="type" onchange="this.form.submit()" aria-label="نوع بازه">{opts}</select>{dates}{hidden}</form>'
             f'<a href="{html.escape(prev_l)}">→ قبلی</a><a class="{"" if nxt_ok else "off"}" href="{html.escape(next_l)}">بعدی ←</a>'
-            f'<a href="{html.escape(now_l)}">اکنون</a><span class="sp"></span>'
-            f'<a class="tog" href="{html.escape(toggle)}">{"گزارش کامل" if view == "system" else "خلاصهٔ سیستم (بی‌نام پروژه‌ها)"}</a>{scn}{save}{err}</nav>'
+            f'<a href="{html.escape(now_l)}">اکنون</a><span class="sp"></span><!--r1--></div>'
+            f'<div class="pr pr2"><span class="lab">نمایش</span>'
+            f'<a class="tog" href="{html.escape(toggle)}">{"گزارش کامل" if view == "system" else "خلاصهٔ سیستم (بی‌نام پروژه‌ها)"}</a><!--r2-->{scn}'
+            f'<span class="sp"></span>{save}</div>{err}</nav>'
             + dl_message(fname))
 
 

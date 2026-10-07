@@ -1620,10 +1620,9 @@ table.cst td{white-space:nowrap}table.cst th{white-space:normal;min-width:4.5em}
 .shrow{display:grid;grid-template-columns:minmax(7em,11em) minmax(0,1fr) 4.6em;gap:4px 12px;align-items:start;padding:6px 0}
 .shrow .shw{position:relative;min-width:0}
 .shrow .sht{font-weight:700;font-size:.86rem;padding-top:5px;font-variant-numeric:tabular-nums;white-space:nowrap}
-.shrow.wk .sht{padding-top:0;font-size:.76rem;font-weight:600}
-.shlim{position:absolute;top:-3px;height:20px;border-inline-start:1.5px dashed var(--ink2);z-index:1;pointer-events:none}
+.shlim{position:absolute;top:-4px;height:38px;border-inline-start:1.5px dashed var(--ink2);z-index:1;pointer-events:none}
 .shrow .shl{font-size:.82rem;color:var(--ink2);padding-top:5px}
-.shrow.wk{padding:2px 0}.shrow.wk .shl{padding-top:0;font-size:.76rem}.shrow.wk.inr .shl{color:var(--ink);font-weight:700}
+.shrow.wk{padding:4px 0}.shrow.wk .sht{font-weight:600}.shrow.wk.inr .shl,.shrow.wk.inr .sht{color:var(--ink);font-weight:700}
 .shb{min-width:0}
 .shb .sbar{display:flex;gap:2px;height:30px}
 .shb .sbar i{display:block;height:100%;min-width:3px}
@@ -1790,9 +1789,12 @@ def _sbar(items, small=False, frac=1.0):
 
 
 def _share_html(D, pc, pct, ctx, a, upto, pend):
-    """Each project's share of the whole usage (2026-10-07, the owner's «سهم هر سیستم به نسبت دو سیستم دیگر»): one 100 % bar
-    for this period and one for the previous, a table of the shares and their change, and the shares of the recent weeks.
-    A short copy (`sshare`) goes to the summary tab. Shares are of API-equivalent dollars, the same as «سهم از مصرف»."""
+    """Each project's share of the whole usage (2026-10-07, the owner's «سهم هر سیستم به نسبت دو سیستم دیگر»): a bar for
+    each of the recent Claude windows, newest on top, and on a page of another period one bar for this period and one for
+    the previous above them. The Claude-window page has no such pair, since its two bars were the top two weeks again, and
+    no page has the table of shares any more (both removed at the owner's request the same afternoon); the lede says the
+    shares and their change. A short copy (`sshare`) goes to the summary tab. Shares are of API-equivalent dollars, the
+    same as «سهم از مصرف»."""
     cur = {p["name"]: p.get("cost_usd") or 0 for p in D.get("projects") or []}
     if sum(cur.values()) <= 0:
         return ""
@@ -1824,8 +1826,11 @@ def _share_html(D, pc, pct, ctx, a, upto, pend):
         moves = sorted(((v / tc - next((y[2] for y in pi if y[1] == n), 0) / tp, n) for _, n, v in ci), reverse=True)
         if moves and moves[0][0] >= 0.02:
             lines.append(f'بیشترین افزایش سهم را <bdi class="lat">{esc(moves[0][1])}</bdi> داشته است ({fa(moves[0][0] * 100, 0)} واحد درصد).')
-    lines.append("طول هر نوار کل مصرف آن بازه است و عدد کنارش همان را می‌گوید" + (" (درصد از سقف هفتگی)" if pct and all(p.get("est_pct_points") is not None for p in D.get("projects") or []) else " (ارزش معادل API)")
-                 + "؛ رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از همان مصرف‌اند. سهم‌ها از ارزش معادل API حساب شده‌اند.")
+    window = D.get("kind") not in ("period", "monthly")  # the Claude-window page: its period is the top week of the chart
+    if not window:
+        lines.append("طول هر نوار کل مصرف آن بازه است و عدد کنارش همان را می‌گوید" + (" (درصد از سقف هفتگی)" if pct and all(p.get("est_pct_points") is not None for p in D.get("projects") or []) else " (ارزش معادل API)")
+                     + "؛ رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از همان مصرف‌اند.")
+    lines.append("سهم‌ها از ارزش معادل API حساب شده‌اند.")
 
     # how long each bar is: the whole usage of its period in the page's unit, so a lighter period has a shorter bar
     pv_cur = [p.get("est_pct_points") for p in D.get("projects") or []]
@@ -1843,23 +1848,6 @@ def _share_html(D, pc, pct, ctx, a, upto, pend):
     pair = row(cur_lt, ci, tot_c, tot_c / big) + (row(prev_l + (" (کامل)" if running else ""), pi, tot_p, tot_p / big) if has_prev else "")
     lg = legend_html([(k, f'<bdi class="lat">{esc(n)}</bdi>') for k, n, v in ci if v > 0 or (has_prev and any(y[1] == n and y[2] > 0 for y in pi))])
 
-    trs = ""
-    for k, n, v in ci:
-        pv = next((y[2] for y in pi if y[1] == n), 0)
-        rc, rp = v / tc, (pv / tp if has_prev else None)
-        if v <= 0 and not pv:
-            continue
-        if rp is None:
-            chg = "—"
-        else:
-            d = (rc - rp) * 100
-            chg = "تقریباً بی‌تغییر" if abs(d) < 0.5 else f"{fa(abs(d), 0)} واحد درصد {'بیشتر' if d > 0 else 'کمتر'}"
-        trs += (f'<tr><td class="nm"><span class="dot {k}"></span><bdi class="lat">{esc(n)}</bdi></td><td class="n"><b>{share(rc)}</b></td>'
-                + (f'<td class="n">{share(rp)}</td><td>{chg}</td>' if has_prev else "") + f'<td class="n usdc">{usd(v) if v >= 0.005 else "۰ دلار"}</td></tr>')
-    table = (f'<div class="inner"><table class="cst"><thead><tr><th>پروژه</th><th>سهم در {esc(cur_l)}</th>'
-             + (f'<th>سهم در {esc(prev_l)}</th><th>تغییر سهم</th>' if has_prev else "")
-             + f'<th class="usdc">ارزش معادل API در {esc(cur_l)}</th></tr></thead><tbody>{trs}</tbody></table></div>')
-
     W = D.get("trend_weeks") or []
     wk = ""
     if len(W) >= 2:
@@ -1867,24 +1855,25 @@ def _share_html(D, pc, pct, ctx, a, upto, pend):
         tots = [(w["pct_points"] if wpct else w["cost_usd"]) or 0 for w in W]
         ymax = max(tots + ([100] if wpct else [])) or 1
         lim = f'<b class="shlim" style="inset-inline-start:{100 / ymax * 100:.2f}%"></b>' if wpct else ""
-        for w, t in zip(W, tots):
+        for w, t in reversed(list(zip(W, tots))):  # the newest window on top
             wa, wb = T(w["start"]), T(w["end"])
             items = _fold({n: x.get("cost_usd") or 0 for n, x in w["by_project"].items()}, pc, D)
             lab = f"{jdm(wa)} تا {jdm(wb - dt.timedelta(minutes=1))}" + (" (تا اکنون)" if w.get("partial") else "")
             inr = wa < pend and wb > a
-            bar = _sbar(items, True, t / ymax) or '<span class="pm">بی‌مصرف</span>'
+            bar = _sbar(items, False, t / ymax) or '<span class="pm">بی‌مصرف</span>'
             tt = ("≈" if wpct and w.get("calibration") == "borrowed" else "") + (P(t, 0) if wpct else usd(t))
             wk += (f'<div class="shrow wk{" inr" if inr else ""}"><div class="shl">{esc(lab)}</div><div class="shw">{lim}{bar}</div>'
                    f'<div class="sht">{tt}</div></div>')
-        wk = (f'<h3>سهم هر پروژه در {fa(len(W))} پنجرهٔ هفتگی اخیر</h3><p class="note">هر نوار یک پنجرهٔ هفتگی Claude است. '
+        wk = (("" if window else f'<h3>سهم هر پروژه در {fa(len(W))} پنجرهٔ هفتگی اخیر</h3>')
+              + f'<p class="note">هر نوار یک پنجرهٔ هفتگی Claude است، تازه‌ترین در بالا. '
               + ("طول نوار مصرف کل آن هفته از سقف هفتگی است و عدد کنارش همان را می‌گوید؛ خط‌چین عمودی سقف ۱۰۰٪ است. " if wpct
                  else "طول نوار ارزش معادل API کل آن هفته است و عدد کنارش همان را می‌گوید. ")
-              + "رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از مصرف همان هفته‌اند. هفته‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.</p>"
+              + "رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از مصرف همان هفته‌اند." + ("" if window else " هفته‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.") + "</p>"
               + wk)
 
-    full = (f'<section id="pshare"><h2>سهم هر پروژه از کل مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{pair}{table}{wk}</section>')
+    full = (f'<section id="pshare"><h2>سهم هر پروژه از کل مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{"" if window and wk else pair}{wk}</section>')
     short_ = (f'<section id="sshare"><h2>سهم پروژه‌ها از مصرف {esc(cur_l)}</h2><p class="lede">{first}</p>{row(cur_lt, ci, tot_c, 1.0)}'
-              f'<p class="note"><a href="#tab-projects">مقایسه با {esc(prev_l)} و با هفته‌های اخیر، در زبانهٔ «{esc(TAB_TITLE["projects"])}»</a></p></section>')
+              f'<p class="note"><a href="#tab-projects">مقایسه با {"" if window else esc(prev_l) + " و با "}هفته‌های اخیر، در زبانهٔ «{esc(TAB_TITLE["projects"])}»</a></p></section>')
     return short_ + full
 
 
@@ -2896,23 +2885,29 @@ TAB_OF = {sid: k for k, _, ids in TABS for sid in ids}
 COMMON = ("header", "scn", "wbar", "cw", "script", "style")
 
 TAB_CSS = """<style>
-.tabbar{--tb-bg:#e3ebf6;--tb-ink:#1d4f91;--tb-hover:#d2dff0;--tb-on:#1d4f91;--tb-on-ink:#fff;
- position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:4px;background:var(--tb-bg);border:1px solid rgba(29,79,145,.16);
- border-radius:12px;margin:0 0 18px;padding:5px;box-shadow:0 2px 8px rgba(0,0,0,.06)}
-@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .tabbar{--tb-bg:#152338;--tb-ink:#a9c6ee;--tb-hover:#1d3150;--tb-on:#3a6fb8;border-color:rgba(169,198,238,.14)}}
-:root[data-theme="dark"] .tabbar{--tb-bg:#152338;--tb-ink:#a9c6ee;--tb-hover:#1d3150;--tb-on:#3a6fb8;border-color:rgba(169,198,238,.14)}
-.tabbar a{flex:none;padding:7px 14px;color:var(--tb-ink);text-decoration:none;font-weight:600;white-space:nowrap;border-radius:9px}
+/* the tab bar and the open pane are one framed block (2026-10-07: the owner found the content under the tabs looked
+   detached from them): the bar is the frame's top edge, the active tab stands on the pane's blue top rule, and the pane
+   is a tinted tray around the section cards */
+:root{--tb-bg:#e3ebf6;--tb-ink:#1d4f91;--tb-hover:#d2dff0;--tb-on:#1d4f91;--tb-on-ink:#fff;--tb-line:rgba(29,79,145,.18);--tb-tray:#eef3fa}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){--tb-bg:#152338;--tb-ink:#a9c6ee;--tb-hover:#1d3150;--tb-on:#3a6fb8;--tb-line:rgba(169,198,238,.16);--tb-tray:#0f1a2a}}
+:root[data-theme="dark"]{--tb-bg:#152338;--tb-ink:#a9c6ee;--tb-hover:#1d3150;--tb-on:#3a6fb8;--tb-line:rgba(169,198,238,.16);--tb-tray:#0f1a2a}
+.tabbar{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:4px;background:var(--tb-bg);border:1px solid var(--tb-line);
+ border-bottom:0;border-radius:12px 12px 0 0;margin:0;padding:6px 6px 0;box-shadow:0 -1px 0 var(--tb-bg)}
+.tabbar a{flex:none;padding:8px 15px 9px;color:var(--tb-ink);text-decoration:none;font-weight:600;white-space:nowrap;border-radius:9px 9px 0 0}
 .tabbar a:hover{background:var(--tb-hover)}
 .tabbar a.on{color:var(--tb-on-ink);background:var(--tb-on)}
 .tabbar a.all{margin-inline-start:auto}
+.tabp{background:var(--tb-tray);border:1px solid var(--tb-line);border-top:3px solid var(--tb-on);border-radius:0 0 12px 12px;padding:16px 14px 2px}
+.tabp>section:last-child{margin-bottom:14px}
 .tabp[hidden]{display:none}
+body.tab-all .tabp+.tabp{margin-top:18px;border-radius:12px;border-top-width:1px}
 .tabp>.tabh{display:none;font-size:1.05rem;color:var(--muted);margin:26px 0 10px;border-bottom:1px solid var(--border);padding-bottom:6px}
 body.tab-all .tabp>.tabh{display:block}
 .tlink{white-space:nowrap;font-weight:600;color:var(--s1);text-decoration:none}.tlink:hover{text-decoration:underline}
 details.pmore{margin:4px 0 10px}details.pmore>summary{cursor:pointer;font-weight:600;color:var(--s1)}
-@media (max-width:560px){.tabbar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;border-radius:10px}.tabbar::-webkit-scrollbar{display:none}
- .tabbar a{padding:7px 11px;font-size:.92rem}}
-@media print{.tabbar{display:none}}
+@media (max-width:560px){.tabbar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;border-radius:10px 10px 0 0}.tabbar::-webkit-scrollbar{display:none}
+ .tabbar a{padding:7px 11px 8px;font-size:.92rem}.tabp{padding:10px 8px 2px}}
+@media print{.tabbar{display:none}.tabp{background:none;border:0;padding:0}}
 </style>"""
 
 TAB_JS = r"""<script>(function(){
