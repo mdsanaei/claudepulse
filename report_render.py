@@ -1483,6 +1483,18 @@ table.cst td{white-space:nowrap}table.cst th{white-space:normal;min-width:4.5em}
 .phm .hc{display:block;height:22px;border-radius:2px}
 .phm .h0{background:var(--h0)}.phm .h1{background:var(--h1)}.phm .h2{background:var(--h2)}.phm .h3{background:var(--h3)}.phm .h4{background:var(--h4)}.phm .h5{background:var(--h5)}
 @media (max-width:560px){.phm .hh.alt{visibility:hidden}.phm .hc{height:18px}}
+.shrow{display:grid;grid-template-columns:minmax(7em,11em) minmax(0,1fr);gap:4px 14px;align-items:start;padding:6px 0}
+.shrow .shl{font-size:.82rem;color:var(--ink2);padding-top:5px}
+.shrow.wk{padding:2px 0}.shrow.wk .shl{padding-top:0;font-size:.76rem}.shrow.wk.inr .shl{color:var(--ink);font-weight:700}
+.shb{min-width:0}
+.shb .sbar{display:flex;gap:2px;height:30px}
+.shb .sbar i{display:block;height:100%;min-width:3px}
+.shb .sbar i:first-child{border-radius:0 6px 6px 0}.shb .sbar i:last-child{border-radius:6px 0 0 6px}.shb .sbar i:only-child{border-radius:6px}
+.shb .slab{display:flex;gap:2px;margin-top:3px;font-size:.8rem;line-height:1.35;font-variant-numeric:tabular-nums}
+.shb .slab span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center}
+.shb.sm .sbar{height:14px}.shb.sm .sbar i:first-child{border-radius:0 3px 3px 0}.shb.sm .sbar i:last-child{border-radius:3px 0 0 3px}.shb.sm .sbar i:only-child{border-radius:3px}
+.shb.sm .slab{font-size:.7rem;margin-top:1px;color:var(--ink2)}
+@media (max-width:560px){.shrow{grid-template-columns:minmax(0,1fr)}.shrow .shl{padding-top:0}table.cst .usdc{display:none}}
 </style>"""
 
 FAMILY = {"fable": ("m1", "Fable"), "sonnet": ("m2", "Sonnet"), "opus": ("m3", "Opus"), "haiku": ("mo", "سایر"), "other": ("mo", "سایر")}
@@ -1520,12 +1532,120 @@ def compare_html(D, pc, pct, ctx):
         return P(v, 1) if pctc else usd(v)
 
     out = [CMP_CSS]
+    out.append(_share_html(D, pc, ctx, a, upto, pend))
     out.append(_pairs_html(D, C, pc, pctc, ctx, a, upto, pend))
     out.append(_trend_html(D, pc, pct, ctx))
     out.append(_cum_html(D, C, pc, pctc, F, a, upto, pend))
     out.append(_style_html(D, C, pc, pctc, F))
     out.append(_phours_html(D, C, pc, pctc, F, ctx["TZ"]))
     return "".join(out)
+
+
+def _fold(vals, pc, D):
+    """[(slot, name, value)] in colour order (s1 … s4), the projects without a colour of their own folded into one «سایر» item."""
+    named, other = [], []
+    for n, v in vals.items():
+        k = _slot(n, pc, D)
+        (other if k == "so" else named).append((k, n, v or 0))
+    named.sort(key=lambda x: x[0])
+    if other:
+        named.append(("so", other[0][1] if len(other) == 1 else f"سایر ({fa(len(other))} پروژه)", sum(v for _, _, v in other)))
+    return named
+
+
+def _sbar(items, small=False):
+    """One 100 % bar of the projects' shares, with a row of labels under it that follows the same proportions."""
+    tot = sum(v for _, _, v in items)
+    if tot <= 0:
+        return ""
+    segs = labs = ""
+    for k, n, v in items:
+        if v <= 0:
+            continue
+        r = v / tot
+        segs += f'<i class="{k}" style="flex:{r:.5f} 1 0" data-tip="{esc(f"{n}: {share(r)} از کل، {usd(v)} ارزش API")}"></i>'
+        lab = (f'<bdi class="lat">{esc(n)}</bdi> <b>{share(r)}</b>' if r >= 0.14 and not small
+               else f"<b>{share(r)}</b>" if r >= (0.06 if small else 0.05) else "")
+        labs += f'<span style="flex:{r:.5f} 1 0">{lab}</span>'
+    return f'<div class="shb{" sm" if small else ""}"><div class="sbar">{segs}</div><div class="slab">{labs}</div></div>'
+
+
+def _share_html(D, pc, ctx, a, upto, pend):
+    """Each project's share of the whole usage (2026-10-07, the owner's «سهم هر سیستم به نسبت دو سیستم دیگر»): one 100 % bar
+    for this period and one for the previous, a table of the shares and their change, and the shares of the recent weeks.
+    A short copy (`sshare`) goes to the summary tab. Shares are of API-equivalent dollars, the same as «سهم از مصرف»."""
+    cur = {p["name"]: p.get("cost_usd") or 0 for p in D.get("projects") or []}
+    if sum(cur.values()) <= 0:
+        return ""
+    pkey = "prev_cost_usd" if D.get("kind") in ("period", "monthly") else "prev_week_cost_usd"
+    prev = {}
+    if ctx.get("prev_full"):
+        for p in (D.get("projects") or []) + (D.get("idle_projects") or []):
+            prev[p["name"]] = p.get(pkey) or 0
+    has_prev = sum(prev.values()) > 0
+    names = list(cur) + [n for n in prev if n not in cur]
+    ci = _fold({n: cur.get(n, 0) for n in names}, pc, D)
+    pi = _fold({n: prev.get(n, 0) for n in names}, pc, D) if has_prev else []
+    tc, tp = sum(v for _, _, v in ci), sum(v for _, _, v in pi)
+    running = upto < pend
+    cur_l, prev_l = ctx["cur"], ctx["prev"]
+    cur_lt = cur_l + (" (تا اکنون)" if running else "")
+
+    def listing(items, tot, with_names=True):
+        xs = [(v / tot, n) for _, n, v in items]
+        parts = [f'<bdi class="lat">{esc(n)}</bdi> {share(r)}' if with_names else share(r) for r, n in xs]
+        return parts[0] if len(parts) == 1 else "، ".join(parts[:-1]) + " و " + parts[-1]
+    pv_of = {n: v for _, n, v in pi}
+    order = sorted([x for x in ci if x[2] > 0 or pv_of.get(x[1], 0) > 0], key=lambda x: (-x[2], -pv_of.get(x[1], 0)))
+    first = f"از کل مصرف {esc(cur_lt)}، " + listing(order, tc) + " بوده است."
+    lines = [first]
+    if has_prev:
+        po = [(k, n, pv_of.get(n, 0)) for k, n, _ in order]
+        lines.append(f"در {esc(prev_l)} سهم همین‌ها به همان ترتیب " + listing(po, tp, False) + " بود.")
+        moves = sorted(((v / tc - next((y[2] for y in pi if y[1] == n), 0) / tp, n) for _, n, v in ci), reverse=True)
+        if moves and moves[0][0] >= 0.02:
+            lines.append(f'بیشترین افزایش سهم را <bdi class="lat">{esc(moves[0][1])}</bdi> داشته است ({fa(moves[0][0] * 100, 0)} واحد درصد).')
+    lines.append("سهم‌ها از ارزش معادل API حساب شده‌اند.")
+
+    def row(label, items):
+        return f'<div class="shrow"><div class="shl">{esc(label)}</div>{_sbar(items)}</div>'
+    pair = row(cur_lt, ci) + (row(prev_l + (" (کامل)" if running else ""), pi) if has_prev else "")
+    lg = legend_html([(k, f'<bdi class="lat">{esc(n)}</bdi>') for k, n, v in ci if v > 0 or (has_prev and any(y[1] == n and y[2] > 0 for y in pi))])
+
+    trs = ""
+    for k, n, v in ci:
+        pv = next((y[2] for y in pi if y[1] == n), 0)
+        rc, rp = v / tc, (pv / tp if has_prev else None)
+        if v <= 0 and not pv:
+            continue
+        if rp is None:
+            chg = "—"
+        else:
+            d = (rc - rp) * 100
+            chg = "تقریباً بی‌تغییر" if abs(d) < 0.5 else f"{fa(abs(d), 0)} واحد درصد {'بیشتر' if d > 0 else 'کمتر'}"
+        trs += (f'<tr><td class="nm"><span class="dot {k}"></span><bdi class="lat">{esc(n)}</bdi></td><td class="n"><b>{share(rc)}</b></td>'
+                + (f'<td class="n">{share(rp)}</td><td>{chg}</td>' if has_prev else "") + f'<td class="n usdc">{usd(v) if v >= 0.005 else "۰ دلار"}</td></tr>')
+    table = (f'<div class="inner"><table class="cst"><thead><tr><th>پروژه</th><th>سهم در {esc(cur_l)}</th>'
+             + (f'<th>سهم در {esc(prev_l)}</th><th>تغییر سهم</th>' if has_prev else "")
+             + f'<th class="usdc">ارزش معادل API در {esc(cur_l)}</th></tr></thead><tbody>{trs}</tbody></table></div>')
+
+    W = D.get("trend_weeks") or []
+    wk = ""
+    if len(W) >= 2:
+        for w in W:
+            wa, wb = T(w["start"]), T(w["end"])
+            items = _fold({n: x.get("cost_usd") or 0 for n, x in w["by_project"].items()}, pc, D)
+            lab = f"{jdm(wa)} تا {jdm(wb - dt.timedelta(minutes=1))}" + (" (تا اکنون)" if w.get("partial") else "")
+            inr = wa < pend and wb > a
+            bar = _sbar(items, True) or '<div class="shb sm"><span class="pm">بی‌مصرف</span></div>'
+            wk += f'<div class="shrow wk{" inr" if inr else ""}"><div class="shl">{esc(lab)}</div>{bar}</div>'
+        wk = (f'<h3>سهم هر پروژه در {fa(len(W))} پنجرهٔ هفتگی اخیر</h3><p class="note">هر نوار یک پنجرهٔ هفتگی Claude است و کل مصرف همان هفته را '
+              f'۱۰۰٪ می‌گیرد؛ پس این نوارها جابه‌جایی سهم‌ها را نشان می‌دهند، نه بالا و پایین رفتن مصرف را. هفته‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.</p>{wk}')
+
+    full = (f'<section id="pshare"><h2>سهم هر پروژه از کل مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{pair}{table}{wk}</section>')
+    short_ = (f'<section id="sshare"><h2>سهم پروژه‌ها از مصرف {esc(cur_l)}</h2><p class="lede">{first}</p>{row(cur_lt, ci)}'
+              f'<p class="note"><a href="#tab-projects">مقایسه با {esc(prev_l)} و با هفته‌های اخیر، در زبانهٔ «{esc(TAB_TITLE["projects"])}»</a></p></section>')
+    return short_ + full
 
 
 def _pairs_html(D, C, pc, pctc, ctx, a, upto, pend):
@@ -2387,8 +2507,8 @@ def render_efficiency_html(D):
 
 # ================================================================= topic tabs (2026-10-06, docs/report-pages-split-design.md)
 TABS = [
-    ("summary", "خلاصه", ["verdict", "callout", "status", "pbox", "limits", "cost"]),
-    ("projects", "پروژه‌ها و مدل‌ها", ["projects", "pcompare", "ptrend", "pcum", "models", "projmodels", "pstyle", "phours"]),
+    ("summary", "خلاصه", ["verdict", "callout", "sshare", "status", "pbox", "limits", "cost"]),
+    ("projects", "پروژه‌ها و مدل‌ها", ["pshare", "projects", "pcompare", "ptrend", "pcum", "models", "projmodels", "pstyle", "phours"]),
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
     ("sessions", "نشست‌ها و زیرعامل‌ها", ["sessions", "agents"]),
     ("context", "زمینه و حافظهٔ نهان", ["tokens", "context", "cache"]),
