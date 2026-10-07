@@ -855,7 +855,7 @@ def family(model):
 
 
 def compare_data(cur, a, b, now, names, wfun, prev=None, pa=None, pend=None, pwfun=None):
-    """Per-project detail for the comparison charts of the «پروژه‌ها و مدل‌ها» tab (2026-10-07): the cumulative usage of each
+    """Per-project detail for the comparison charts of the «پروژه‌ها» tab (2026-10-07): the cumulative usage of each
     project through the span, its usage by hour of day, and how it works (cost per response and per session, model families,
     subagents, cache reads). Values come both in API-equivalent dollars and, when every record has a rate, in % of the weekly
     limit (`wfun(r)` = % per dollar for that record). `prev` (records of the previous period, which starts at `pa` and ends at

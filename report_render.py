@@ -2153,7 +2153,7 @@ def problem_public_html(p):
     return ""
 
 
-KIND_TAB = {"old_model": "projects", "inherited_agents": "sessions", "long_context": "context", "cache_rebuilds": "context", "tool_errors": "tools"}
+KIND_TAB = {"old_model": "models", "inherited_agents": "sessions", "long_context": "context", "cache_rebuilds": "context", "tool_errors": "tools"}
 
 
 def problems_list_html(D, limit=None, prefix="p", start=0, tab_links=False):
@@ -2560,7 +2560,8 @@ def render_efficiency_html(D):
 # ================================================================= topic tabs (2026-10-06, docs/report-pages-split-design.md)
 TABS = [
     ("summary", "خلاصه", ["verdict", "callout", "sshare", "status", "pbox", "limits", "cost"]),
-    ("projects", "پروژه‌ها و مدل‌ها", ["pshare", "projects", "pcompare", "ptrend", "pcum", "models", "projmodels", "pstyle", "phours"]),
+    ("projects", "پروژه‌ها", ["pshare", "pcum", "projects", "pcompare", "ptrend", "pstyle", "phours"]),
+    ("models", "مدل‌ها", ["models", "projmodels"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
     ("sessions", "نشست‌ها و زیرعامل‌ها", ["sessions", "agents"]),
     ("context", "زمینه و حافظهٔ نهان", ["tokens", "context", "cache"]),
