@@ -1622,6 +1622,8 @@ table.cst td{white-space:nowrap}table.cst th{white-space:normal;min-width:4.5em}
 .shrow .sht{font-weight:700;font-size:.86rem;padding-top:5px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .shlim{position:absolute;top:-4px;height:38px;border-inline-start:1.5px dashed var(--ink2);z-index:1;pointer-events:none}
 .shrow .shl{font-size:.82rem;color:var(--ink2);padding-top:5px}
+.shfocus{margin:0 0 14px}.shfocus .shb .sbar{height:44px}.shfocus .shb .slab{font-size:.9rem;margin-top:5px}
+.shdet{display:flex;flex-wrap:wrap;gap:2px 22px;margin:4px 0 0;font-size:.86rem;color:var(--ink2);line-height:1.9}.shdet .nm{white-space:nowrap}.shdet b{color:var(--ink)}.shdet .dot{margin-inline-end:5px}
 .shrow.wk{padding:4px 0}.shrow.wk .sht{font-weight:600}.shrow.wk.inr .shl,.shrow.wk.inr .sht{color:var(--ink);font-weight:700}
 .shb{min-width:0}
 .shb .sbar{display:flex;gap:2px;height:30px}
@@ -1842,8 +1844,8 @@ def _share_html(D, pc, pct, ctx, a, upto, pend):
     fmt_t = (lambda v: P(v, 0 if v >= 10 else 1)) if upct else usd
     big = max(tot_c, tot_p) or 1
 
-    def row(label, items, t, frac):
-        return (f'<div class="shrow"><div class="shl">{esc(label)}</div><div class="shw">{_sbar(items, False, frac)}</div>'
+    def row(label, items, t, frac, below=""):
+        return (f'<div class="shrow"><div class="shl">{esc(label)}</div><div class="shw">{_sbar(items, False, frac)}{below}</div>'
                 f'<div class="sht">{fmt_t(t)}</div></div>')
     pair = row(cur_lt, ci, tot_c, tot_c / big) + (row(prev_l + (" (کامل)" if running else ""), pi, tot_p, tot_p / big) if has_prev else "")
     lg = legend_html([(k, f'<bdi class="lat">{esc(n)}</bdi>') for k, n, v in ci if v > 0 or (has_prev and any(y[1] == n and y[2] > 0 for y in pi))])
@@ -1864,14 +1866,24 @@ def _share_html(D, pc, pct, ctx, a, upto, pend):
             tt = ("≈" if wpct and w.get("calibration") == "borrowed" else "") + (P(t, 0) if wpct else usd(t))
             wk += (f'<div class="shrow wk{" inr" if inr else ""}"><div class="shl">{esc(lab)}</div><div class="shw">{lim}{bar}</div>'
                    f'<div class="sht">{tt}</div></div>')
-        wk = (("" if window else f'<h3>سهم هر پروژه در {fa(len(W))} پنجرهٔ هفتگی اخیر</h3>')
+        wk = (f'<h3>سهم هر پروژه در {fa(len(W))} پنجرهٔ هفتگی اخیر</h3>'
               + f'<p class="note">هر نوار یک پنجرهٔ هفتگی Claude است، تازه‌ترین در بالا. '
               + ("طول نوار مصرف کل آن هفته از سقف هفتگی است و عدد کنارش همان را می‌گوید؛ خط‌چین عمودی سقف ۱۰۰٪ است. " if wpct
                  else "طول نوار ارزش معادل API کل آن هفته است و عدد کنارش همان را می‌گوید. ")
               + "رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از مصرف همان هفته‌اند." + ("" if window else " هفته‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.") + "</p>"
               + wk)
 
-    full = (f'<section id="pshare"><h2>سهم هر پروژه از کل مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{"" if window and wk else pair}{wk}</section>')
+    # the Claude-window page (the owner, the same afternoon: the week in focus is a sliver in the weeks' chart): this week
+    # alone, its whole usage as the full width, above the weeks
+    pts = {p["name"]: p.get("est_pct_points") for p in D.get("projects") or []}
+    det = "".join(f'<span class="nm"><span class="dot {k}"></span><bdi class="lat">{esc(n)}</bdi> <b>{share(v / tc)}</b> '
+                     + (f'({P(pts[n], 1)} از سقف، {usd(v)})' if upct and pts.get(n) is not None else f'({usd(v)})') + '</span>'
+                     for k, n, v in ci if v > 0)
+    focus = (f'<h3>سهم هر پروژه در {esc(cur_lt)}</h3><p class="note">طول کامل نوار همهٔ مصرف {esc(cur_lt)} است'
+             + (f' ({fmt_t(tot_c)} از سقف هفتگی)' if upct else f' ({fmt_t(tot_c)} ارزش معادل API)')
+             + '، و هر رنگ سهم یک پروژه از آن. نمودار پایین همین هفته را در کنار هفته‌های پیش و با مقیاس سقف هفتگی نشان می‌دهد.</p>'
+             + f'<div class="shfocus">{row(cur_lt, ci, tot_c, 1.0, f'<p class="shdet">{det}</p>')}</div>')
+    full = (f'<section id="pshare"><h2>سهم هر پروژه از کل مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{focus if window and wk else pair}{wk}</section>')
     short_ = (f'<section id="sshare"><h2>سهم پروژه‌ها از مصرف {esc(cur_l)}</h2><p class="lede">{first}</p>{row(cur_lt, ci, tot_c, 1.0)}'
               f'<p class="note"><a href="#tab-projects">مقایسه با {"" if window else esc(prev_l) + " و با "}هفته‌های اخیر، در زبانهٔ «{esc(TAB_TITLE["projects"])}»</a></p></section>')
     return short_ + full
