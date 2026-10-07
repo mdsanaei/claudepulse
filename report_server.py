@@ -43,6 +43,7 @@ CACHE_MAX = 40       # entries; a month's data dict is a few MB
 STATE = {"refreshed": 0.0, "stamp": None, "live_ms": None, "used": 0.0, "marks": 0}  # marks: bumped whenever entries are marked dirty
 NO_BG = [True]        # no background thread (--no-prewarm): nothing would rebuild a stale page, so it is rebuilt before it is served
 ACTIVE_FOR = 30 * 60  # the viewer counts as in use for this long after a request
+WARM_FOR = 24 * 3600  # a period viewed in the last day is kept built like the prewarmed ones (a system's own page, an older month)
 MAX_AGE = 5 * 60      # a current period older than this is rebuilt in the background ...
 MAX_AGE_SYNC = 10 * 60  # ... and older than this before it is served
 STALE_MAX = 30 * 60   # a dirty or aged entry built less than this long ago is served at once and rebuilt behind the page
@@ -476,7 +477,7 @@ def background():
             now = datetime.now()
             with LOCK:
                 refresh(force=True)
-                keys = prewarm_keys(now) + [k for k, e in CACHE.items() if started - e["used"] < ACTIVE_FOR]
+                keys = prewarm_keys(now) + [k for k, e in CACHE.items() if started - e["used"] < WARM_FOR]
             built = False
             with LOCK:  # the period viewed last first
                 order = sorted(set(keys), key=lambda k: CACHE[k]["used"] if k in CACHE else 0, reverse=True)
