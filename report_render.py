@@ -2749,7 +2749,7 @@ TEMPLATE = r'''
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--page);color:var(--ink);font:15px/1.75 var(--font);}
-.wrap{max-width:1100px;margin:0 auto;padding:20px 16px 56px}
+.wrap{max-width:1240px;margin:0 auto;padding:20px 16px 56px}
 .lat{font-family:"Segoe UI",Consolas,system-ui,sans-serif;unicode-bidi:isolate;direction:ltr}
 h1{font-size:1.45rem;line-height:1.4;margin:0 0 4px}
 h2{font-size:1.15rem;margin:0 0 4px;line-height:1.5}

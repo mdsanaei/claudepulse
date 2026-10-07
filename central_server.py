@@ -524,7 +524,7 @@ SYS_CSS = """<style>
  --warn:#f0c062;--warn-bg:#352a10;--crit:#f2867c;--crit-bg:#3a1a17;--neutral:#aab0ba;--neutral-bg:#252931}
 *{box-sizing:border-box}
 body{margin:0;background:var(--page);color:var(--ink);font-family:Vazirmatn,Tahoma,sans-serif;line-height:1.8;font-size:15.5px}
-.wrap{max-width:1180px;margin:0 auto;padding:22px 16px 48px}
+.wrap{max-width:1240px;margin:0 auto;padding:22px 16px 48px}
 h1{font-size:1.45rem;margin:0 0 2px}
 .sub{color:var(--muted);margin:0 0 16px;font-size:.92rem}
 .verdict{background:var(--surface);border:1px solid var(--border);border-inline-start:5px solid var(--b);border-radius:12px;padding:12px 18px;margin:0 0 18px}

@@ -55,12 +55,12 @@ NAV_CSS = """<style>
 :root{--nav-bg:#1d4f91;--nav-ink:#ffffff;--nav-ctl:rgba(255,255,255,.14);--nav-line:rgba(255,255,255,.38);--nav-hover:rgba(255,255,255,.26)}
 @media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){--nav-bg:#1b3f6b;--nav-line:rgba(255,255,255,.32)}}
 :root[data-theme="dark"]{--nav-bg:#1b3f6b;--nav-line:rgba(255,255,255,.32)}
-nav.pick{display:flex;flex-wrap:wrap;gap:10px 12px;align-items:center;background:var(--nav-bg);color:var(--nav-ink);border-radius:14px;
- padding:12px 16px;margin:0 0 18px;font-size:.98rem;box-shadow:0 2px 10px rgba(0,0,0,.18)}
-nav.pick form{display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center;margin:0}
+nav.pick{display:flex;flex-wrap:wrap;gap:10px;align-items:center;background:var(--nav-bg);color:var(--nav-ink);border-radius:14px;
+ padding:11px 14px;margin:0 0 18px;font-size:.98rem;box-shadow:0 2px 10px rgba(0,0,0,.18)}
+nav.pick form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0}
 nav.pick .lab{font-weight:700;white-space:nowrap}
-nav.pick select,nav.pick input,nav.pick button,nav.pick a{font:inherit;font-size:.95rem;border-radius:9px;padding:7px 13px;line-height:1.4}
-nav.pick select{color:#0b0b0b;background:#ffffff;border:0;font-weight:700;padding-inline-end:30px;cursor:pointer}
+nav.pick select,nav.pick input,nav.pick button,nav.pick a{font:inherit;font-size:.95rem;border-radius:9px;padding:7px 12px;line-height:1.4}
+nav.pick select{color:#0b0b0b;background:#ffffff;border:0;font-weight:700;padding-inline-end:26px;cursor:pointer}
 nav.pick input{width:7.5em;direction:ltr;text-align:center;color:#0b0b0b;background:#ffffff;border:0}
 nav.pick label{white-space:nowrap}
 nav.pick button{cursor:pointer;color:#0b0b0b;background:#ffffff;border:0;font-weight:700}
