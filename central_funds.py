@@ -211,6 +211,148 @@ def projects_overview(conn, now):
     return out, w0
 
 
+SPANS = (("7", 6, 28), ("30", 24, 30), ("90", 24, 90))  # (key, hours per column, columns)
+SPAN_LABEL = {"7": "۷ روز اخیر، هر ستون شش ساعت", "30": "۳۰ روز اخیر، هر ستون یک روز", "90": "۹۰ روز اخیر، هر ستون یک روز"}
+
+
+def projects_timeline(conn, now):
+    """For the panel's charts «مصرف هر پروژه در طول زمان» (2026-10-07, asked for by the owner to tell the aliases apart):
+    per span, the column boundaries, and per (system, pid) the API-equivalent dollars, the sessions and the days with use in
+    each column, plus each system's total per column. Ten-minute groups, so a column edge at local midnight is exact to the
+    ten minutes even though the ledger is in UTC."""
+    pricer = eng.Pricer(eng.load_prices())
+    pricer.learn(conn)
+    smap = {(sy, s): p for sy, s, p in conn.execute("SELECT system, session, pid FROM session_projects")}
+    out = {}
+    for key, step, n in SPANS:
+        if step == 6:
+            last = now.replace(hour=now.hour // 6 * 6, minute=0, second=0, microsecond=0)
+        else:
+            last = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start = last - timedelta(hours=step * (n - 1))
+        out[key] = {"step": step, "start": start, "cols": [(start + timedelta(hours=step * i), start + timedelta(hours=step * (i + 1))) for i in range(n)],
+                    "rows": {}, "tot": {}}
+    lo = min(v["start"] for v in out.values())
+    conv = {}
+    q = ("SELECT project, session, model, speed, substr(ts,1,15), SUM(input), SUM(output), SUM(cache_write_5m), SUM(cache_write_1h), "
+         "SUM(cache_read) FROM responses WHERE ts >= ? GROUP BY project, session, model, speed, substr(ts,1,15)")
+    for proj, sess, model, speed, k10, i, o, w5, w1, rd in conn.execute(q, (eng.to_utc_str(lo),)):
+        t = conv.get(k10)
+        if t is None:
+            t = conv[k10] = eng.local(k10 + "0:00Z")
+        sy = proj[:-len(MARK[0])] if proj.endswith(MARK[0]) else proj
+        c, _ = pricer.cost(model, i, o, w5, w1, rd, speed)
+        if c <= 0:
+            continue
+        pk = (sy, smap.get((sy, sess)))
+        for v in out.values():
+            j = int((t - v["start"]).total_seconds() // (v["step"] * 3600))
+            if not 0 <= j < len(v["cols"]):
+                continue
+            n = len(v["cols"])
+            e = v["rows"].setdefault(pk, {"c": [0.0] * n, "s": [set() for _ in range(n)], "days": set()})
+            e["c"][j] += c
+            e["s"][j].add(sess)
+            e["days"].add(t.date())
+            v["tot"].setdefault(sy, [0.0] * n)[j] += c
+    return out
+
+
+def _timeline_html(sy, ps, TL, c):
+    """One system's charts, one per span (only the chosen one is shown): a row per project in the order of the table under
+    it, each column as tall as that stretch's usage against the project's busiest column, so a small project's working
+    times show as plainly as a large one's; its size is in the line under its name."""
+    esc, fa = rr.esc, rr.fa
+    out = ""
+    for key, step, n in SPANS:
+        v = TL[key]
+        B = v["cols"]
+        tot = v["tot"].get(sy) or [0.0] * n
+        whole = sum(tot)
+
+        def when(i):
+            a, b = B[i]
+            if step == 6:
+                return f"{rr.jfull(a)}، {rr.hm(a)} تا {rr.hm(b) if b.hour else '۲۴:۰۰'}"
+            return rr.jfull(a)
+        rows = ""
+        for e in ps:
+            pk = (sy, e["pid"])
+            r = v["rows"].get(pk)
+            k = f"{sy}{SEP}{e['pid']}" if e["pid"] else ""
+            cfg = c["projects"].get(k) or {}
+            alias = f"پروژهٔ {fa(e['num'] or 0)}" if e["pid"] else "پروژهٔ نامعلوم"
+            nm = cfg.get("name") or ""
+            off = cfg.get("exclude") or e["client_excluded"]
+            lab = (f'<span>{alias} <span class="tln" data-k="{esc(k)}">{esc(nm)}</span></span>')
+            if not r or not sum(r["c"]):
+                rows += (f'<div class="tlr empty{" off" if off else ""}"><div class="tll">{lab}</div>'
+                         f'<div class="st">در این بازه کاری نداشته است.</div></div>')
+                continue
+            mx = max(r["c"]) or 1
+            tip_nm = alias + (f" ({nm})" if nm else "")
+            cols = ""
+            for i in range(n):
+                d0 = " d0" if step == 6 and i and B[i][0].hour == 0 else ""
+                if r["c"][i] <= 0:
+                    cols += f'<span class="tlk{d0}" data-tip="{esc(tip_nm + " · " + when(i) + ": بی‌کار")}"></span>'
+                    continue
+                sh = r["c"][i] / tot[i] if tot[i] else 0
+                ns = len(r["s"][i])
+                tip = f"{tip_nm} · {when(i)}: {rr.share(sh)} از مصرف {sy} در این {'شش ساعت' if step == 6 else 'روز'}، {fa(ns)} نشست"
+                cols += f'<span class="tlk{d0}" data-tip="{esc(tip)}"><i style="height:{max(r["c"][i] / mx * 100, 4):.1f}%"></i></span>'
+            ses = len(set().union(*r["s"]))
+            st = (f"{rr.share(sum(r['c']) / whole if whole else 0)} از مصرف <bdi class=\"lat\">{esc(sy)}</bdi> در این بازه · "
+                  f"{fa(ses)} نشست · {fa(len(r['days']))} روز کار")
+            rows += (f'<div class="tlr{" off" if off else ""}"><div class="tll">{lab}<span class="st">{st}</span></div>'
+                     f'<div class="tlg">{cols}</div></div>')
+        # the time axis: with 6-hour columns one label per day, centred under its columns; with days, every few days
+        if step == 6:
+            groups = []
+            for i in range(n):
+                if groups and B[i][0].date() == B[groups[-1][0]][0].date():
+                    groups[-1][1] += 1
+                else:
+                    groups.append([i, 1])
+            every = 1
+        else:
+            groups = [[i, 1] for i in range(n)]
+            every = 1 if n <= 16 else 3 if n <= 45 else 7
+        xl, lastm, shown = "", None, 0
+        for i, kk in groups:
+            t0 = B[i][0]
+            if (step != 6 and (n - 1 - i) % every) or (step == 6 and kk < 2):
+                xl += f'<span style="flex:{kk} {kk} 0"></span>'
+                continue
+            m = rr.g2j(t0.year, t0.month, t0.day)[1]
+            xl += (f'<span class="{"a2" if shown % 2 and m == lastm else ""}" style="flex:{kk} {kk} 0">'
+                   f'{rr.jdm(t0) if m != lastm else fa(rr.g2j(t0.year, t0.month, t0.day)[2], 0, False)}</span>')
+            lastm, shown = m, shown + 1
+        rows += f'<div class="tlr ax"><span></span><div class="tlx">{xl}</div></div>'
+        out += f'<div class="tlv" data-span="{key}"{"" if key == "30" else " hidden"}>{rows}</div>'
+    return f'<h3>مصرف هر پروژه در طول زمان</h3>{out}<h3>تنظیم پروژه‌ها</h3>'
+
+
+TIMELINE_JS = """<div id="tip"></div><script>
+(function(){
+var tip=document.getElementById("tip");
+function show(e,t){tip.textContent=t;tip.style.display="block";var w=tip.offsetWidth;
+ tip.style.left=Math.min(Math.max(8,e.clientX-w/2),window.innerWidth-w-8)+"px";tip.style.top=Math.max(8,e.clientY-tip.offsetHeight-14)+"px"}
+function hide(){tip.style.display="none"}
+document.querySelectorAll("[data-tip]").forEach(function(n){var t=n.getAttribute("data-tip");
+ n.addEventListener("pointermove",function(e){show(e,t)});n.addEventListener("pointerdown",function(e){show(e,t)});n.addEventListener("pointerleave",hide)});
+document.addEventListener("scroll",hide,{passive:true});
+function pick(k){document.querySelectorAll(".tlv").forEach(function(v){v.hidden=v.getAttribute("data-span")!==k});
+ document.querySelectorAll(".tlbar button").forEach(function(b){b.setAttribute("aria-pressed",b.getAttribute("data-span")===k?"true":"false")});
+ try{localStorage.setItem("radar-tl-span",k)}catch(e){}}
+document.querySelectorAll(".tlbar button").forEach(function(b){b.addEventListener("click",function(){pick(b.getAttribute("data-span"))})});
+try{var k=localStorage.getItem("radar-tl-span");if(k&&document.querySelector('.tlbar button[data-span="'+k+'"]'))pick(k)}catch(e){}
+document.querySelectorAll("input[data-k]").forEach(function(inp){inp.addEventListener("input",function(){var k=inp.getAttribute("data-k");
+ document.querySelectorAll(".tln").forEach(function(l){if(l.getAttribute("data-k")===k)l.textContent=inp.value})})});
+})();
+</script>"""
+
+
 PANEL_CSS = """<style>
 .fp-intro{color:var(--ink2);font-size:.93rem;margin:0 0 16px}
 .fp-msg{border-radius:10px;padding:10px 16px;margin:0 0 16px;font-weight:600}
@@ -227,6 +369,25 @@ input.d{width:8.5em;direction:ltr;text-align:center}input.nm{width:13em}
 tr.off td{color:var(--muted)}
 .hint{color:var(--muted);font-size:.82rem}
 td.al,td label{white-space:nowrap}
+h3{font-size:1rem;margin:18px 0 6px}
+.tlbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:6px 0 2px}
+.tlbar span{color:var(--ink2);font-size:.88rem;margin-inline-end:4px}
+.tlbar button{font:inherit;font-size:.85rem;padding:3px 12px;border-radius:7px;border:1px solid var(--border);background:var(--surface);color:var(--ink);cursor:pointer}
+.tlbar button[aria-pressed=true]{background:#1d4f91;color:#fff;border-color:#1d4f91}
+.tlr{display:grid;grid-template-columns:minmax(9em,15em) minmax(0,1fr);gap:4px 12px;align-items:end;padding:10px 0 4px;border-top:1px solid var(--border)}
+.tlr.ax{border-top:0;padding-top:0}.tlr.empty{align-items:center;padding:6px 0}
+.tll{display:flex;flex-direction:column;gap:1px;font-size:.88rem;font-weight:600;min-width:0}
+.tln{font-weight:700}.tln:not(:empty)::before{content:"· ";font-weight:400;color:var(--muted)}
+.tlr .st{font-weight:400;font-size:.76rem;color:var(--muted);line-height:1.5}
+.tlg{display:flex;direction:ltr;align-items:flex-end;gap:2px;height:64px;border-bottom:1px solid var(--border);min-width:0}
+.tlk{flex:1 1 0;min-width:0;height:100%;display:flex;align-items:flex-end}
+.tlk.d0{margin-left:3px}
+.tlk i{display:block;width:100%;background:#2a78d6;border-radius:2px 2px 0 0}
+.tlr.off .tlk i{background:var(--muted)}.tlr.off .tll{color:var(--muted)}
+.tlx{display:flex;direction:ltr;gap:2px;font-size:.72rem;color:var(--muted);min-width:0}
+.tlx span{min-width:0;text-align:center;white-space:nowrap;overflow:visible;direction:rtl}
+#tip{position:fixed;z-index:9;display:none;background:#14171c;color:#fff;font-size:.8rem;line-height:1.5;padding:5px 9px;border-radius:7px;pointer-events:none;max-width:320px;direction:rtl}
+@media (max-width:560px){.tlr{grid-template-columns:minmax(0,1fr)}.tll{flex-direction:row;flex-wrap:wrap;gap:2px 10px;align-items:baseline}.tlg{gap:1px;height:56px}.tlx span.a2{visibility:hidden}}
 </style>"""
 
 
@@ -246,6 +407,7 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
     c = load()
     esc, fa = rr.esc, rr.fa
     projects, w0 = projects_overview(conn, now)
+    TL = projects_timeline(conn, now)
     msg_html = ""
     if msg == "saved":
         msg_html = '<div class="fp-msg ok">ذخیره شد. صفحه‌های گزارش با این تنظیمات از نو ساخته می‌شوند؛ نخستین بار چند ثانیه طول می‌کشد.</div>'
@@ -304,16 +466,24 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
                     else f'<label><input type="checkbox" name="pex_{j}" value="1"{" checked" if r.get("exclude") else ""}> کنار گذاشته شود</label>')
             prow += (f'<tr{" class=off" if r.get("exclude") or e["client_excluded"] else ""}><td class="al"><input type="hidden" name="pkey_{j}" value="{esc(key)}">'
                      f'پروژهٔ {fa(e["num"] or 0)}</td>'
-                     f'<td><input type="text" class="nm" name="pname_{j}" value="{esc(r.get("name") or "")}" maxlength="60" placeholder="نام در گزارش"></td>'
+                     f'<td><input type="text" class="nm" name="pname_{j}" data-k="{esc(key)}" value="{esc(r.get("name") or "")}" maxlength="60" placeholder="نام در گزارش"></td>'
                      f'<td>{_fund_select(f"pfund_{j}", c, r.get("fund"), "طبق قاعدهٔ سیستم")}</td><td>{_date_input(f"pfrom_{j}", r.get("from"))}</td>'
                      f'<td>{excl}</td><td class="n">{fa(e["sessions"])}</td>'
                      f'<td class="n">{rr.jdm(first)} تا {rr.jdm(last)}</td><td><span class="spark">{spark}</span></td>'
                      f'<td class="n"><span class="sh" style="width:{e["share30"] * 60:.0f}px"></span>{rr.share(e["share30"])}'
                      f'<span class="hint"> · کل: {rr.share(e["share_all"])}</span></td></tr>')
             j += 1
-        psecs += (f'<section><h2>پروژه‌های <bdi class="lat">{esc(sy)}</bdi></h2>'
+        psecs += (f'<section><h2>پروژه‌های <bdi class="lat">{esc(sy)}</bdi></h2>{_timeline_html(sy, ps, TL, c)}'
                   f'<table><thead><tr><th>پروژه</th><th>نام در گزارش</th><th>منبع مالی</th><th>از روز</th><th>کنار گذاشتن</th><th>نشست‌ها</th>'
                   f'<th>نخستین و آخرین کار</th><th>۱۲ هفتهٔ اخیر</th><th>سهم از مصرف سیستم در ۳۰ روز اخیر</th></tr></thead><tbody>{prow}</tbody></table></section>')
+    if psecs:
+        psecs = ('<section><h2>شناختن پروژه‌ها</h2><p class="hint">زیر نام هر سیستم، نمودار «مصرف هر پروژه در طول زمان» آمده است: هر ردیف یک پروژه است، '
+                 'به همان ترتیب جدول زیرش، و هر ستون یک روز یا شش ساعت. بلندی ستون مصرف آن روز را نسبت به پرکارترین روز همان پروژه نشان می‌دهد، '
+                 'پس روزهای کار یک پروژهٔ کوچک هم دیده می‌شود؛ اندازهٔ پروژه در سطر زیر نامش آمده است. با بردن نشانگر روی هر ستون، تاریخ، سهم آن پروژه '
+                 'از مصرف همان سیستم و تعداد نشست‌ها دیده می‌شود. نامی که در جدول می‌نویسید همان لحظه کنار ردیف نمودار هم می‌آید.</p>'
+                 '<div class="tlbar"><span>بازهٔ نمودارها:</span>'
+                 + "".join(f'<button type="button" data-span="{k}" aria-pressed="{"true" if k == "30" else "false"}">{SPAN_LABEL[k]}</button>' for k, _, _ in SPANS)
+                 + '</div></section>' + psecs)
     if not psecs:
         psecs = ('<section><h2>پروژه‌ها</h2><p>هنوز هیچ سیستمی فهرست پروژه‌هایش را نفرستاده است. هر سیستم پس از یک بار <code>git pull</code> '
                  'در پوشهٔ ابزار، از نوبت بعدی ارسال آن را می‌فرستد.</p></section>')
@@ -327,7 +497,7 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
     ln = now
     return ("<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             f"<title>منابع مالی و پروژه‌ها</title>{rr.font_css('/font/vazirmatn.woff2')}{css}{PANEL_CSS}</head><body><div class=wrap>{nav}"
-            f'<h1>منابع مالی و پروژه‌ها</h1><p class="sub">{rr.jfull(ln)}، ساعت {rr.hm(ln)}</p>{msg_html}{intro}{form}</div></body></html>')
+            f'<h1>منابع مالی و پروژه‌ها</h1><p class="sub">{rr.jfull(ln)}، ساعت {rr.hm(ln)}</p>{msg_html}{intro}{form}</div>{TIMELINE_JS}</body></html>')
 
 
 def apply_form(form, systems, account_ids):
