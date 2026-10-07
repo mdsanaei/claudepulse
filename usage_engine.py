@@ -138,13 +138,60 @@ def fname(s):
 
 
 # ---------------------------------------------------------------- pricing
+FAMILY = re.compile(r"^claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d+))?$")
+
+
+def model_version(m):
+    """(family, (major, minor)) of a Claude model name such as claude-opus-5-5, or (None, None)."""
+    g = FAMILY.match(norm_model(m))
+    return (g.group(1), (int(g.group(2)), int(g.group(3) or 0))) if g else (None, None)
+
+
 class Pricer:
     def __init__(self, prices):
-        self.models = prices.get("models", {})
+        self.models = {k: dict(v) for k, v in prices.get("models", {}).items()}
         self.m5 = float(prices.get("cache_write_5m_multiplier", 1.25))
         self.m1 = float(prices.get("cache_write_1h_multiplier", 2.0))
         self.fast = float(prices.get("fast_multiplier", 2.0))
         self.source = prices.get("source", "")
+        self.released = {k: local(v["released"]) for k, v in self.models.items() if v.get("released")}
+        self.seen = {}         # model -> first response in the ledger (local time)
+        self.provisional = {}  # model seen in use but missing from prices.json -> the model whose prices it borrows
+        self.learned = False
+
+    def learn(self, conn):
+        """Once per build (2026-10-07): when each model was first used, and a provisional price for a model that is in use but
+        not yet in prices.json — the prices of the newest known model of its family below it (or above it, failing that) —
+        so a newly released model is neither free nor invisible until someone edits the file."""
+        if self.learned:
+            return
+        self.learned = True
+        for m, t in conn.execute("SELECT model, MIN(ts) FROM responses GROUP BY model"):
+            n = norm_model(m)
+            if not t or n == "<synthetic>":
+                continue
+            t = local_s(t)
+            if n not in self.seen or t < self.seen[n]:
+                self.seen[n] = t
+        for n in sorted(self.seen):
+            if n in self.models:
+                continue
+            fam, ver = model_version(n)
+            if not fam:
+                continue
+            kin = [(model_version(k)[1], k) for k in self.models if model_version(k)[0] == fam and not self.models[k].get("provisional")]
+            if not kin:
+                continue
+            below = [x for x in kin if x[0] < ver]
+            base = max(below)[1] if below else min(kin)[1]
+            self.models[n] = {"input": self.models[base]["input"], "output": self.models[base]["output"],
+                              "cache_read": self.models[base]["cache_read"], "provisional": base}
+            self.provisional[n] = base
+
+    def available(self, model):
+        """When a model could first be used: `released` in prices.json, else its first response in the ledger."""
+        n = norm_model(model)
+        return self.released.get(n) or self.seen.get(n)
 
     def cost(self, model, inp, out, w5, w1, rd, speed):
         p = self.models.get(norm_model(model))
@@ -165,10 +212,26 @@ class Pricer:
         i, o, r = p["input"], p["output"], p["cache_read"]
         return [v[0] * i * f / 1e6, v[1] * o * f / 1e6, v[2] * i * self.m5 * f / 1e6, v[3] * i * self.m1 * f / 1e6, v[4] * r * f / 1e6]
 
-    def successor(self, model):
-        p = self.models.get(norm_model(model)) or {}
-        s = p.get("superseded_by")
-        return s if s in self.models else None
+    def successor(self, model, ts=None):
+        """The newest model of the same family with a higher version (or the `superseded_by` of prices.json and its own
+        successors). With `ts`, only a model already available at that moment counts (2026-10-07, at the owner's request:
+        a response is old only if something newer existed when it was sent, with no grace period); without it, any model
+        known or seen in use."""
+        n = norm_model(model)
+        fam, ver = model_version(n)
+        cands, todo = set(), [n]
+        while todo:  # explicit superseded_by links, followed through
+            s_ = (self.models.get(todo.pop()) or {}).get("superseded_by")
+            if s_ in self.models and s_ not in cands and s_ != n:
+                cands.add(s_)
+                todo.append(s_)
+        if fam:
+            cands |= {k for k in self.models if model_version(k)[0] == fam and model_version(k)[1] > ver}
+        if ts is not None:
+            cands = {k for k in cands if self.available(k) is not None and self.available(k) <= ts}
+        if not cands:
+            return None
+        return max(cands, key=lambda k: (model_version(k)[1] or (0, 0), k in self.models and not self.models[k].get("provisional")))
 
 
 # ---------------------------------------------------------------- ledger
@@ -1013,6 +1076,7 @@ def project_colors(conn, names):
 
 
 def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=None):
+    pricer.learn(conn)
     start, end, source, label, rolled = compute_window(now, weeks_ago, live, settings)
     prev_start = start - timedelta(days=7)
     real_now = now
@@ -1128,7 +1192,8 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     for mdl, rs in sorted(mdc.items(), key=lambda kv: -sum(r["cost"] for r in kv[1])):
         c = sum(r["cost"] for r in rs)
         models.append({"model": mdl, "responses": len(rs), "tokens": tok(rs), "cost_usd": round(c, 2),
-                       "cost_share": round(c / total_cost, 4) if total_cost else 0, "superseded_by": pricer.successor(mdl)})
+                       "cost_share": round(c / total_cost, 4) if total_cost else 0, "superseded_by": pricer.successor(mdl),
+                       "provisional_price_of": pricer.provisional.get(norm_model(mdl))})
 
     days = []
     d = start
@@ -1192,7 +1257,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     burn_avg = (sum(r["cost"] for r in cur_all) / usd_per_pct) / (elapsed_h / 24) if (usd_per_pct and elapsed_h > 0) else None
     prev_has = conn.execute("SELECT 1 FROM responses WHERE ts<? LIMIT 1", (to_utc_str(prev_start),)).fetchone() is not None
 
-    # ---- additions of 2026-10 (phase 1 of docs/central-usage-and-budgets-plan.md)
+    # ---- additions of 2026-10 (phase 1 of private/central-usage-and-budgets-plan.md)
     for m in models:
         m["projects_cost_usd"] = {names.get(p, short(p)): round(sum(r["cost"] for r in rs if r["model"] == m["model"]), 2)
                                   for p, rs in pc.items() if any(r["model"] == m["model"] for r in rs)}
@@ -1229,7 +1294,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         "day_hour_cost_usd": [{"date": k, "hours": [round(h, 2) for h in v]} for k, v in day_hours.items()],
         "top_sessions": session_rows[:10],
         "unknown_models": dict(unknown),
-        "prices": {"source": pricer.source},
+        "prices": {"source": pricer.source, "provisional": dict(pricer.provisional)},
         "snapshots": [{"fetched_at": fetched_local(s).strftime(FMT), "percent": s["percent"], "claude_code_share_pct": s["share"]}
                       for s in in_win],
         "cost_by_token_type_usd": {k: round(v, 2) for k, v in comp.items()},
@@ -1256,7 +1321,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     data["chart_line"] = meter_line(start, min(end, now), [d["to"] for d in days], cal["resets"], cost_range, usd_per_pct)
     done = [r for r in cal["resets"] if start < r["resumed_at"] <= min(end, now)]
     if done:
-        # Q2 of docs/report-additions-design.md: how much of the window came before the (last) mid-window reset
+        # Q2 of private/report-additions-design.md: how much of the window came before the (last) mid-window reset
         at = done[-1]["resumed_at"]
         pre = [r for r in cur if r["ts"] < at]
         bp = collections.defaultdict(float)
@@ -1383,14 +1448,17 @@ def ignored_old(settings, project, model):
 
 
 def old_model_rows(cur, names, pricer, settings, upp, total_cost):
-    """Each (project, model) where a newer model of the same family exists: cost now and repriced on the newer model."""
+    """Each (project, model) with responses sent while a newer model of the same family was already out: their cost, and
+    that cost repriced on the newest such model."""
     acc = {}
     for r in cur:
-        nxt = pricer.successor(r["model"])
+        nxt = pricer.successor(r["model"], r["ts"])  # only what was already out when the response was sent
         if not nxt:
             continue
         k = (names.get(r["proj"], short(r["proj"])), r["model"])
         a = acc.setdefault(k, {"responses": 0, "cost": 0.0, "re": 0.0, "succ": nxt})
+        if (model_version(nxt)[1] or (0, 0)) > (model_version(a["succ"])[1] or (0, 0)):
+            a["succ"] = nxt
         re_ = pricer.cost(nxt, *r["v"], r["speed"])[0]
         w = weight(r, upp)
         a["responses"] += 1
@@ -1498,6 +1566,7 @@ def custom_bounds(from_j, to_j):
 def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, extra=None):
     """Usage over any [ps, pe): a billing month, a Jalali week or month, or a custom range. Each response is turned into % of the
     weekly limit with the rate of its own Claude window, so periods that cut across windows add up correctly."""
+    pricer.learn(conn)
     hist = load_plan_history(conn)
     upto = min(pe, now)
     names = project_names(conn)
@@ -1607,7 +1676,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
             pj[names.get(r["proj"], short(r["proj"]))] += r["cost"]
         mp = pts(rs)
         models.append({"model": mdl, "responses": len(rs), "cost_usd": round(c, 2), "cost_share": round(c / total_cost, 4) if total_cost else 0,
-                       "superseded_by": pricer.successor(mdl),
+                       "superseded_by": pricer.successor(mdl), "provisional_price_of": pricer.provisional.get(norm_model(mdl)),
                        "pct_points": round(mp, 2) if mp is not None else None,
                        "tokens": {TOKEN_TYPES[i]: sum(r["v"][i] for r in rs) for i in range(5)},
                        "projects_cost_usd": {k: round(v, 2) for k, v in sorted(pj.items(), key=lambda kv: -kv[1])}})
@@ -1688,7 +1757,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         "old_models": old_rows_,
         "efficiency": eff, "_agent_runs": eff_runs,
         "limit_events": win_events,
-        "prices": {"source": pricer.source},
+        "prices": {"source": pricer.source, "provisional": dict(pricer.provisional)},
         "unknown_models": dict(collections.Counter(r["model"] for r in cur if not r["ok"] and r["model"] != "<synthetic>")),
         "files": [], "technical": {},
         "hidden": hidden_block(cur_all, hide, names, lambda r: r.get("w")),
@@ -1982,6 +2051,11 @@ def process_alerts(conn, data, settings, enabled):
                 continue
             todo.append((kind, f"پروژهٔ {o['project']} با مدل قدیمی {o['model']} کار می‌کند. با {o['successor']} حدود "
                                f"{o['saving_pct_points']:.0f}% از سقف هفتگی کمتر مصرف می‌شد."))
+    for m, base in ((data.get("prices") or {}).get("provisional") or {}).items():
+        kind = f"new-model:{m}"
+        if not conn.execute("SELECT 1 FROM alerts_sent WHERE kind=?", (kind,)).fetchone():
+            todo.append((kind, f"مدل تازهٔ {m} در کار دیده شد. قیمتش هنوز در prices.json نیست و تا آن وقت با قیمت {base} حساب می‌شود؛ "
+                               f"مصرف مدل‌های قبلی همان خانواده از نخستین پاسخ آن قدیمی شمرده می‌شود."))
     if now_pct is None:
         todo_now = []
     else:

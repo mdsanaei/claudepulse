@@ -785,7 +785,7 @@ def _make(D):
 
 
 def reset_lines(g):
-    """Q2 of docs/report-additions-design.md: one sentence per section on the part of it that came before a free mid-window reset."""
+    """Q2 of private/report-additions-design.md: one sentence per section on the part of it that came before a free mid-window reset."""
     RS, rate = g.get("RS"), g.get("rate")
     if not RS:
         return {}
@@ -972,7 +972,9 @@ def _report_page(D):
     method = "".join(f"<li><b>{esc(k)}.</b> {esc(v)}</li>" for k, v in g["METHOD"])
     files = "".join(f'<tr><td><a class="lat" dir="ltr" href="{esc(quote(n))}">{esc(n)}</a></td><td>{esc(d)}</td></tr>' for n, d in g["FILES"])
     t = g["t"]
-    unk = "، ".join(f"<span class='lat'>{esc(k)}</span> ({fa(v)} مورد، هزینهٔ صفر)" for k, v in g["unknown"].items()) or "ندارد"
+    unk = "، ".join([f"<span class='lat'>{esc(k)}</span> ({fa(v)} مورد، هزینهٔ صفر)" for k, v in g["unknown"].items()]
+                   + [f"<span class='lat'>{esc(k)}</span> (قیمت موقت از <span class='lat'>{esc(b)}</span>)"
+                      for k, b in ((D.get("prices") or {}).get("provisional") or {}).items()]) or "ندارد"
     techh = f'''<dl>
 <dt>توکن‌ها (دقیق)</dt><dd>ورودی {fa(t["input"])} | خروجی {fa(t["output"])} | نوشتن در حافظهٔ نهان (۵ دقیقه) {fa(t["cache_write_5m"])} | نوشتن در حافظهٔ نهان (۱ ساعت) {fa(t["cache_write_1h"])} | خواندن از حافظهٔ نهان {fa(t["cache_read"])} | جمع {fa(t["total"])}</dd>
 <dt>شمار</dt><dd>{fa(tot["responses"])} پاسخ API | {fa(tot["sessions"])} نشست | {fa(tot["projects"])} پروژه</dd>
@@ -1105,6 +1107,8 @@ def models_by_project_html(models, projects, pc, rate, sysv):
         else:
             segs = [(pc.get(n, "so"), c, f"{n} · {m['model']}: {usd(c)}" + (f" ({P(c / rate, 1)})" if rate else "")) for n, c in split.items()]
         badge = ' <span class="badge">قدیمی</span>' if m.get("superseded_by") else ""
+        if m.get("provisional_price_of"):  # a new model not yet in prices.json (2026-10-07)
+            badge += f' <span class="badge" data-tip="{esc("قیمت این مدل هنوز در prices.json نیست و موقتاً با قیمت " + m["provisional_price_of"] + " حساب شده است")}">قیمت موقت</span>'
         name = f'<span class="mn"><bdi class="lat">{esc(m["model"])}</bdi>{badge}</span>'
         rows += _row(name, hbar(segs, m["cost_usd"] / mx * 100), _val(m["cost_usd"], model_pts(m, rate), m["cost_share"]),
                      f"{m['model']}: {fa(m['responses'])} پاسخ")
@@ -1497,11 +1501,11 @@ table.cst td{white-space:nowrap}table.cst th{white-space:normal;min-width:4.5em}
 .shb.sm .sbar{height:14px}.shb.sm .sbar i:first-child{border-radius:0 3px 3px 0}.shb.sm .sbar i:last-child{border-radius:3px 0 0 3px}.shb.sm .sbar i:only-child{border-radius:3px}
 .shb.sm .slab{font-size:.7rem;margin-top:1px;color:var(--ink2)}
 @media (max-width:560px){.shrow{grid-template-columns:minmax(0,1fr) auto}.shrow .shl{padding-top:0;grid-column:1/-1}.shrow .sht{padding-top:0}table.cst .usdc{display:none}}
-.mtr{display:grid;grid-template-columns:minmax(7em,10em) minmax(0,1fr);gap:2px 12px;align-items:end;padding:10px 0 4px;border-top:1px solid var(--grid)}
+.mtr{display:grid;grid-template-columns:minmax(7em,10em) minmax(0,1fr);gap:4px 12px;align-items:end;padding:16px 0 8px;border-top:1px solid var(--grid)}
 .mtl{display:flex;flex-direction:column;gap:2px;font-size:.86rem;font-weight:600;padding-bottom:2px;min-width:0}
 .mtl span.nm{display:flex;align-items:center;min-width:0}.mtl bdi{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mtl .mtt{font-weight:400;font-size:.76rem;color:var(--muted);font-variant-numeric:tabular-nums}
-.mtg{display:flex;direction:ltr;align-items:flex-end;gap:2px;height:92px;border-bottom:1px solid var(--grid);min-width:0}
+.mtg{display:flex;direction:ltr;align-items:flex-end;gap:3px;height:150px;border-bottom:1px solid var(--grid);min-width:0}
 .mtk{flex:1 1 0;min-width:0;height:100%;display:flex;align-items:flex-end;border-radius:3px 3px 0 0}
 .mtk:hover{background:var(--grid)}.mtk.d0{margin-left:4px}
 .mtk.fut{background:repeating-linear-gradient(45deg,var(--grid) 0 1px,transparent 1px 6px);opacity:.55}
@@ -1512,7 +1516,7 @@ table.cst td{white-space:nowrap}table.cst th{white-space:normal;min-width:4.5em}
 .mtx span{flex:1 1 0;padding-top:2px;min-width:0;text-align:center;font-size:.66rem;color:var(--muted);white-space:nowrap;overflow:visible;font-variant-numeric:tabular-nums}
 .mtx span.alt{visibility:hidden}
 @media (max-width:560px){.mtr{grid-template-columns:minmax(0,1fr)}.mtl{flex-direction:row;flex-wrap:wrap;gap:2px 10px;align-items:baseline}.mtn,.mtx{grid-column:1}
- .mtg{height:76px}.mtx span.alt2{visibility:hidden}}
+ .mtg{height:120px;gap:2px}.mtx span.alt2{visibility:hidden}}
 </style>"""
 
 FAMILY = {"fable": ("m1", "Fable"), "sonnet": ("m2", "Sonnet"), "opus": ("m3", "Opus"), "haiku": ("mo", "سایر"), "other": ("mo", "سایر")}
@@ -2685,7 +2689,7 @@ def render_efficiency_html(D):
 
 
 
-# ================================================================= topic tabs (2026-10-06, docs/report-pages-split-design.md)
+# ================================================================= topic tabs (2026-10-06, private/report-pages-split-design.md)
 TABS = [
     ("summary", "خلاصه", ["verdict", "callout", "sshare", "status", "pbox", "limits", "cost"]),
     ("projects", "پروژه‌ها", ["pshare", "pcum", "projects", "pcompare", "ptrend", "pstyle", "phours"]),
