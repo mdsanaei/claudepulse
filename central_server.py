@@ -357,12 +357,16 @@ def central_nav_html(params, key, now, fname, error=None):
         link = (f'<!--keep--><a class="tog xt" href="{html.escape(href)}" title="{html.escape(tip)}">'
                 f'{"☑" if on else "☐"} کنار گذاشتن نتایج پروژه‌های غیرمرتبط</a><!--/keep-->')
         out = out.replace("<!--r2-->", link, 1)
+    # the other pages and «خروج» on a row of their own (2026-10-08: on the first row they pushed it onto a second line)
     funds = ('<!--keep--><a class="tog sys" href="/funds" title="منبع‌های مالی، قاعده‌ها، و نام و کنار گذاشتن پروژه‌ها">منابع مالی و پروژه‌ها</a><!--/keep-->'
              if owner else "")
     access = '<a class="tog sys" href="/access" title="بیننده‌ها، کلید سیستم‌ها و گذرواژهٔ شما">دسترسی‌ها</a>' if owner else ""
+    pages = ("" if scope else systems_link()) + funds + access
     logout = ('<a class="tog sys" href="/logout" title="خروج از گزارش در این مرورگر">خروج</a>'
               if getattr(ROLE, "via", None) == "session" else "")
-    return out.replace("<!--r1-->", funds + access + ("" if scope else systems_link()) + logout, 1)
+    row = (f'<div class="pr pr2">{"<span class=lab>صفحه‌ها</span>" + pages if pages else ""}<span class="sp"></span>{logout}</div>'
+           if pages or logout else "")
+    return out.replace("<!--r1-->", "", 1).replace("<!--r3-->", row, 1)
 
 
 _file_name = rs.file_name
