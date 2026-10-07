@@ -52,17 +52,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-scheduled-task.ps1
 
 آنچه از هر رایانه فرستاده می‌شود فقط عدد است: زمان و مدل و توکن‌های هر پاسخ، ابزارها و خطاهایشان، زیرعامل‌ها، عدد رسمی مصرف و طرح اشتراک. نام پروژه، مسیر پوشه، عنوان نشست، توضیح زیرعامل و متن خطای ابزار هرگز از رایانه بیرون نمی‌رود، و نشست‌ها با درهم‌سازی نمک‌دار فرستاده می‌شوند.
 
-**سرور.** پوشهٔ [central](central) یک فایل [compose.yml](central/compose.yml) دارد که [central_server.py](central_server.py) را در یک کانتینر پایتون، فقط‌خواندنی و با حافظهٔ محدود، اجرا می‌کند، و نمونهٔ تنظیم Caddy برای دامنه در [Caddyfile.snippet](central/Caddyfile.snippet). کلیدها روی خود سرور ساخته می‌شوند:
+**سرور.** پوشهٔ [central](central) یک فایل [compose.yml](central/compose.yml) دارد که [central_server.py](central_server.py) را در یک کانتینر پایتون، فقط‌خواندنی و با حافظهٔ محدود، اجرا می‌کند، و نمونهٔ تنظیم Caddy برای دامنه در [Caddyfile.snippet](central/Caddyfile.snippet). ورود به صفحه‌ها با نام کاربری و گذرواژه است. صاحب حساب یک بار روی خود سرور ساخته می‌شود:
 
 ```sh
-python3 central_server.py --data ./data --new-key owner            # کلید صاحب حساب: همهٔ صفحه‌ها و /status
-python3 central_server.py --data ./data --new-key share            # کلید فقط خواندنی برای نشان دادن به دیگران
-python3 central_server.py --data ./data --new-key system NAME      # کلید فرستادن برای یک رایانه به نام NAME
+python3 central_server.py --data ./data --user NAME --owner        # صاحب حساب؛ گذرواژه‌ای می‌سازد و نشان می‌دهد
 ```
 
-نشانی صفحه یک بار با کلید باز می‌شود (`https://report.example.ir/?k=KEY`)؛ کلید در کوکی می‌ماند و از نشانی پاک می‌شود. بی‌کلید، صفحه قفل است.
+بقیه در صفحهٔ «دسترسی‌ها» (`https://report.example.ir/access`) انجام می‌شود: ساختن بیننده‌ها (همهٔ سیستم‌ها یا فقط یک سیستم)، افزودن هر رایانه با یک دستور آماده که کلیدش را دارد، کلید تازه یا باطل کردن آن، و عوض کردن گذرواژه. بی‌ورود، هر صفحه به صفحهٔ ورود می‌رود. گذرواژه‌ها درهم‌شده ذخیره می‌شوند و پس از چند گذرواژهٔ نادرست، ورود ده دقیقه بسته می‌شود.
 
-**هر رایانه.** یک بار نشانی سرور و کلید همان رایانه را ثبت کنید، بعد ارسال خودکار را روشن کنید:
+**هر رایانه.** ساده‌ترین راه، دستور آمادهٔ صفحهٔ «دسترسی‌ها» است. به‌جای آن می‌شود یک بار نشانی سرور و کلید همان رایانه را ثبت کرد و بعد ارسال خودکار را روشن کرد:
 
 ```powershell
 python central_sync.py --setup https://report.example.ir KEY        # ویندوز، یک بار
@@ -162,7 +160,9 @@ python central_sync.py --include NAME              # بازگرداندن آن
 | [jalali.py](jalali.py) | تبدیل تاریخ شمسی و مرز هفته و ماه شمسی |
 | [install-scheduled-task.ps1](install-scheduled-task.ps1) | ثبت یا حذف اجرای خودکار، برنامهٔ نمایش و ارسال به سرور مرکزی |
 | [central_sync.py](central_sync.py) | فرستادن مصرف این رایانه به سرور مرکزی، بی نام پروژه‌ها |
-| [central_server.py](central_server.py) | سرور گزارش مرکزی: دریافت از رایانه‌ها و نمایش صفحه‌ها با کلید |
+| [central_server.py](central_server.py) | سرور گزارش مرکزی: دریافت از رایانه‌ها و نمایش صفحه‌ها |
+| [central_access.py](central_access.py) | ورود با نام کاربری و گذرواژه و صفحهٔ «دسترسی‌ها» در سرور مرکزی |
+| [central_funds.py](central_funds.py) | صفحهٔ «منابع مالی و پروژه‌ها» در سرور مرکزی |
 | [central](central) | پیکربندی سرور (Docker Compose و Caddy) و زمان‌سنج ارسال در لینوکس |
 | [fonts](fonts) | قلم Vazirmatn صفحه‌های گزارش، با مجوز SIL OFL |
 | [CLAUDE.md](CLAUDE.md) | راهنمای فنی برای Claude Code هنگام کار روی این پروژه |

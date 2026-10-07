@@ -2659,6 +2659,7 @@ def only_html(D, H, only, weekly):
     who = ("سیستم " if len(names) == 1 else "سیستم‌های ") + (" و ".join(names) if len(names) < 3 else "، ".join(names[:-1]) + " و " + names[-1]) if names else ""
     if any(p.get("unrelated") for p in H.get("projects") or []):
         who = (who + " و " if who else "") + "پروژه‌های غیرمرتبط"
+    who = who or "سیستم‌های دیگر"  # a viewer who sees one system is not told the others' names (2026-10-08)
     body = (f"روزها، ساعت‌ها، مدل‌ها، نشست‌ها، ابزارها و سهم‌ها فقط مصرف سیستم «{only}» را نشان می‌دهند. "
             f"مصرف {who} در این صفحه شمرده نشده است: {amount}، "
             f"یعنی {fa(H['share_of_cost'] * 100, 1)}٪ از کل مصرف این {'پنجره' if weekly else 'بازه'}. ")

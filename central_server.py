@@ -11,9 +11,17 @@ picker and the topic tabs are the local viewer's own (report_server.py), and «�
 official number comes from the latest one any system sent. Nothing here reads log files, and the ledger holds no project
 name, folder path or session title: the systems never send them.
 
-Keys (DIR/keys.json): owner keys see the report and /status; share keys see the report; a system key can only push.
-Both page keys also see /systems, «وضعیت سیستم‌ها»: when each system last reached the server and how fresh its data is.
-A page key is given once in the address (/?k=KEY), kept in a cookie, and dropped from the address.
+Signing in (2026-10-08, central_access.py): people sign in at /login with a user name and a password, and the owner manages
+the viewers, the systems' keys and his own password on /access, «دسترسی‌ها». A viewer sees every system, or only one (then
+no system select, no /systems, no other system's name). System keys (DIR/keys.json, «sys_…» since then) can only push.
+
+  python central_server.py --data DIR --user NAME --owner           (make the owner, or give him a new password; prints it)
+  python central_server.py --data DIR --user NAME [--scope SYSTEM]  (the same for a viewer)
+  python central_server.py --data DIR --list-users | --del-user NAME
+
+The old page keys still work until the owner revokes them on /access: owner keys see the report and /status, share keys
+the report; both also see /systems, «وضعیت سیستم‌ها». Such a key is given once in the address (/?k=KEY), kept in a cookie,
+and dropped from the address.
 
 Several accounts (2026-10-07): every row carries the account it was sent with (a hash, the same on every system). Each
 account has its own weekly window, official number, calibration, forecast and billing month, so a page shows one account,
@@ -52,6 +60,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import central_access as ca  # noqa: E402
 import central_funds as cf  # noqa: E402
 import report_render as rr  # noqa: E402
 import report_server as rs  # noqa: E402
@@ -83,7 +92,7 @@ TABLES = {
 TS_COL = {"limit_events": 1, "session_events": 1, "responses": 1, "tool_calls": 1}
 MARK = " · کنارگذاشته"  # suffix of the ledger «project» that holds a system's left-out rows
 EXCL = {}               # system -> set of hashed sessions it leaves out (loaded from the ledger on first use)
-ROLE = threading.local()
+ROLE = threading.local()  # v: owner|share, scope: the one system a viewer sees, user, via: session|key
 
 # The pages say «پروژه» where the central ledger has a system, and «همین رایانه» where it has every system that reports.
 WORDS = [("پروژه‌ای", "سیستمی"), ("پروژهٔ", "سیستم"), ("پروژه", "سیستم"),
@@ -291,10 +300,17 @@ def central_page_data(params, now):
         data["central"]["fund"] = cf.names(cf.load()).get(f)
     if isinstance(data.get("validity"), dict):
         data["validity"] = dict(data["validity"], systems_included=sy)
+    scope = getattr(ROLE, "scope", None)
+    if scope:  # a viewer who sees one system (2026-10-08): not even the other systems' names
+        data["central"]["systems"] = [scope]
+        if isinstance(data.get("validity"), dict):
+            data["validity"]["systems_included"] = [scope]
     if data.get("hidden"):  # a copy: the dict in the cache must not change
         data["hidden"] = dict(data["hidden"], projects=[dict(p, system=p["name"][:-len(MARK)] if p["name"].endswith(MARK) else p["name"],
                                                              unrelated=p["name"].endswith(MARK))
                                                         for p in data["hidden"]["projects"]])
+        if scope:
+            data["hidden"]["projects"] = []
     return data, key, error
 
 
@@ -313,7 +329,8 @@ def central_nav_html(params, key, now, fname, error=None):
     x, only, _, _, fsel = vparts(key[4])
     sy = systems()
     owner = getattr(ROLE, "v", None) == "owner"
-    if len(sy) > 1:  # suggestion 5 (2026-10-07): one system's report; the select sits outside the form, so changing it keeps the period,
+    scope = getattr(ROLE, "scope", None)
+    if len(sy) > 1 and not scope:  # suggestion 5 (2026-10-07): one system's report; the select sits outside the form, so changing it keeps the period,
         # and the form carries `s` as a hidden input, so changing the type keeps the system
         cur = rs.same_period(key, "full")
         opts = [("", "همهٔ سیستم‌ها")] + [(n, n) for n in sy]
@@ -342,7 +359,10 @@ def central_nav_html(params, key, now, fname, error=None):
         out = out.replace("<!--r2-->", link, 1)
     funds = ('<!--keep--><a class="tog sys" href="/funds" title="منبع‌های مالی، قاعده‌ها، و نام و کنار گذاشتن پروژه‌ها">منابع مالی و پروژه‌ها</a><!--/keep-->'
              if owner else "")
-    return out.replace("<!--r1-->", funds + systems_link(), 1)
+    access = '<a class="tog sys" href="/access" title="بیننده‌ها، کلید سیستم‌ها و گذرواژهٔ شما">دسترسی‌ها</a>' if owner else ""
+    logout = ('<a class="tog sys" href="/logout" title="خروج از گزارش در این مرورگر">خروج</a>'
+              if getattr(ROLE, "via", None) == "session" else "")
+    return out.replace("<!--r1-->", funds + access + ("" if scope else systems_link()) + logout, 1)
 
 
 _file_name = rs.file_name
@@ -384,12 +404,11 @@ def empty_page():
             "چند دقیقه بعد در این صفحه ظاهر می‌شود.</p></html>")
 
 
-def locked_page():
+def locked_page(msg="این صفحه برای دسترسی شما باز نیست."):
     return ("<!doctype html><html lang=fa dir=rtl><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             "<title>گزارش مرکزی</title><style>@font-face{font-family:Vazirmatn;src:url(/font/vazirmatn.woff2) format('woff2');font-weight:100 900;font-display:swap}body{font-family:Vazirmatn,Tahoma,sans-serif;max-width:640px;margin:60px auto;padding:0 16px;"
             "line-height:2;background:#fff;color:#111}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}</style>"
-            "<h1>گزارش مرکزی مصرف Claude</h1><p>این صفحه فقط با پیوندی باز می‌شود که کلید دارد. "
-            "اگر پیوند را دارید، آن را کامل باز کنید.</p></html>")
+            f"<h1>گزارش مرکزی مصرف Claude</h1><p>{html.escape(msg)}</p><p><a href='/'>بازگشت به گزارش</a></p></html>")
 
 
 # ---------------------------------------------------------------- receiving rows
@@ -934,12 +953,37 @@ def funds_page(params):
     msg = "saved" if params.get("saved") else (f"{rr.fa(int(params['bad']))} روز درست نوشته نشده بود و ثبت نشد؛ بقیهٔ تغییرها ذخیره شد. "
                                                "روز را شمسی و به شکل 1405-07-01 بنویسید." if (params.get("bad") or "").isdigit() else None)
     nav = (f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><a href="/#tab-funds">زبانهٔ «منابع مالی»</a>'
-           '<span class="sp"></span><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>')
+           '<span class="sp"></span><a class="tog" href="/access">دسترسی‌ها</a><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>')
     conn = eng.open_ledger(rs.LEDGER[0])
     try:
         return cf.panel_page(conn, systems(), rs.accounts()["accounts"], datetime.now(), SYS_CSS, nav, msg)
     finally:
         conn.close()
+
+
+def all_system_names():
+    return sorted(set(systems()) | set(load_keys()["systems"].values()))
+
+
+def access_page(params, user, via, base):
+    k = load_keys()
+    pushes = push_status()
+    by = {n: x for x, n in k["systems"].items()}
+    S = [{"name": n, "key": by.get(n), "last": _utc((pushes.get(n) or {}).get("last_push_utc"))} for n in all_system_names()]
+    nav = (f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span>'
+           '<a class="tog" href="/funds">منابع مالی و پروژه‌ها</a><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>')
+    return ca.access_page(SYS_CSS, nav, user, via, S, len(k["owner"]) + len(k["share"]), base, ago, ca.take_flash(params.get("m")))
+
+
+def safe_next(n):
+    """Where to go after signing in: a path on this site only."""
+    n = n or "/"
+    if not n.startswith("/") or n.startswith("//") or "\\" in n or any(c in n for c in "\r\n") or n.startswith(("/login", "/logout")):
+        return "/"
+    return n
+
+
+PAGES = ("/", "/index.html", "/download", "/status", "/systems", "/funds", "/access")
 
 
 def systems_link():
@@ -959,7 +1003,7 @@ class Handler(rs.Handler):
     server_version = "radar"
     sys_version = ""
 
-    def _send(self, code, body, ctype="text/html; charset=utf-8", headers=None):
+    def _send(self, code, body, ctype="text/html; charset=utf-8", headers=None):  # headers: a dict, or pairs when a name repeats
         if isinstance(body, str):
             body = body.encode("utf-8")
         self.send_response(code)
@@ -967,18 +1011,54 @@ class Handler(rs.Handler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        for k, v in (headers or {}).items():
+        for k, v in (headers.items() if isinstance(headers, dict) else headers or ()):
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def _cookie_key(self):
+    def _cookie(self, name):
         for part in (self.headers.get("Cookie") or "").split(";"):
             k, _, v = part.strip().partition("=")
-            if k == COOKIE:
+            if k == name:
                 return urllib.parse.unquote(v)
         return None
+
+    def _cookie_key(self):
+        return self._cookie(COOKIE)
+
+    def _base(self):
+        """This site's address as a browser sees it: https behind the CDN, http on 127.0.0.1 (the SSH tunnel, a test)."""
+        host = self.headers.get("Host") or "localhost"
+        local = host.split(":")[0] in ("127.0.0.1", "localhost", "[") or host.startswith("[")
+        return ("http://" if local else "https://") + host
+
+    def _set_cookie(self, name, value, age):
+        ck = f"{name}={urllib.parse.quote(value)}; Path=/; Max-Age={age}; HttpOnly; SameSite=Lax"
+        return ck + ("; Secure" if self._base().startswith("https:") else "")
+
+    def _ip(self):
+        return (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip() or self.client_address[0]
+
+    def _same_origin(self):
+        origin = self.headers.get("Origin")
+        return not (origin and origin != "null" and urllib.parse.urlsplit(origin).netloc != (self.headers.get("Host") or ""))
+
+    def _form(self, limit):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0 or n > limit:
+            raise ValueError("form size")
+        return {k: v[-1] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True).items()}
+
+    def _auth(self):
+        """(role, scope, user, via): a signed-in user; else an old page key in its cookie; else Nones."""
+        u = ca.who(self._cookie(ca.COOKIE))
+        if u:
+            return ("owner" if u["role"] == "owner" else "share"), (u.get("scope") if u["role"] != "owner" else None), u, "session"
+        r = role_of(self._cookie_key())
+        if r in ("owner", "share"):
+            return r, None, None, "key"
+        return None, None, None, None
 
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
@@ -987,23 +1067,47 @@ class Handler(rs.Handler):
         if u.path == rs.FONT_URL:
             return rs.send_font(self)
         params = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query).items()}
-        if "k" in params:  # a key in the address: keep it in a cookie and take it out of the address
+        if u.path == "/login":
+            nxt = safe_next(params.get("next"))
+            if self._auth()[0]:
+                return self._send(303, "", headers={"Location": nxt})
+            return self._send(200, ca.login_page(SYS_CSS, nxt=nxt))
+        if u.path == "/logout":
+            ca.end(self._cookie(ca.COOKIE))
+            return self._send(303, "", headers=[("Location", "/login"), ("Set-Cookie", self._set_cookie(ca.COOKIE, "", 0)),
+                                                ("Set-Cookie", self._set_cookie(COOKIE, "", 0))])
+        if "k" in params:  # an old link with a key: keep the key in a cookie and take it out of the address
             role = role_of(params["k"])
             rest = urllib.parse.urlencode({k: v for k, v in params.items() if k != "k"})
             loc = u.path + ("?" + rest if rest else "")
             if role in ("owner", "share"):
-                ck = f"{COOKIE}={urllib.parse.quote(params['k'])}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax"
-                if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https":
-                    ck += "; Secure"
-                return self._send(302, "", headers={"Location": loc, "Set-Cookie": ck})
-            return self._send(403, locked_page())
-        role = role_of(self._cookie_key())
-        if role not in ("owner", "share"):
-            return self._send(401 if u.path in ("/", "/index.html", "/download", "/status", "/systems", "/funds") else 404, locked_page())
-        ROLE.v = role
-        if role != "owner" and ("x" in params or "f" in params):  # only the owner may count the left-out projects in, or see a source
+                return self._send(302, "", headers={"Location": loc, "Set-Cookie": self._set_cookie(COOKIE, params["k"], 31536000)})
+            msg = (f"این کلید ارسال سیستم «{role[1]}» است، نه کلید دیدن گزارش: ابزار ارسال روی آن سیستم با آن داده می‌فرستد. "
+                   "برای دیدن گزارش با نام کاربری و گذرواژه وارد شوید." if isinstance(role, tuple) else
+                   "این پیوند دیگر کار نمی‌کند. با نام کاربری و گذرواژه وارد شوید.")
+            return self._send(403, ca.login_page(SYS_CSS, msg=msg, nxt=safe_next(loc)))
+        role, scope, user, via = self._auth()
+        if not role:
+            if u.path in PAGES:
+                nxt = "" if self.path in ("/", "/index.html") else "?next=" + urllib.parse.quote(self.path, safe="")
+                return self._send(303, "", headers={"Location": "/login" + nxt})
+            return self._send(404, "")
+        ROLE.v, ROLE.scope, ROLE.user, ROLE.via = role, scope, user, via
+        if scope:  # a viewer of one system: every page is that system's, and the pages about all systems are closed
+            if u.path in ("/status", "/systems", "/funds", "/access"):
+                return self._send(403, locked_page())
+            if scope not in systems():
+                return self._send(200, empty_page())
+            rest = {k: v for k, v in params.items() if k not in ("x", "f", "s")}
+            rest["s"] = scope
+            self.path = u.path + "?" + urllib.parse.urlencode(rest)
+        elif role != "owner" and ("x" in params or "f" in params):  # only the owner may count the left-out projects in, or see a source
             rest = urllib.parse.urlencode({k: v for k, v in params.items() if k not in ("x", "f")})
             self.path = u.path + ("?" + rest if rest else "")
+        if u.path == "/access":
+            if role != "owner":
+                return self._send(403, locked_page())
+            return self._send(200, access_page(params, user, via, self._base()))
         if u.path == "/status":
             if role != "owner":
                 return self._send(403, locked_page())
@@ -1027,6 +1131,10 @@ class Handler(rs.Handler):
         u = urllib.parse.urlsplit(self.path)
         if u.path == "/funds":
             return self.post_funds()
+        if u.path == "/login":
+            return self.post_login()
+        if u.path == "/access":
+            return self.post_access()
         if u.path != "/api/push":
             return self._send(404, "")
         auth = self.headers.get("Authorization") or ""
@@ -1051,13 +1159,43 @@ class Handler(rs.Handler):
             return self._send(500, json.dumps({"ok": False, "error": "server"}), "application/json")
         return self._send(200, json.dumps({"ok": True, "system": role[1], "stored": n}, ensure_ascii=False), "application/json; charset=utf-8")
 
+    def post_login(self):
+        if not self._same_origin():
+            return self._send(403, locked_page())
+        try:
+            form = self._form(64 * 1024)
+        except ValueError:
+            return self._send(400, "")
+        nxt, name, pw = safe_next(form.get("next")), (form.get("u") or "").strip(), form.get("p") or ""
+        r = role_of(pw.strip())
+        if r:  # a key in the password box: say what it is
+            msg = (f"این کلید ارسال سیستم «{r[1]}» است، نه گذرواژه. با نام کاربری و گذرواژهٔ خودتان وارد شوید." if isinstance(r, tuple)
+                   else "این کلید یک پیوند قدیمی است، نه گذرواژه. با نام کاربری و گذرواژهٔ خودتان وارد شوید.")
+            return self._send(200, ca.login_page(SYS_CSS, msg=msg, nxt=nxt, name=name))
+        token, err = ca.login(name, pw, self._ip())
+        if not token:
+            return self._send(200, ca.login_page(SYS_CSS, msg=err, nxt=nxt, name=name))
+        return self._send(303, "", headers={"Location": nxt, "Set-Cookie": self._set_cookie(ca.COOKIE, token, ca.DAYS * 86400)})
+
+    def post_access(self):
+        """One action of /access (central_access.apply), then back to the page with its one-time message."""
+        role, scope, user, via = self._auth()
+        if role != "owner" or not self._same_origin():
+            return self._send(403, locked_page())
+        try:
+            form = self._form(64 * 1024)
+            kind, body = ca.apply(form, user, via, load_keys, save_keys, all_system_names(), self._base())
+        except ValueError:
+            return self._send(400, "")
+        except Exception:
+            eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} central access FAILED\n{traceback.format_exc()}")
+            return self._send(500, locked_page("کار انجام نشد؛ خطای سرور در گزارش اجرا ثبت شد."))
+        return self._send(303, "", headers={"Location": "/access?m=" + ca.flash(kind, body)})
+
     def post_funds(self):
         """The panel's form. Owner cookie only; the cookie is SameSite=Lax, so another site cannot post it, and a browser's
         Origin, when sent, must be this host."""
-        if role_of(self._cookie_key()) != "owner":
-            return self._send(403, locked_page())
-        origin = self.headers.get("Origin")
-        if origin and origin != "null" and urllib.parse.urlsplit(origin).netloc != (self.headers.get("Host") or ""):
+        if self._auth()[0] != "owner" or not self._same_origin():
             return self._send(403, locked_page())
         n = int(self.headers.get("Content-Length") or 0)
         if n <= 0 or n > 2 * 1024 * 1024:
@@ -1080,6 +1218,8 @@ def setup(data_dir):
     if os.path.exists(own):
         eng.SETTINGS_FILE = own
     KEYS_FILE[0] = os.path.join(data_dir, "keys.json")
+    ca.USERS[0] = os.path.join(data_dir, "users.json")
+    ca.SESS[0] = os.path.join(data_dir, "sessions.json")
     eng.ACCOUNT_NAMES_FILE = os.path.join(data_dir, "account-names.json")
     cf.FILE[0] = os.path.join(data_dir, "funds.json")
     cf.MARK[0] = MARK
@@ -1105,6 +1245,11 @@ def main(argv=None):
     ap.add_argument("--new-key", choices=["owner", "share", "system"])
     ap.add_argument("name", nargs="?", help="with --new-key system: the system's name as the report shows it")
     ap.add_argument("--list-keys", action="store_true")
+    ap.add_argument("--user", metavar="NAME", help="make a user who signs in with a password, or give one a new password; prints it")
+    ap.add_argument("--owner", action="store_true", help="with --user: the owner (sees everything, manages /access)")
+    ap.add_argument("--scope", metavar="SYSTEM", help="with --user: a viewer who sees only this system")
+    ap.add_argument("--del-user", metavar="NAME")
+    ap.add_argument("--list-users", action="store_true")
     ap.add_argument("--accounts", action="store_true", help="list every account: id, name, plan, systems")
     ap.add_argument("--name-account", nargs=2, metavar=("ID", "NAME"), help='name an account; "" gives back its automatic name')
     ap.add_argument("--no-prewarm", action="store_true")
@@ -1117,7 +1262,7 @@ def main(argv=None):
     setup(a.data)
     if a.new_key:
         k = load_keys()
-        key = secrets.token_urlsafe(24)
+        key = {"owner": "own_", "share": "view_", "system": "sys_"}[a.new_key] + secrets.token_urlsafe(24)
         if a.new_key == "system":
             if not a.name:
                 ap.error("--new-key system needs the system's name")
@@ -1128,6 +1273,20 @@ def main(argv=None):
             k[a.new_key].append(key)
         save_keys(k)
         print(key)
+        return 0
+    if a.user:
+        name = a.user.strip().lower()
+        if not ca.NAME_RE.match(name):
+            ap.error("a user name is 2-32 of a-z 0-9 . _ - and starts with a letter or digit")
+        print(ca.set_user(name, "owner" if a.owner else "viewer", None if a.owner else a.scope))
+        return 0
+    if a.del_user:
+        ca.delete_user(a.del_user)
+        print("deleted " + a.del_user)
+        return 0
+    if a.list_users:
+        for n, x in sorted(ca.users().items()):
+            print(f"{n}  {x['role']}  {x.get('scope') or 'every system'}  seen {x.get('seen') or 'never'}")
         return 0
     if a.accounts or a.name_account:
         conn = eng.open_ledger(rs.LEDGER[0])
