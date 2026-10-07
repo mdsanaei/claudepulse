@@ -259,53 +259,22 @@ def projects_timeline(conn, now):
 
 
 def _timeline_html(sy, ps, TL, c):
-    """One system's charts, one per span (only the chosen one is shown): a row per project in the order of the table under
-    it, each column as tall as that stretch's usage against the project's busiest column, so a small project's working
-    times show as plainly as a large one's; its size is in the line under its name."""
+    """One system's chart «مصرف پروژه‌ها در طول زمان» (2026-10-07, the owner's second version): one stacked column per 6 hours
+    or day, as tall as the system's usage then against its busiest column, split into its projects' shares, with projects of
+    the same name counted as one. The page draws it (TIMELINE_JS) from the data here, so a name typed or a box ticked in the
+    table below regroups and recolours it at once, before saving."""
     esc, fa = rr.esc, rr.fa
-    out = ""
+    spans, projs = {}, []
     for key, step, n in SPANS:
-        v = TL[key]
-        B = v["cols"]
-        tot = v["tot"].get(sy) or [0.0] * n
-        whole = sum(tot)
+        B = TL[key]["cols"]
 
         def when(i):
-            a, b = B[i]
+            a0, b0 = B[i]
             if step == 6:
-                return f"{rr.jfull(a)}، {rr.hm(a)} تا {rr.hm(b) if b.hour else '۲۴:۰۰'}"
-            return rr.jfull(a)
-        rows = ""
-        for e in ps:
-            pk = (sy, e["pid"])
-            r = v["rows"].get(pk)
-            k = f"{sy}{SEP}{e['pid']}" if e["pid"] else ""
-            cfg = c["projects"].get(k) or {}
-            alias = f"پروژهٔ {fa(e['num'] or 0)}" if e["pid"] else "پروژهٔ نامعلوم"
-            nm = cfg.get("name") or ""
-            off = cfg.get("exclude") or e["client_excluded"]
-            lab = (f'<span>{alias} <span class="tln" data-k="{esc(k)}">{esc(nm)}</span></span>')
-            if not r or not sum(r["c"]):
-                rows += (f'<div class="tlr empty{" off" if off else ""}"><div class="tll">{lab}</div>'
-                         f'<div class="st">در این بازه کاری نداشته است.</div></div>')
-                continue
-            mx = max(r["c"]) or 1
-            tip_nm = alias + (f" ({nm})" if nm else "")
-            cols = ""
-            for i in range(n):
-                d0 = " d0" if step == 6 and i and B[i][0].hour == 0 else ""
-                if r["c"][i] <= 0:
-                    cols += f'<span class="tlk{d0}" data-tip="{esc(tip_nm + " · " + when(i) + ": بی‌کار")}"></span>'
-                    continue
-                sh = r["c"][i] / tot[i] if tot[i] else 0
-                ns = len(r["s"][i])
-                tip = f"{tip_nm} · {when(i)}: {rr.share(sh)} از مصرف {sy} در این {'شش ساعت' if step == 6 else 'روز'}، {fa(ns)} نشست"
-                cols += f'<span class="tlk{d0}" data-tip="{esc(tip)}"><i style="height:{max(r["c"][i] / mx * 100, 4):.1f}%"></i></span>'
-            ses = len(set().union(*r["s"]))
-            st = (f"{rr.share(sum(r['c']) / whole if whole else 0)} از مصرف <bdi class=\"lat\">{esc(sy)}</bdi> در این بازه · "
-                  f"{fa(ses)} نشست · {fa(len(r['days']))} روز کار")
-            rows += (f'<div class="tlr{" off" if off else ""}"><div class="tll">{lab}<span class="st">{st}</span></div>'
-                     f'<div class="tlg">{cols}</div></div>')
+                return f"{rr.jfull(a0)}، {rr.hm(a0)} تا {rr.hm(b0) if b0.hour else '۲۴:۰۰'}"
+            return rr.jfull(a0)
+        d0 = B[0][0].date()
+        cols = [{"t": when(i), "d": (B[i][0].date() - d0).days, **({"z": 1} if step == 6 and i and B[i][0].hour == 0 else {})} for i in range(n)]
         # the time axis: with 6-hour columns one label per day, centred under its columns; with days, every few days
         if step == 6:
             groups = []
@@ -328,27 +297,87 @@ def _timeline_html(sy, ps, TL, c):
             xl += (f'<span class="{"a2" if shown % 2 and m == lastm else ""}" style="flex:{kk} {kk} 0">'
                    f'{rr.jdm(t0) if m != lastm else fa(rr.g2j(t0.year, t0.month, t0.day)[2], 0, False)}</span>')
             lastm, shown = m, shown + 1
-        rows += f'<div class="tlr ax"><span></span><div class="tlx">{xl}</div></div>'
-        out += f'<div class="tlv" data-span="{key}"{"" if key == "30" else " hidden"}>{rows}</div>'
-    return f'<h3>مصرف هر پروژه در طول زمان</h3>{out}<h3>تنظیم پروژه‌ها</h3>'
+        spans[key] = {"step": step, "cols": cols, "axis": xl}
+    for e in ps:
+        k = f"{sy}{SEP}{e['pid']}" if e["pid"] else ""
+        cfg = c["projects"].get(k) or {}
+        pr = {"k": k, "alias": f"پروژهٔ {fa(e['num'] or 0)}" if e["pid"] else "پروژهٔ نامعلوم", "name": cfg.get("name") or "",
+              "ex": bool(cfg.get("exclude")), "cex": bool(e["client_excluded"]), "v": {}, "s": {}, "ns": {}}
+        for key, _, n in SPANS:
+            r = TL[key]["rows"].get((sy, e["pid"]))
+            pr["v"][key] = [round(x, 4) for x in r["c"]] if r else [0] * n
+            pr["s"][key] = [len(x) for x in r["s"]] if r else [0] * n
+            pr["ns"][key] = len(set().union(*r["s"])) if r else 0
+        projs.append(pr)
+    data = json.dumps({"sys": sy, "spans": spans, "projects": projs}, ensure_ascii=False).replace("</", "<\\/")
+    return (f'<h3>مصرف پروژه‌ها در طول زمان</h3><div class="tlc"><div class="tlg" aria-label="مصرف پروژه‌های {esc(sy)} در طول زمان"></div>'
+            f'<div class="tlx"></div><div class="tlleg"></div><p class="tlidle hint"></p>'
+            f'<script type="application/json" class="tld">{data}</script></div><h3>تنظیم پروژه‌ها</h3>')
 
 
 TIMELINE_JS = """<div id="tip"></div><script>
 (function(){
+"use strict";
+var FAD="۰۱۲۳۴۵۶۷۸۹";
+function fa(n,d){var s=Number(n).toFixed(d||0);return s.replace(".","٫").replace(/\\d/g,function(c){return FAD[+c]})}
+function pc(x){return (x>=0.095||x===0?fa(x*100,0):fa(x*100,1))+"٪"}
+function esc(t){return String(t).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
 var tip=document.getElementById("tip");
 function show(e,t){tip.textContent=t;tip.style.display="block";var w=tip.offsetWidth;
  tip.style.left=Math.min(Math.max(8,e.clientX-w/2),window.innerWidth-w-8)+"px";tip.style.top=Math.max(8,e.clientY-tip.offsetHeight-14)+"px"}
 function hide(){tip.style.display="none"}
-document.querySelectorAll("[data-tip]").forEach(function(n){var t=n.getAttribute("data-tip");
- n.addEventListener("pointermove",function(e){show(e,t)});n.addEventListener("pointerdown",function(e){show(e,t)});n.addEventListener("pointerleave",hide)});
+function onp(e){var n=e.target.closest?e.target.closest("[data-tip]"):null;if(n)show(e,n.getAttribute("data-tip"));else hide()}
+document.addEventListener("pointermove",onp);document.addEventListener("pointerdown",onp);
 document.addEventListener("scroll",hide,{passive:true});
-function pick(k){document.querySelectorAll(".tlv").forEach(function(v){v.hidden=v.getAttribute("data-span")!==k});
- document.querySelectorAll(".tlbar button").forEach(function(b){b.setAttribute("aria-pressed",b.getAttribute("data-span")===k?"true":"false")});
- try{localStorage.setItem("radar-tl-span",k)}catch(e){}}
+var NAME={},EXC={};
+document.querySelectorAll("input[data-k]").forEach(function(i){NAME[i.getAttribute("data-k")]=i});
+document.querySelectorAll("input[data-kx]").forEach(function(i){EXC[i.getAttribute("data-kx")]=i});
+var SPAN="30";
+function draw(box){
+ var D=JSON.parse(box.querySelector(".tld").textContent),S=D.spans[SPAN],n=S.cols.length,G={},order=[];
+ D.projects.forEach(function(p){
+  var nm=NAME[p.k]?NAME[p.k].value.trim():p.name,lab=nm||p.alias,ex=p.cex||(EXC[p.k]?EXC[p.k].checked:p.ex);
+  var g=G[lab];if(!g){g=G[lab]={lab:lab,ex:true,v:[],s:[],ns:0,all:0,members:[]};for(var i=0;i<n;i++){g.v.push(0);g.s.push(0)}order.push(g)}
+  g.ex=g.ex&&ex;g.members.push(nm?p.alias:"");g.ns+=p.ns[SPAN];
+  for(var i=0;i<n;i++){g.v[i]+=p.v[SPAN][i];g.s[i]+=p.s[SPAN][i]}
+  g.all+=p.v["90"].reduce(function(a,b){return a+b},0)});
+ // colours by the 90 days' usage, so switching the span keeps them; beyond eight, one grey «سایر»
+ order.sort(function(a,b){return (a.ex-b.ex)||(b.all-a.all)});
+ var k=0,other=null,gs=[];
+ order.forEach(function(g){if(g.ex){g.cls="cg";gs.push(g);return}
+  if(k<8){g.cls="c"+(++k);gs.push(g);return}
+  if(!other){other={lab:"سایر",cls:"cx",ex:false,v:g.v.slice(),s:g.s.slice(),ns:g.ns,members:[]};gs.push(other)}
+  else{for(var i=0;i<n;i++){other.v[i]+=g.v[i];other.s[i]+=g.s[i]}other.ns+=g.ns}});
+ var tot=[],mx=0,whole=0;for(var i=0;i<n;i++){var t=0;gs.forEach(function(g){t+=g.v[i]});tot.push(t);whole+=t;if(t>mx)mx=t}
+ var h="";
+ for(var i=0;i<n;i++){var c=S.cols[i],z=c.z?" z":"";
+  if(tot[i]<=0){h+='<span class="tk'+z+'" data-tip="'+esc(c.t+": بی‌کار")+'"></span>';continue}
+  var segs="",parts=[];
+  gs.forEach(function(g){if(g.v[i]>0){segs+='<i class="'+g.cls+'" style="flex:'+(g.v[i]/tot[i]).toFixed(4)+' 1 0"></i>';
+   parts.push([g.v[i],g.lab+(g.ex?" (کنار گذاشته)":"")+" "+pc(g.v[i]/tot[i])+(g.s[i]?"، "+fa(g.s[i])+" نشست":"")])}});
+  parts.sort(function(a,b){return b[0]-a[0]});
+  var t=c.t+": "+parts.map(function(x){return x[1]}).join(" · ");
+  h+='<span class="tk'+z+'" data-tip="'+esc(t)+'"><span class="tb" style="height:'+Math.max(tot[i]/mx*100,1.5).toFixed(1)+'%">'+segs+'</span></span>'}
+ box.querySelector(".tlg").innerHTML=h;
+ box.querySelector(".tlx").innerHTML=S.axis;
+ var lg="",idle=[];
+ gs.forEach(function(g){var sum=g.v.reduce(function(a,b){return a+b},0);
+  if(sum<=0){idle.push(g.lab);return}
+  var days={};for(var i=0;i<n;i++)if(g.v[i]>0)days[S.cols[i].d]=1;
+  var mem=g.members.filter(function(m){return m}),nd=Object.keys(days).length;
+  lg+='<span class="it"><b class="ch '+g.cls+'"></b><span><b>'+esc(g.lab)+'</b>'+(mem.length>1?' <span class="st">('+esc(mem.join("، "))+')</span>':"")
+   +(g.ex?' <span class="st">کنار گذاشته</span>':"")+'<br><span class="st">'+pc(whole?sum/whole:0)+" از مصرف "+esc(D.sys)+" · "+fa(g.ns)+" نشست · "+fa(nd)+" روز کار</span></span></span>"});
+ box.querySelector(".tlleg").innerHTML=lg;
+ box.querySelector(".tlidle").textContent=idle.length?"بی‌کار در این بازه: "+idle.join("، ")+".":""}
+function all(){document.querySelectorAll(".tlc").forEach(draw)}
+function pick(k){SPAN=k;document.querySelectorAll(".tlbar button").forEach(function(b){b.setAttribute("aria-pressed",b.getAttribute("data-span")===k?"true":"false")});
+ try{localStorage.setItem("radar-tl-span",k)}catch(e){}all()}
 document.querySelectorAll(".tlbar button").forEach(function(b){b.addEventListener("click",function(){pick(b.getAttribute("data-span"))})});
-try{var k=localStorage.getItem("radar-tl-span");if(k&&document.querySelector('.tlbar button[data-span="'+k+'"]'))pick(k)}catch(e){}
-document.querySelectorAll("input[data-k]").forEach(function(inp){inp.addEventListener("input",function(){var k=inp.getAttribute("data-k");
- document.querySelectorAll(".tln").forEach(function(l){if(l.getAttribute("data-k")===k)l.textContent=inp.value})})});
+try{var k=localStorage.getItem("radar-tl-span");if(k&&document.querySelector('.tlbar button[data-span="'+k+'"]'))SPAN=k}catch(e){}
+pick(SPAN);
+var tm=null;
+Object.keys(NAME).forEach(function(k){NAME[k].addEventListener("input",function(){clearTimeout(tm);tm=setTimeout(all,250)})});
+Object.keys(EXC).forEach(function(k){EXC[k].addEventListener("change",all)});
 })();
 </script>"""
 
@@ -370,24 +399,31 @@ tr.off td{color:var(--muted)}
 .hint{color:var(--muted);font-size:.82rem}
 td.al,td label{white-space:nowrap}
 h3{font-size:1rem;margin:18px 0 6px}
+:root{--c1:#2a78d6;--c2:#eb6834;--c3:#1baf7a;--c4:#eda100;--c5:#e87ba4;--c6:#008300;--c7:#4a3aa7;--c8:#e34948;--cx:#9aa0a6}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){--c1:#3987e5;--c2:#d95926;--c3:#199e70;--c4:#c98500;--c5:#d55181;--c6:#008300;--c7:#9085e9;--c8:#e66767;--cx:#7d838c}}
+:root[data-theme="dark"]{--c1:#3987e5;--c2:#d95926;--c3:#199e70;--c4:#c98500;--c5:#d55181;--c6:#008300;--c7:#9085e9;--c8:#e66767;--cx:#7d838c}
+.c1{background:var(--c1)}.c2{background:var(--c2)}.c3{background:var(--c3)}.c4{background:var(--c4)}.c5{background:var(--c5)}.c6{background:var(--c6)}.c7{background:var(--c7)}.c8{background:var(--c8)}
+.cx{background:var(--cx)}.cg{background:repeating-linear-gradient(45deg,var(--cx) 0 2px,transparent 2px 5px)}
 .tlbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:6px 0 2px}
 .tlbar span{color:var(--ink2);font-size:.88rem;margin-inline-end:4px}
 .tlbar button{font:inherit;font-size:.85rem;padding:3px 12px;border-radius:7px;border:1px solid var(--border);background:var(--surface);color:var(--ink);cursor:pointer}
 .tlbar button[aria-pressed=true]{background:#1d4f91;color:#fff;border-color:#1d4f91}
-.tlr{display:grid;grid-template-columns:minmax(9em,15em) minmax(0,1fr);gap:4px 12px;align-items:end;padding:10px 0 4px;border-top:1px solid var(--border)}
-.tlr.ax{border-top:0;padding-top:0}.tlr.empty{align-items:center;padding:6px 0}
-.tll{display:flex;flex-direction:column;gap:1px;font-size:.88rem;font-weight:600;min-width:0}
-.tln{font-weight:700}.tln:not(:empty)::before{content:"· ";font-weight:400;color:var(--muted)}
-.tlr .st{font-weight:400;font-size:.76rem;color:var(--muted);line-height:1.5}
-.tlg{display:flex;direction:ltr;align-items:flex-end;gap:2px;height:64px;border-bottom:1px solid var(--border);min-width:0}
-.tlk{flex:1 1 0;min-width:0;height:100%;display:flex;align-items:flex-end}
-.tlk.d0{margin-left:3px}
-.tlk i{display:block;width:100%;background:#2a78d6;border-radius:2px 2px 0 0}
-.tlr.off .tlk i{background:var(--muted)}.tlr.off .tll{color:var(--muted)}
-.tlx{display:flex;direction:ltr;gap:2px;font-size:.72rem;color:var(--muted);min-width:0}
+.tlc{margin:4px 0 8px}
+.tlg{display:flex;direction:ltr;align-items:flex-end;gap:2px;height:300px;border-bottom:1px solid var(--border);min-width:0;margin-top:6px}
+.tk{flex:1 1 0;min-width:0;height:100%;display:flex;align-items:flex-end}
+.tk.z{margin-left:4px}
+.tb{width:100%;display:flex;flex-direction:column-reverse;gap:1px;border-radius:3px 3px 0 0;overflow:hidden}
+.tb i{display:block;min-height:1px}
+.tlg:hover .tb{opacity:.6}.tlg .tk:hover .tb{opacity:1}
+.tlx{display:flex;direction:ltr;gap:2px;font-size:.74rem;color:var(--muted);min-width:0;margin-top:3px}
 .tlx span{min-width:0;text-align:center;white-space:nowrap;overflow:visible;direction:rtl}
-#tip{position:fixed;z-index:9;display:none;background:#14171c;color:#fff;font-size:.8rem;line-height:1.5;padding:5px 9px;border-radius:7px;pointer-events:none;max-width:320px;direction:rtl}
-@media (max-width:560px){.tlr{grid-template-columns:minmax(0,1fr)}.tll{flex-direction:row;flex-wrap:wrap;gap:2px 10px;align-items:baseline}.tlg{gap:1px;height:56px}.tlx span.a2{visibility:hidden}}
+.tlleg{display:flex;flex-wrap:wrap;gap:10px 22px;margin-top:14px;font-size:.88rem;line-height:1.6}
+.tlleg .it{display:inline-flex;align-items:flex-start;gap:7px}
+.tlleg b.ch{width:13px;height:13px;border-radius:3px;display:inline-block;flex:none;margin-top:5px}
+.tlleg .st{color:var(--muted);font-size:.78rem;font-weight:400}
+.tlidle{margin:8px 0 0}
+#tip{position:fixed;z-index:9;display:none;background:#14171c;color:#fff;font-size:.8rem;line-height:1.6;padding:5px 9px;border-radius:7px;pointer-events:none;max-width:340px;direction:rtl}
+@media (max-width:560px){.tlg{gap:1px;height:230px}.tk.z{margin-left:2px}.tlx span.a2{visibility:hidden}}
 </style>"""
 
 
@@ -463,7 +499,7 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
             spark = "".join(f'<i class="{"z" if not v else ""}" style="height:{max(v / mx * 100, 4):.0f}%" title="{esc(rr.jdm(w0 + timedelta(days=7 * k)))}"></i>'
                             for k, v in enumerate(e["weeks"]))
             excl = ('<span class="hint">روی خود سیستم کنار گذاشته شده است</span>' if e["client_excluded"] and not r.get("exclude")
-                    else f'<label><input type="checkbox" name="pex_{j}" value="1"{" checked" if r.get("exclude") else ""}> کنار گذاشته شود</label>')
+                    else f'<label><input type="checkbox" name="pex_{j}" data-kx="{esc(key)}" value="1"{" checked" if r.get("exclude") else ""}> کنار گذاشته شود</label>')
             prow += (f'<tr{" class=off" if r.get("exclude") or e["client_excluded"] else ""}><td class="al"><input type="hidden" name="pkey_{j}" value="{esc(key)}">'
                      f'پروژهٔ {fa(e["num"] or 0)}</td>'
                      f'<td><input type="text" class="nm" name="pname_{j}" data-k="{esc(key)}" value="{esc(r.get("name") or "")}" maxlength="60" placeholder="نام در گزارش"></td>'
@@ -477,10 +513,11 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
                   f'<table><thead><tr><th>پروژه</th><th>نام در گزارش</th><th>منبع مالی</th><th>از روز</th><th>کنار گذاشتن</th><th>نشست‌ها</th>'
                   f'<th>نخستین و آخرین کار</th><th>۱۲ هفتهٔ اخیر</th><th>سهم از مصرف سیستم در ۳۰ روز اخیر</th></tr></thead><tbody>{prow}</tbody></table></section>')
     if psecs:
-        psecs = ('<section><h2>شناختن پروژه‌ها</h2><p class="hint">زیر نام هر سیستم، نمودار «مصرف هر پروژه در طول زمان» آمده است: هر ردیف یک پروژه است، '
-                 'به همان ترتیب جدول زیرش، و هر ستون یک روز یا شش ساعت. بلندی ستون مصرف آن روز را نسبت به پرکارترین روز همان پروژه نشان می‌دهد، '
-                 'پس روزهای کار یک پروژهٔ کوچک هم دیده می‌شود؛ اندازهٔ پروژه در سطر زیر نامش آمده است. با بردن نشانگر روی هر ستون، تاریخ، سهم آن پروژه '
-                 'از مصرف همان سیستم و تعداد نشست‌ها دیده می‌شود. نامی که در جدول می‌نویسید همان لحظه کنار ردیف نمودار هم می‌آید.</p>'
+        psecs = ('<section><h2>شناختن پروژه‌ها</h2><p class="hint">زیر نام هر سیستم، نمودار «مصرف پروژه‌ها در طول زمان» آمده است. هر ستون یک روز یا شش ساعت است '
+                 'و بلندی‌اش مصرف همهٔ آن سیستم در همان روز، نسبت به پرکارترین روز سیستم در این بازه. رنگ‌های هر ستون سهم پروژه‌ها از همان روز است. '
+                 'پروژه‌هایی که در جدول یک نام بگیرند، یک پروژه شمرده می‌شوند و یک رنگ می‌گیرند؛ نامی که می‌نویسید و کادر «کنار گذاشته شود» همان لحظه '
+                 'در نمودار دیده می‌شوند، حتی پیش از ذخیره. پروژهٔ کنارگذاشته هاشور خاکستری دارد. با بردن نشانگر روی هر ستون، تاریخ و سهم و نشست‌های '
+                 'هر پروژه در همان روز دیده می‌شود.</p>'
                  '<div class="tlbar"><span>بازهٔ نمودارها:</span>'
                  + "".join(f'<button type="button" data-span="{k}" aria-pressed="{"true" if k == "30" else "false"}">{SPAN_LABEL[k]}</button>' for k, _, _ in SPANS)
                  + '</div></section>' + psecs)
