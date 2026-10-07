@@ -136,6 +136,7 @@ def central_refresh(force=False):
     if stamp != rs.STATE["stamp"]:
         rs.CACHE.clear()
         rs.STATE["stamp"] = stamp
+        rs.STATE["marks"] += 1
     with PUSH_LOCK:
         seq, mts, snap = PUSH["seq"], PUSH["min_ts"], PUSH["snap"]
         PUSH["min_ts"], PUSH["snap"] = None, False
@@ -143,6 +144,7 @@ def central_refresh(force=False):
     if seq == SEEN["seq"]:
         return
     SEEN["seq"] = seq
+    rs.STATE["marks"] += 1  # a build running now may have missed these pushes: it is stored as dirty
     for k, e in rs.CACHE.items():
         if snap and (k[0] == "claude_week" or e["current"]):
             e["dirty"] = True
@@ -150,12 +152,23 @@ def central_refresh(force=False):
             e["dirty"] = True
 
 
+PROJECTS = {"seq": None, "list": []}
+
+
 def projects_all():
+    """Every project in the central ledger (each system, and `<system> · کنارگذاشته`). A page asks several times, so the
+    list is kept until the next push (2026-10-07: each ask scanned the whole responses table)."""
+    with PUSH_LOCK:
+        seq = PUSH["seq"]
+    if PROJECTS["seq"] == seq:
+        return list(PROJECTS["list"])
     conn = eng.open_ledger(rs.LEDGER[0])
     try:
-        return [r[0] for r in conn.execute("SELECT DISTINCT project FROM responses ORDER BY project")]
+        out = [r[0] for r in conn.execute("SELECT DISTINCT project FROM responses ORDER BY project")]
     finally:
         conn.close()
+    PROJECTS.update(seq=seq, list=out)
+    return list(out)
 
 
 def systems():
@@ -877,6 +890,8 @@ def main(argv=None):
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} central server listening on {a.host}:{a.port}")
     if not a.no_prewarm:
+        rs.load_cache()
+        rs.NO_BG[0] = False
         threading.Thread(target=central_background, name="prewarm", daemon=True).start()
     try:
         srv.serve_forever()

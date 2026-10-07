@@ -18,6 +18,7 @@ import argparse
 import html
 import json
 import os
+import pickle
 import sys
 import threading
 import time
@@ -32,17 +33,21 @@ import jalali  # noqa: E402
 import report_render  # noqa: E402
 import usage_engine as eng  # noqa: E402
 
-LOCK = threading.RLock()  # one ledger read or build at a time: the ledger is one SQLite file and a build takes 1-3 s
+LOCK = threading.RLock()  # the cache and the ledger refresh; builds run outside it (2026-10-07), so a page never waits for another one's build
 LEDGER = [eng.LEDGER]
 TYPES = [("claude_week", "پنجرهٔ هفتگی اشتراک"), ("billing", "پنجرهٔ ماهیانهٔ اشتراک"), ("shamsi_week", "هفتهٔ شمسی"),
          ("shamsi_month", "ماه شمسی"), ("custom", "بازهٔ زمانی دلخواه")]
 
 CACHE = {}           # key -> {"data", "end", "current", "anchor", "built", "used", "dirty"}
 CACHE_MAX = 40       # entries; a month's data dict is a few MB
-STATE = {"refreshed": 0.0, "stamp": None, "live_ms": None, "used": 0.0}
+STATE = {"refreshed": 0.0, "stamp": None, "live_ms": None, "used": 0.0, "marks": 0}  # marks: bumped whenever entries are marked dirty
+NO_BG = [True]        # no background thread (--no-prewarm): nothing would rebuild a stale page, so it is rebuilt before it is served
 ACTIVE_FOR = 30 * 60  # the viewer counts as in use for this long after a request
 MAX_AGE = 5 * 60      # a current period older than this is rebuilt in the background ...
 MAX_AGE_SYNC = 10 * 60  # ... and older than this before it is served
+STALE_MAX = 30 * 60   # a dirty or aged entry built less than this long ago is served at once and rebuilt behind the page
+BUILDING = {}         # key -> Event while that period is being built, so two requests for it share one build
+WAKE = threading.Event()  # tells the background thread to rebuild now (a stale page was just served)
 FONT_URL = "/font/vazirmatn.woff2"  # served pages load the font from here; a saved page embeds it
 
 NAV_CSS = """<style>
@@ -293,6 +298,7 @@ def refresh(force=False):
     if stamp != STATE["stamp"]:
         CACHE.clear()  # a price or setting changed: every period is weighted differently now
         STATE["stamp"] = stamp
+        STATE["marks"] += 1
     if not force and time.time() - STATE["refreshed"] < 60:
         return
     live = eng.read_live_snapshot()
@@ -303,6 +309,8 @@ def refresh(force=False):
         conn.close()
     STATE["refreshed"] = time.time()
     ms = (live or {}).get("fetched_ms")
+    if ms != STATE["live_ms"] or stats.get("min_new_ts"):
+        STATE["marks"] += 1  # a build running now may have read the ledger before this: it is stored as dirty
     if ms != STATE["live_ms"]:
         if STATE["live_ms"] is not None:
             for k, e in CACHE.items():  # a new official number recalibrates the Claude windows and every current period
@@ -317,8 +325,8 @@ def refresh(force=False):
                 e["dirty"] = True
 
 
-def build(key, now):
-    """Build one period from the ledger into the cache. Caller holds LOCK."""
+def compute(key, now):
+    """Build one period from the ledger. No lock is held: the cache keeps serving while it runs."""
     t, off, fj, tj, var = key
     settings = settings_for(var)
     pricer = eng.Pricer(eng.load_prices())
@@ -333,13 +341,40 @@ def build(key, now):
     anchor = None
     if t != "custom":
         anchor = end if off == 0 else get((t, 0, None, None, var), now, touch=False)["end"]
-    e = {"data": data, "end": end, "current": bool(end and end > now), "anchor": anchor, "built": time.time(),
-         "used": time.time(), "dirty": False}
-    CACHE[key] = e
-    if len(CACHE) > CACHE_MAX:
-        for k in sorted(CACHE, key=lambda k: CACHE[k]["used"])[:len(CACHE) - CACHE_MAX]:
-            CACHE.pop(k, None)
-    return e
+    return {"data": data, "end": end, "current": bool(end and end > now), "anchor": anchor, "built": time.time(),
+            "used": time.time(), "dirty": False}
+
+
+def build(key, now):
+    """Build one period into the cache; a second caller for the same period waits for the first build instead of repeating it."""
+    with LOCK:
+        ev = BUILDING.get(key)
+        mine = ev is None
+        if mine:
+            ev = BUILDING[key] = threading.Event()
+    if not mine:
+        ev.wait()
+        with LOCK:
+            e = CACHE.get(key)
+        return e if e is not None and not e["dirty"] else build(key, now)  # the other build failed: try here
+    try:
+        with LOCK:
+            marks = STATE["marks"]
+        e = compute(key, now)
+        with LOCK:
+            e["dirty"] = STATE["marks"] != marks  # new data arrived while it was built: show it, but build it again
+            old = CACHE.get(key)
+            if old is not None:
+                e["used"] = max(e["used"], old["used"])
+            CACHE[key] = e
+            if len(CACHE) > CACHE_MAX:
+                for k in sorted(CACHE, key=lambda k: CACHE[k]["used"])[:len(CACHE) - CACHE_MAX]:
+                    CACHE.pop(k, None)
+        return e
+    finally:
+        with LOCK:
+            BUILDING.pop(key, None)
+        ev.set()
 
 
 def usable(e, now, max_age):
@@ -350,11 +385,29 @@ def usable(e, now, max_age):
     return not (e["current"] and time.time() - e["built"] > max_age)
 
 
+def servable(e, now):
+    """A dirty or aged entry that may still be shown while a fresh one is built: its period still means the same span, a
+    running period has not ended since, and it is less than STALE_MAX old. Its page says when it was made, and the page of
+    a running period reloads itself a few minutes later."""
+    if e is None or (e["anchor"] and now >= e["anchor"]):
+        return False
+    return time.time() - e["built"] < STALE_MAX and not (e["current"] and e["end"] and now >= e["end"])
+
+
 def get(key, now, touch=True):
-    """The cached entry for a period, built first if it is missing or stale. Caller holds LOCK."""
-    e = CACHE.get(key)
-    if not usable(e, now, MAX_AGE_SYNC):
-        e = build(key, now)
+    """The cached entry for a period. A fresh one is returned as it is; a stale but servable one is returned at once and the
+    background thread is woken to rebuild it (2026-10-07: new data from a push or a log line used to make the next visitor
+    wait for a whole build, up to fifteen seconds on the central server); anything else is built first."""
+    with LOCK:
+        e = CACHE.get(key)
+        fresh = usable(e, now, MAX_AGE_SYNC)
+        if fresh or (servable(e, now) and not NO_BG[0]):
+            if touch:
+                e["used"] = time.time()
+            if not fresh:
+                WAKE.set()
+            return e
+    e = build(key, now)
     if touch:
         e["used"] = time.time()
     return e
@@ -377,15 +430,15 @@ def page_data(params, now):
     with LOCK:
         STATE["used"] = time.time()
         refresh()
-        try:
-            e = get(key, now)
-        except ValueError:
-            error = "تاریخ‌ها درست نیستند، پس گزارش پنجرهٔ جاری آمده است. تاریخ را به شکل 1405-07-14 بنویسید؛ بازه حداکثر ۴۰۰ روز است."
-            key = ("claude_week", 0, None, None, key[4])
-            e = get(key, now)
-        data = dict(e["data"])  # the renderer reads it; the few keys set below must not reach the cache
-        if data.get("kind") == "period":
-            data["current_window"] = current_window_line(now, key[4])
+    try:
+        e = get(key, now)
+    except ValueError:
+        error = "تاریخ‌ها درست نیستند، پس گزارش پنجرهٔ جاری آمده است. تاریخ را به شکل 1405-07-14 بنویسید؛ بازه حداکثر ۴۰۰ روز است."
+        key = ("claude_week", 0, None, None, key[4])
+        e = get(key, now)
+    data = dict(e["data"])  # the renderer reads it; the few keys set below must not reach the cache
+    if data.get("kind") == "period":
+        data["current_window"] = current_window_line(now, key[4])
     return data, key, error
 
 
@@ -424,17 +477,56 @@ def background():
             with LOCK:
                 refresh(force=True)
                 keys = prewarm_keys(now) + [k for k, e in CACHE.items() if started - e["used"] < ACTIVE_FOR]
-            done = set()
-            for k in keys:
-                if k in done:
-                    continue
-                done.add(k)
-                with LOCK:  # one period per hold, so a request waits for at most one build
-                    if not usable(CACHE.get(k), now, MAX_AGE if active else MAX_AGE_SYNC):
-                        build(k, now)
+            built = False
+            with LOCK:  # the period viewed last first
+                order = sorted(set(keys), key=lambda k: CACHE[k]["used"] if k in CACHE else 0, reverse=True)
+            for k in order:
+                with LOCK:
+                    stale = not usable(CACHE.get(k), now, MAX_AGE if active else MAX_AGE_SYNC)
+                if stale:
+                    build(k, now)
+                    built = True
+            if built:
+                save_cache()
         except Exception:
             eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} viewer background FAILED\n{traceback.format_exc()}")
-        time.sleep(max(5.0, (60 if active else 600) - (time.time() - started)))
+        WAKE.wait(max(5.0, (60 if active else 600) - (time.time() - started)))
+        WAKE.clear()
+
+
+def cache_file():
+    return os.path.join(os.path.dirname(os.path.abspath(LEDGER[0])), "viewer-cache.pickle")
+
+
+def save_cache():
+    """The cached periods on disk (2026-10-07), so a restart (a new version, a reboot) does not start from an
+    empty cache. Only this process writes and reads the file, beside the ledger."""
+    with LOCK:
+        keep = {k: dict(e) for k, e in CACHE.items()}
+        stamp = STATE["stamp"]
+    tmp = cache_file() + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            pickle.dump({"version": 1, "stamp": stamp, "entries": keep}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, cache_file())
+    except OSError:
+        pass
+
+
+def load_cache():
+    """The periods saved by the last run, all marked dirty: they are shown at once (servable) and rebuilt in the background."""
+    try:
+        with open(cache_file(), "rb") as f:
+            saved = pickle.load(f)
+    except Exception:
+        return 0
+    if saved.get("version") != 1 or saved.get("stamp") != settings_stamp():
+        return 0
+    with LOCK:
+        STATE["stamp"] = saved["stamp"]
+        for k, e in saved["entries"].items():
+            CACHE[k] = dict(e, dirty=True)
+    return len(saved["entries"])
 
 
 def send_font(handler):
@@ -527,6 +619,8 @@ def main(argv=None):
         return 0
     eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} viewer listening on {url}")
     if not a.no_prewarm:
+        load_cache()
+        NO_BG[0] = False
         threading.Thread(target=background, name="prewarm", daemon=True).start()
     if a.open:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
