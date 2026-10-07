@@ -1497,6 +1497,22 @@ table.cst td{white-space:nowrap}table.cst th{white-space:normal;min-width:4.5em}
 .shb.sm .sbar{height:14px}.shb.sm .sbar i:first-child{border-radius:0 3px 3px 0}.shb.sm .sbar i:last-child{border-radius:3px 0 0 3px}.shb.sm .sbar i:only-child{border-radius:3px}
 .shb.sm .slab{font-size:.7rem;margin-top:1px;color:var(--ink2)}
 @media (max-width:560px){.shrow{grid-template-columns:minmax(0,1fr) auto}.shrow .shl{padding-top:0;grid-column:1/-1}.shrow .sht{padding-top:0}table.cst .usdc{display:none}}
+.mtr{display:grid;grid-template-columns:minmax(7em,10em) minmax(0,1fr);gap:2px 12px;align-items:end;padding:10px 0 4px;border-top:1px solid var(--grid)}
+.mtl{display:flex;flex-direction:column;gap:2px;font-size:.86rem;font-weight:600;padding-bottom:2px;min-width:0}
+.mtl span.nm{display:flex;align-items:center;min-width:0}.mtl bdi{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mtl .mtt{font-weight:400;font-size:.76rem;color:var(--muted);font-variant-numeric:tabular-nums}
+.mtg{display:flex;direction:ltr;align-items:flex-end;gap:2px;height:92px;border-bottom:1px solid var(--grid);min-width:0}
+.mtk{flex:1 1 0;min-width:0;height:100%;display:flex;align-items:flex-end;border-radius:3px 3px 0 0}
+.mtk:hover{background:var(--grid)}.mtk.d0{margin-left:4px}
+.mtk.fut{background:repeating-linear-gradient(45deg,var(--grid) 0 1px,transparent 1px 6px);opacity:.55}
+.mtb{width:100%;display:flex;flex-direction:column-reverse;gap:1px;border-radius:3px 3px 0 0;overflow:hidden}
+.mtb i{display:block;width:100%;min-height:0}
+.mtn{grid-column:2;font-size:.8rem;color:var(--ink2);line-height:1.6}
+.mtx{display:flex;direction:ltr;gap:2px;grid-column:2;min-width:0}
+.mtx span{flex:1 1 0;padding-top:2px;min-width:0;text-align:center;font-size:.66rem;color:var(--muted);white-space:nowrap;overflow:visible;font-variant-numeric:tabular-nums}
+.mtx span.alt{visibility:hidden}
+@media (max-width:560px){.mtr{grid-template-columns:minmax(0,1fr)}.mtl{flex-direction:row;flex-wrap:wrap;gap:2px 10px;align-items:baseline}.mtn,.mtx{grid-column:1}
+ .mtg{height:76px}.mtx span.alt2{visibility:hidden}}
 </style>"""
 
 FAMILY = {"fable": ("m1", "Fable"), "sonnet": ("m2", "Sonnet"), "opus": ("m3", "Opus"), "haiku": ("mo", "سایر"), "other": ("mo", "سایر")}
@@ -1540,6 +1556,7 @@ def compare_html(D, pc, pct, ctx):
     out.append(_cum_html(D, C, pc, pctc, F, a, upto, pend))
     out.append(_style_html(D, C, pc, pctc, F))
     out.append(_phours_html(D, C, pc, pctc, F, ctx["TZ"]))
+    out.append(_mtime_html(D, C, pc, pctc, F))
     return "".join(out)
 
 
@@ -1939,6 +1956,117 @@ def _phours_html(D, C, pc, pctc, F, TZ):
     lede = (f"هر ردیف یک پروژه است و هر خانه یک ساعت از شبانه‌روز ({TZ}). هر ردیف جدا سنجیده می‌شود: تیره‌ترین خانه پرمصرف‌ترین ساعت همان پروژه است. "
             "پس این نمودار الگوی ساعت‌های کار هر پروژه را نشان می‌دهد، نه اندازهٔ مصرف آن را.")
     return f'<section id="phours"><h2>ساعت‌های کار هر پروژه</h2><p class="lede">{esc(lede)}</p><div class="phm">{cells}</div>{leg}</section>'
+
+
+def _mtime_html(D, C, pc, pctc, F, limit=6):
+    """«مدل‌های هر پروژه در طول زمان» (2026-10-07, in the models tab): for each project a row of columns, one per 6 hours,
+    day or 7 days (`model_time` picks by the span's length). A column's height is that stretch's usage against the
+    project's busiest column, so a quiet stretch looks quiet; its colours are the models' shares of it. Under each row, the
+    largest change of a model's share between the first and the second half of the columns so far."""
+    MT = C.get("model_time") or {}
+    rows_d = [r for r in MT.get("projects") or [] if r.get("models")]
+    if not rows_d or not MT.get("buckets"):
+        return ""
+    B = [(T(b["start"]), T(b["end"]), b["future"]) for b in MT["buckets"]]
+    n, step = len(B), MT.get("step_hours", 24)
+    unit = {6: "چند ساعت", 24: "روز", 168: "هفت روز"}[step]
+    mlist = D.get("models") or []
+    old = {m["model"]: bool(m.get("superseded_by")) for m in mlist}
+    order = {m["model"]: i for i, m in enumerate(mlist)}  # one stacking order for every column: the period's largest model at the bottom
+
+    def hm(t):
+        return f"{t.hour:02d}:{t.minute:02d}".translate(FA)
+
+    def when(i):
+        a, b, _ = B[i]
+        if step == 6:
+            return f"{jfull(a)}، {hm(a)} تا {hm(b) if b.hour or b.minute else '۲۴:۰۰'}"
+        return f"{jdm(a)} تا {jdm(b - dt.timedelta(minutes=1))}" if step == 168 else jfull(a)
+
+    # the time axis: day numbers, with the month on the first label and wherever the month changes; with 6-hour columns one
+    # label per day, centred under that day's columns
+    if step == 6:
+        groups = []
+        for i in range(n):
+            if groups and B[i][0].date() == B[groups[-1][0]][0].date():
+                groups[-1][1] += 1
+            else:
+                groups.append([i, 1])
+    else:
+        every = 1 if n <= 16 else 2 if n <= 32 else max(2, math.ceil(n / 14))
+        groups = [[i, 1] for i in range(n)]
+    xl, shown, lastm = [], 0, None
+    for i, k in groups:
+        t0 = B[i][0]
+        if (step != 6 and i % every) or (step == 6 and i == 0 and k < 2 and len(groups) > 1):  # a day cut to one column: no room for its name
+            xl.append(f'<span class="alt" style="flex:{k} {k} 0"></span>')
+            continue
+        y, m, d = g2j(t0.year, t0.month, t0.day)
+        txt = jdm(t0) if (m != lastm or step == 168) else fa(d, 0, False)
+        lastm = m
+        xl.append(f'<span class="{"alt2" if shown % 2 and len(groups) > 12 else ""}" style="flex:{k} {k} 0">{txt}</span>')
+        shown += 1
+    used = set()
+    body = ""
+    for r in rows_d[:limit]:
+        nm = r["name"]
+        mods = sorted(r["models"].items(), key=lambda kv: order.get(kv[0], 99))
+        tot_usd = [sum(v[i] for _, v in mods) for i in range(n)]
+        tot = r["pct"] if pctc and r.get("pct") else tot_usd
+        mx = max(tot) or 1
+        cols = ""
+        for i in range(n):
+            d0 = " d0" if step == 6 and i and B[i][0].hour == 0 and B[i][0].minute == 0 else ""  # a wider gap between days
+            if B[i][2]:
+                cols += f'<span class="mtk fut{d0}" data-tip="{esc(nm + " · " + when(i) + ": هنوز نیامده")}"></span>'
+                continue
+            if tot_usd[i] <= 0:
+                cols += f'<span class="mtk{d0}" data-tip="{esc(nm + " · " + when(i) + ": بی‌مصرف")}"></span>'
+                continue
+            segs, parts = "", []
+            for m, v in mods:
+                if v[i] <= 0:
+                    continue
+                used.add(m)
+                sh = v[i] / tot_usd[i]
+                parts.append((sh, m))
+                segs += (f'<i class="{mcls(m, old.get(m))}" style="flex:{sh:.4f} 1 0" '
+                         f'data-tip="{esc(f"{nm} · {when(i)} · {m}: {share(sh)} ({usd(v[i])})")}"></i>')
+            top = "، ".join(f"{m} {share(sh)}" for sh, m in sorted(parts, reverse=True)[:3])
+            h = max(tot[i] / mx * 100, 3)
+            cols += (f'<span class="mtk{d0}" data-tip="{esc(f"{nm} · {when(i)}: {F(tot[i])}؛ {top}")}">'
+                     f'<span class="mtb" style="height:{h:.1f}%">{segs}</span></span>')
+        # the largest change of a model's share between the first and the second half of the columns so far
+        past = [i for i in range(n) if not B[i][2]]
+        note = ""
+        if len(past) >= 4:
+            h1, h2 = past[:len(past) // 2], past[len(past) // 2:]
+            s1, s2 = sum(tot_usd[i] for i in h1), sum(tot_usd[i] for i in h2)
+            if s1 > 0 and s2 > 0:
+                best = None
+                for m, v in mods:
+                    a1, a2 = sum(v[i] for i in h1) / s1, sum(v[i] for i in h2) / s2
+                    if best is None or abs(a2 - a1) > abs(best[2] - best[1]):
+                        best = (m, a1, a2)
+                m, a1, a2 = best
+                span = "روزهای گذشتهٔ این بازه" if any(b[2] for b in B) else "این بازه"
+                if abs(a2 - a1) >= 0.1:
+                    note = (f'<div class="mtn">سهم <bdi class="lat">{esc(m)}</bdi> در نیمهٔ نخست {span} {share(a1)} بود و در نیمهٔ دوم '
+                            f'{"به " + share(a2) + " رسید" if a2 > a1 else "به " + share(a2) + " کاهش یافت"}.</div>')
+                else:
+                    note = f'<div class="mtn">سهم مدل‌ها در نیمهٔ نخست و دوم {span} کمابیش یکسان مانده است.</div>'
+        c = _slot(nm, pc, D)
+        body += (f'<div class="mtr"><div class="mtl"><span class="nm"><span class="dot {c}"></span><bdi class="lat">{esc(nm)}</bdi></span>'
+                 f'<span class="mtt">کل {F(sum(tot))}</span><span class="mtt">بلندترین ستون {F(mx)}</span></div><div class="mtg">{cols}</div>{note}</div>')
+    body += f'<div class="mtr" style="border-top:0;padding-top:0"><span></span><div class="mtx">{"".join(xl)}</div></div>'
+    lg = legend_html([(mcls(m["model"], old.get(m["model"])), f'<bdi class="lat">{esc(m["model"])}</bdi>') for m in mlist if m["model"] in used])
+    more = len(rows_d) - limit
+    each = {6: "شش ساعت", 24: "یک روز", 168: "هفت روز"}[step]
+    lede = (f"هر ردیف یک پروژه است و هر ستون {each} از این بازه؛ رنگ‌های هر ستون سهم هر مدل از مصرف همان {unit} است. "
+            "بلندی ستون مصرف آن را نسبت به پرمصرف‌ترین ستون همان پروژه نشان می‌دهد، پس هر ردیف مقیاس خودش را دارد و ستون کم‌مصرف کوتاه‌تر است. "
+            "رنگ هر مدل از خانوادهٔ آن می‌آید و نسخهٔ قدیمی‌تر هاشورخورده است."
+            + (f" {fa(more)} پروژهٔ کم‌مصرف‌تر نیامده است." if more > 0 else ""))
+    return f'<section id="mtime"><h2>مدل‌های هر پروژه در طول زمان</h2><p class="lede">{esc(lede)}</p>{lg}{body}</section>'
 
 
 def render_monthly_html(D):
@@ -2561,7 +2689,7 @@ def render_efficiency_html(D):
 TABS = [
     ("summary", "خلاصه", ["verdict", "callout", "sshare", "status", "pbox", "limits", "cost"]),
     ("projects", "پروژه‌ها", ["pshare", "pcum", "projects", "pcompare", "ptrend", "pstyle", "phours"]),
-    ("models", "مدل‌ها", ["models", "projmodels"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
+    ("models", "مدل‌ها", ["models", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
     ("sessions", "نشست‌ها و زیرعامل‌ها", ["sessions", "agents"]),
     ("context", "زمینه و حافظهٔ نهان", ["tokens", "context", "cache"]),

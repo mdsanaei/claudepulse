@@ -915,7 +915,45 @@ def compare_data(cur, a, b, now, names, wfun, prev=None, pa=None, pend=None, pwf
             x[1] += r["cost"] * pwfun(r) if phave else 0.0
         same = {"until": cut.strftime(FMT), "projects": {k: {"usd": round(v[0], 2), "pct": round(v[1], 3) if phave else None} for k, v in acc.items()}}
     return {"start": a.strftime(FMT), "end": upto.strftime(FMT), "step_hours": step, "n": n, "has_pct": have,
-            "series": series, "hours": hours, "style": style, "same_point": same}
+            "series": series, "hours": hours, "style": style, "same_point": same,
+            "model_time": model_time(per, a, b, upto, names, wfun if have else None)}
+
+
+def model_time(per, a, b, upto, names, wfun):
+    """Each project's usage by model through the span (2026-10-07, the chart «مدل‌های هر پروژه در طول زمان»): one bucket per
+    6 hours of the clock when the span is at most 8 days (a Claude window), per calendar day up to 62 days, per 7 days from
+    the first day beyond that, as the day columns are. A 6-hour bucket cut to less than half by the span's edge joins its
+    neighbour. Buckets after `upto` are marked `future`. Values are API-equivalent dollars per model, plus each bucket's total
+    in % of the weekly limit when every record has a rate."""
+    d0 = a.replace(hour=0, minute=0, second=0, microsecond=0)
+    span = b - a
+    step = 6 if span <= timedelta(days=8) else 24 if span <= timedelta(days=62) else 168
+    starts, t = [], d0
+    while t < b:
+        if t + timedelta(hours=step) > a:
+            starts.append(max(t, a))
+        t += timedelta(hours=step)
+    if step == 6:
+        half = timedelta(hours=3)
+        if len(starts) > 2 and starts[1] - starts[0] < half:
+            del starts[1]
+        if len(starts) > 2 and b - starts[-1] < half:
+            del starts[-1]
+    buckets = [{"start": s.strftime(FMT), "end": (starts[i + 1] if i + 1 < len(starts) else b).strftime(FMT), "future": s >= upto}
+               for i, s in enumerate(starts)]
+    out = []
+    for p, rs in sorted(per.items(), key=lambda kv: -sum(r["cost"] for r in kv[1])):
+        mods = collections.defaultdict(lambda: [0.0] * len(starts))
+        pct = [0.0] * len(starts)
+        for r in rs:
+            i = max(0, bisect.bisect_right(starts, r["ts"]) - 1)
+            mods[r["model"]][i] += r["cost"]
+            if wfun:
+                pct[i] += r["cost"] * wfun(r)
+        out.append({"name": names.get(p, short(p)),
+                    "models": {m: [round(x, 3) for x in v] for m, v in sorted(mods.items(), key=lambda kv: -sum(kv[1])) if sum(v) > 0},
+                    "pct": [round(x, 3) for x in pct] if wfun else None})
+    return {"step_hours": step, "buckets": buckets, "projects": out}
 
 
 def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, names, count=8):
