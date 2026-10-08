@@ -268,7 +268,7 @@ def central_settings_for(var):
     if hide:
         s["hide_projects"] = hide
     c = cf.load()
-    if cf.active(c):
+    if cf.shown(c):
         with PUSH_LOCK:
             seq = PUSH["seq"]
         R = cf.resolver(lambda: eng.open_ledger(rs.LEDGER[0]), rs.accounts()["default"], seq)
@@ -520,7 +520,7 @@ def store_projects(system, rows, nbytes=0, client=None):
         if moved:
             PUSH["snap"] = True
             PUSH["min_ts"] = "2000-01-01T00:00:00.000Z"
-        elif first and cf.active(c) and (PUSH["min_ts"] is None or first < PUSH["min_ts"]):
+        elif first and cf.shown(c) and (PUSH["min_ts"] is None or first < PUSH["min_ts"]):
             PUSH["min_ts"] = first  # those responses may now belong to another source
     return n
 
@@ -1003,16 +1003,46 @@ def safe_next(n):
 PAGES = ("/", "/index.html", "/download", "/status", "/systems", "/funds", "/access")
 
 
+SYSPOP_CSS = """<style>
+.sysw{position:relative;display:inline-flex}
+.syspop{position:absolute;top:100%;inset-inline-start:0;padding-top:8px;z-index:1000;display:none;min-width:250px}
+.sysw:hover .syspop,.sysw:focus-within .syspop{display:block}
+.syspop .card{--sp-bg:#ffffff;--sp-ink:#14171c;--sp-mut:#646b77;--sp-line:#e6e8ec;background:var(--sp-bg);color:var(--sp-ink);border-radius:12px;
+ box-shadow:0 10px 30px rgba(10,20,40,.28),0 0 0 1px rgba(10,20,40,.06);padding:10px 12px 8px;font-size:.88rem;line-height:1.7;position:relative}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .syspop .card{--sp-bg:#1f232a;--sp-ink:#eceef2;--sp-mut:#9aa1ac;--sp-line:#30353e}}
+:root[data-theme="dark"] .syspop .card{--sp-bg:#1f232a;--sp-ink:#eceef2;--sp-mut:#9aa1ac;--sp-line:#30353e}
+.syspop .card::before{content:"";position:absolute;top:-6px;inset-inline-start:22px;width:12px;height:12px;background:var(--sp-bg);transform:rotate(45deg);
+ box-shadow:-1px -1px 0 rgba(10,20,40,.06)}
+.syspop .hd{font-weight:700;color:var(--sp-mut);font-size:.8rem;margin-bottom:4px}
+.syspop .r{display:flex;align-items:center;gap:8px;padding:4px 0;border-top:1px solid var(--sp-line);white-space:nowrap}
+.syspop .r:first-of-type{border-top:0}
+.syspop .d{width:9px;height:9px;border-radius:50%;flex:none}
+.syspop .d.ok{background:#2fae5f}.syspop .d.warn{background:#e0a31c}.syspop .d.crit{background:#d6453a}.syspop .d.neutral{background:#9aa1ac}
+.syspop .n{font-weight:700;direction:ltr;unicode-bidi:isolate}
+.syspop .t{margin-inline-start:auto;color:var(--sp-mut);padding-inline-start:14px}
+.syspop .ft{color:var(--sp-mut);font-size:.76rem;margin-top:4px;border-top:1px solid var(--sp-line);padding-top:5px}
+</style>"""
+
+
 def systems_link():
-    """The picker's link to /systems, with how many of the systems are active."""
+    """The picker's link to /systems, with how many of the systems are active; hovering it (or focusing it) opens a small card
+    under it with each system's state and how long ago it last sent (2026-10-08)."""
     try:
         S = [e for e in systems_status()["systems"] if e["registered"]]
     except Exception:
         return ""
     ok = sum(e["state"] == "ok" for e in S)
     dot = "#5fd38a" if ok == len(S) else "#f3c05a"
-    return (f'<a class="tog sys" href="/systems" title="هر سیستم کی آخرین بار داده فرستاد">'
-            f'<span style="color:{dot}" aria-hidden="true">●</span> وضعیت سیستم‌ها ({rr.fa(ok)} از {rr.fa(len(S))} فعال)</a>')
+    rows = ""
+    for e in S:
+        _, label, cls = SYS_STATE[e["state"]]
+        when = ago(e["push_min"]) if e["push_min"] is not None else label
+        rows += (f'<div class="r" title="{html.escape(label)}"><span class="d {cls}" aria-hidden="true"></span>'
+                 f'<span class="n">{html.escape(e["name"])}</span><span class="t">{when}</span></div>')
+    pop = (f'<div class="syspop" role="tooltip" id="syspop"><div class="card"><div class="hd">آخرین ارسال هر سیستم</div>{rows}'
+           f'<div class="ft">هر سیستم هر ۵ دقیقه می‌فرستد؛ برای جزئیات کلیک کنید.</div></div></div>') if S else ""
+    return (f'{SYSPOP_CSS}<span class="sysw"><a class="tog sys" href="/systems" aria-describedby="syspop">'
+            f'<span style="color:{dot}" aria-hidden="true">●</span> وضعیت سیستم‌ها ({rr.fa(ok)} از {rr.fa(len(S))} فعال)</a>{pop}</span>')
 
 
 # ---------------------------------------------------------------- HTTP

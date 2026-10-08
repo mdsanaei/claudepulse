@@ -70,6 +70,12 @@ def active(c):
     return bool(c["funds"])
 
 
+def shown(c):
+    """Whether the report gets the tab «منابع مالی»: once a source is defined, or a project named (2026-10-08: with names but
+    no source the names were shown nowhere; the tab then holds one source, the default, and its projects by name)."""
+    return active(c) or any(v.get("name") for v in c["projects"].values())
+
+
 def names(c):
     """{id: name} in the order the report shows them: the owner's sources, then the default one."""
     return {**{f["id"]: f["name"] for f in c["funds"]}, DEFAULT: c["default_name"]}
@@ -528,7 +534,8 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
     intro = ('<p class="fp-intro">مصرف هر پاسخ با این ترتیب به یک منبع نسبت داده می‌شود: اول منبع پروژه، بعد قاعدهٔ سیستم، بعد قاعدهٔ حساب، و اگر هیچ‌کدام نبود، منبع پیش‌فرض. '
              'پروژه‌ها با نام مستعار آمده‌اند، چون نام پوشه‌ها هرگز از سیستم‌ها بیرون نمی‌آید؛ از روی زمان کار و مقدار مصرف شناخته می‌شوند، و هر نامی که بنویسید '
              'فقط روی همین سرور می‌ماند. پروژه‌ای که روی دو سیستم دنبال می‌شود، اگر روی هر دو یک نام بگیرد، در گزارش یک‌جا شمرده می‌شود. '
-             'قاعده‌ها هنگام ساختن گزارش اعمال می‌شوند، پس مصرف گذشته را هم از روزی که می‌نویسید جابه‌جا می‌کنند.</p>')
+             'قاعده‌ها هنگام ساختن گزارش اعمال می‌شوند، پس مصرف گذشته را هم از روزی که می‌نویسید جابه‌جا می‌کنند. '
+             'نام پروژه‌ها و سهم هر منبع در زبانهٔ «منابع مالی» گزارش دیده می‌شود، که فقط شما آن را می‌بینید.</p>')
     form = (f'<form method="post" action="/funds">{funds_sec}{rules_sec}{psecs}'
             '<div class="fp-save"><button type="submit">ذخیره</button><span>همهٔ تغییرهای این صفحه با هم ذخیره می‌شوند.</span></div></form>')
     ln = now
