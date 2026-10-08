@@ -8,6 +8,7 @@ at the top of the report, each with an English prompt that an agent can act on.
 """
 import collections
 import os
+import re
 import statistics
 from datetime import datetime, timezone
 
@@ -359,8 +360,9 @@ def analyze(conn, cur, names, titles, pricer, settings, a, b, wfun, old_models=N
 
 # ---------------------------------------------------------------- problems
 def ignored(S, project, kind):
+    old = re.sub(r"[^\x00-\x7f]", "-", project)  # the name before Persian folder names were put back (usage_engine.dashed)
     for x in S.get("ignore") or []:
-        if str(x) in (project, f"{project}/{kind}"):
+        if str(x) in (project, f"{project}/{kind}", old, f"{old}/{kind}"):
             return True
     return False
 

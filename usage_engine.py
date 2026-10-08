@@ -16,6 +16,7 @@ import re
 import sqlite3
 import subprocess
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -118,6 +119,30 @@ def local_s(ts):
 @functools.lru_cache(maxsize=512)
 def short(slug):
     return re.sub(r"^[a-zA-Z]--(AI-)?(WebProjects-|OtherProjects-)?(\d{6}-)?", "", slug)
+
+
+def cwd_slug(cwd):
+    """Claude Code's slug of a folder: every UTF-16 unit but a-z, A-Z, 0-9 becomes «-»."""
+    return "".join(c if c.isascii() and c.isalnum() else "--" if ord(c) > 0xFFFF else "-" for c in cwd)
+
+
+def path_slug(slug, cwd):
+    """The slug with the letters Claude Code turned into dashes put back (a Persian folder name, 2026-10-08), so «Notes/پروژه»,
+    whose slug is «Notes------», is named «Notes-پروژه». Taken from the folder the slug was made from (project_paths.cwd),
+    only when that folder gives exactly this slug; the slug's own ASCII is kept, so a name with no such letters is unchanged."""
+    if not cwd or cwd.isascii() or cwd_slug(cwd).lower() != slug.lower():
+        return slug  # nothing to put back, or not this slug's folder (a long path Claude Code shortened)
+    out, i = [], 0
+    for c in cwd:
+        n = 2 if ord(c) > 0xFFFF else 1
+        out.append(c if n == 1 and not c.isascii() and (c == "\u200c" or unicodedata.category(c)[0] in "LMN") else slug[i:i + n])
+        i += n
+    return "".join(out)
+
+
+def dashed(name):
+    """A name as it was before path_slug: every non-ASCII character a dash. Settings written with the old name still match."""
+    return re.sub(r"[^\x00-\x7f]", "-", name)
 
 
 def load_json(path, default):
@@ -546,7 +571,8 @@ def ingest(conn, stats):
         stats["account_lines_backfilled"] = backfill_accounts(conn)
     new_orgs = set()
     known = {r[0]: r for r in conn.execute("SELECT path,size,mtime,offset FROM files")}
-    have_path = {p for (p,) in conn.execute("SELECT project FROM project_paths")}
+    # a slug's folder; one that does not give the slug (a session started elsewhere) is looked for again in new files
+    have_path = {p for p, cwd in conn.execute("SELECT project, cwd FROM project_paths") if cwd and cwd_slug(cwd).lower() == p.lower()}
     files = scan_files()
     stats["files_scanned"] = len(files)
     stats["files_read"] = 0
@@ -607,8 +633,11 @@ def ingest(conn, stats):
             if conn.total_changes != c0:
                 new_orgs.update(x[0] for x in ext["orgs"])
         if ext["cwd"]:
-            conn.execute("INSERT OR REPLACE INTO project_paths VALUES (?,?)", (slug, ext["cwd"]))
-            have_path.add(slug)
+            fits = cwd_slug(ext["cwd"]).lower() == slug.lower()
+            if fits or not conn.execute("SELECT 1 FROM project_paths WHERE project=?", (slug,)).fetchone():
+                conn.execute("INSERT OR REPLACE INTO project_paths VALUES (?,?)", (slug, ext["cwd"]))
+            if fits:
+                have_path.add(slug)
         if sub:
             read_agent_meta(conn, e.path, rel, slug, sess)
         for kind, title in titles:
@@ -1165,9 +1194,10 @@ def resets_public(resets):
 # ---------------------------------------------------------------- report building
 def project_names(conn):
     slugs = sorted(r[0] for r in conn.execute("SELECT DISTINCT project FROM responses"))
+    paths = dict(conn.execute("SELECT project, cwd FROM project_paths"))
     names, used = {}, set()
     for s in slugs:
-        n = short(s) or s
+        n = short(path_slug(s, paths.get(s))) or s
         base, i = n, 2
         while n.lower() in used:
             n = f"{base}-{i}"
@@ -1916,7 +1946,7 @@ def token_breakdown(cur, names, upp):
 def ignored_old(settings, project, model):
     for x in settings.get("old_model_ignore") or []:
         s = str(x)
-        if s == project or s == f"{project}/{model}":
+        if s in (project, f"{project}/{model}", dashed(project), f"{dashed(project)}/{model}"):
             return True
     return False
 

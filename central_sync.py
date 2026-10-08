@@ -115,8 +115,8 @@ def excluded(conn, cfg):
     want = [str(x) for x in (cfg.get("exclude") or [])]
     low = {x.lower() for x in want}
     names = eng.project_names(conn)
-    slugs = {sl for sl, n in names.items() if n.lower() in low or sl.lower() in low}
-    found = {names[sl].lower() for sl in slugs} | {sl.lower() for sl in slugs}
+    slugs = {sl for sl, n in names.items() if n.lower() in low or eng.dashed(n).lower() in low or sl.lower() in low}
+    found = {names[sl].lower() for sl in slugs} | {eng.dashed(names[sl]).lower() for sl in slugs} | {sl.lower() for sl in slugs}
     return slugs, [x for x in want if x.lower() not in found]
 
 
