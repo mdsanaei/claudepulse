@@ -125,14 +125,14 @@ def store_session_projects(conn, system, rows):
 # ---------------------------------------------------------------- the panel
 def projects_overview(conn, now):
     """Every project of every system, for the panel: sessions, first and last use, its share of its system's usage in the last
-    30 days and over all time, and the last 12 weeks (API-equivalent dollars, which is what tells projects apart)."""
+    30 days and over all time (API-equivalent dollars, which is what tells projects apart). The last seven days come from
+    the timeline (`_days_spark`)."""
     ensure_schema(conn)
     pricer = eng.Pricer(eng.load_prices())
     pricer.learn(conn)
     smap = {(sy, s): p for sy, s, p in conn.execute("SELECT system, session, pid FROM session_projects")}
     alias = {(sy, p): n for sy, p, n in conn.execute("SELECT system, pid, num FROM project_alias")}
     lo30 = now - timedelta(days=30)
-    w0 = now - timedelta(days=7 * 12)
     out, sys_tot = {}, {}
     q = ("SELECT project, session, model, speed, substr(ts,1,10), SUM(input), SUM(output), SUM(cache_write_5m), SUM(cache_write_1h), "
          "SUM(cache_read), COUNT(*), MIN(ts), MAX(ts) FROM responses GROUP BY project, session, model, speed, substr(ts,1,10)")
@@ -143,8 +143,8 @@ def projects_overview(conn, now):
         c, _ = pricer.cost(model, i, o, w5, w1, rd, speed)
         dd = datetime.strptime(d, "%Y-%m-%d")
         e = out.setdefault(key, {"system": sy, "pid": pid, "num": alias.get(key), "sessions": set(), "responses": 0, "first": a, "last": b,
-                                 "cost": 0.0, "cost30": 0.0, "weeks": [0.0] * 12, "client_excluded": False})
-        t = sys_tot.setdefault(sy, [0.0, 0.0, [0.0] * 12])
+                                 "cost": 0.0, "cost30": 0.0, "client_excluded": False})
+        t = sys_tot.setdefault(sy, [0.0, 0.0])
         e["sessions"].add(sess)
         e["responses"] += n
         e["first"], e["last"] = min(e["first"], a), max(e["last"], b)
@@ -153,10 +153,6 @@ def projects_overview(conn, now):
         if dd >= lo30 - timedelta(days=1):
             e["cost30"] += c
             t[1] += c
-        if dd >= w0:
-            k = min(11, int((dd - w0).days // 7))
-            e["weeks"][k] += c
-            t[2][k] += c
         if proj.endswith(MARK[0]):
             e["client_excluded"] = True
     for e in out.values():
@@ -164,7 +160,7 @@ def projects_overview(conn, now):
         tot = sys_tot[e["system"]]
         e["share_all"] = e["cost"] / tot[0] if tot[0] else 0
         e["share30"] = e["cost30"] / tot[1] if tot[1] else 0
-    return out, w0
+    return out
 
 
 SPANS = (("7", 6, 28), ("30", 24, 30), ("90", 24, 90))  # (key, hours per column, columns)
@@ -279,7 +275,11 @@ function fa(n,d){var s=Number(n).toFixed(d||0);return s.replace(".","٫").replac
 function pc(x){return (x>=0.095||x===0?fa(x*100,0):fa(x*100,1))+"٪"}
 function esc(t){return String(t).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
 var tip=document.getElementById("tip");
-function show(e,t){tip.textContent=t;tip.style.display="block";var w=tip.offsetWidth;
+function show(e,t){tip.textContent="";
+ t.split("\\n").forEach(function(l,j){var d=document.createElement("div"),p=l.split("\\t");d.className=j?"tl":"tl th";
+  if(p.length>1){var b=document.createElement("b");b.className="ch "+p[0];d.appendChild(b);l=p[1]}
+  d.appendChild(document.createTextNode(l));tip.appendChild(d)});
+ tip.style.display="block";var w=tip.offsetWidth;
  tip.style.left=Math.min(Math.max(8,e.clientX-w/2),window.innerWidth-w-8)+"px";tip.style.top=Math.max(8,e.clientY-tip.offsetHeight-14)+"px"}
 function hide(){tip.style.display="none"}
 function onp(e){var n=e.target.closest?e.target.closest("[data-tip]"):null;if(n)show(e,n.getAttribute("data-tip"));else hide()}
@@ -294,7 +294,7 @@ function draw(box){
  D.projects.forEach(function(p){
   var nm=NAME[p.k]?NAME[p.k].value.trim():p.name,lab=nm||p.alias,ex=p.cex||(EXC[p.k]?EXC[p.k].checked:p.ex);
   var g=G[lab];if(!g){g=G[lab]={lab:lab,ex:true,v:[],s:[],ns:0,all:0,members:[]};for(var i=0;i<n;i++){g.v.push(0);g.s.push(0)}order.push(g)}
-  g.ex=g.ex&&ex;g.members.push(nm?p.alias:"");g.ns+=p.ns[SPAN];
+  g.ex=g.ex&&ex;g.members.push(nm?p.alias:"");g.keys=(g.keys||[]).concat(p.k);g.ns+=p.ns[SPAN];
   for(var i=0;i<n;i++){g.v[i]+=p.v[SPAN][i];g.s[i]+=p.s[SPAN][i]}
   g.all+=p.v["90"].reduce(function(a,b){return a+b},0)});
  // colours by the 90 days' usage, so switching the span keeps them; beyond eight, one grey «سایر»
@@ -302,17 +302,20 @@ function draw(box){
  var k=0,other=null,gs=[];
  order.forEach(function(g){if(g.ex){g.cls="cg";gs.push(g);return}
   if(k<8){g.cls="c"+(++k);gs.push(g);return}
+  g.cls="cx";
   if(!other){other={lab:"سایر",cls:"cx",ex:false,v:g.v.slice(),s:g.s.slice(),ns:g.ns,members:[]};gs.push(other)}
   else{for(var i=0;i<n;i++){other.v[i]+=g.v[i];other.s[i]+=g.s[i]}other.ns+=g.ns}});
+ // the dot before each row of the table below wears its project's colour
+ order.forEach(function(g){(g.keys||[]).forEach(function(k){var d=k&&document.querySelector('b.ch[data-kc="'+k.replace(/"/g,'\\"')+'"]');if(d)d.className="ch "+g.cls})});
  var tot=[],mx=0,whole=0;for(var i=0;i<n;i++){var t=0;gs.forEach(function(g){t+=g.v[i]});tot.push(t);whole+=t;if(t>mx)mx=t}
  var h="";
  for(var i=0;i<n;i++){var c=S.cols[i],z=c.z?" z":"";
   if(tot[i]<=0){h+='<span class="tk'+z+'" data-tip="'+esc(c.t+": بی‌کار")+'"></span>';continue}
   var segs="",parts=[];
   gs.forEach(function(g){if(g.v[i]>0){segs+='<i class="'+g.cls+'" style="flex:'+(g.v[i]/tot[i]).toFixed(4)+' 1 0"></i>';
-   parts.push([g.v[i],g.lab+(g.ex?" (کنار گذاشته)":"")+" "+pc(g.v[i]/tot[i])+(g.s[i]?"، "+fa(g.s[i])+" نشست":"")])}});
+   parts.push([g.v[i],g.cls+"\\t"+g.lab+(g.ex?" (کنار گذاشته)":"")+": "+pc(g.v[i]/tot[i])+(g.s[i]?"، "+fa(g.s[i])+" نشست":"")])}});
   parts.sort(function(a,b){return b[0]-a[0]});
-  var t=c.t+": "+parts.map(function(x){return x[1]}).join(" · ");
+  var t=c.t+"\\n"+parts.map(function(x){return x[1]}).join("\\n");
   h+='<span class="tk'+z+'" data-tip="'+esc(t)+'"><span class="tb" style="height:'+Math.max(tot[i]/mx*100,1.5).toFixed(1)+'%">'+segs+'</span></span>'}
  box.querySelector(".tlg").innerHTML=h;
  box.querySelector(".tlx").innerHTML=S.axis;
@@ -376,11 +379,27 @@ h3{font-size:1rem;margin:18px 0 6px}
 .tlleg{display:flex;flex-wrap:wrap;gap:10px 22px;margin-top:14px;font-size:.88rem;line-height:1.6}
 .tlleg .it{display:inline-flex;align-items:flex-start;gap:7px}
 .tlleg b.ch{width:13px;height:13px;border-radius:3px;display:inline-block;flex:none;margin-top:5px}
+td b.ch{width:12px;height:12px;border-radius:3px;display:inline-block;vertical-align:-1px;margin-inline-end:7px}
+:where(td b.ch){background:var(--border)}
 .tlleg .st{color:var(--muted);font-size:.78rem;font-weight:400}
 .tlidle{margin:8px 0 0}
-#tip{position:fixed;z-index:9;display:none;background:#14171c;color:#fff;font-size:.8rem;line-height:1.6;padding:5px 9px;border-radius:7px;pointer-events:none;max-width:340px;direction:rtl}
+#tip{position:fixed;z-index:9;display:none;background:#14171c;color:#fff;font-size:.8rem;line-height:1.7;padding:6px 10px;border-radius:7px;pointer-events:none;max-width:340px;direction:rtl}
+#tip .tl{display:flex;align-items:center;gap:7px;white-space:nowrap}#tip .th{font-weight:700;margin-bottom:2px}
+#tip b.ch{width:10px;height:10px;border-radius:2px;flex:none;box-shadow:0 0 0 1px rgba(255,255,255,.35)}
 @media (max-width:560px){.tlg{gap:1px;height:230px}.tk.z{margin-left:2px}.tlx span.a2{visibility:hidden}}
 </style>"""
+
+
+def _days_spark(TL, sy, pid):
+    """The table's small chart «۷ روز اخیر» (2026-10-08, in place of 12 weeks): the project's usage on each of the last seven
+    local days, today last, from the timeline's daily columns; a bar's height is against the project's busiest of those days."""
+    T30 = TL["30"]
+    r = T30["rows"].get((sy, pid))
+    vals = r["c"][-7:] if r else [0.0] * 7
+    days = [a for a, _ in T30["cols"][-7:]]
+    mx = max(vals) or 1
+    return "".join(f'<i class="{"z" if not v else ""}" style="height:{max(v / mx * 100, 4):.0f}%" '
+                   f'title="{rr.esc(rr.jfull(d))}{"" if v else "، بی‌کار"}"></i>' for d, v in zip(days, vals))
 
 
 def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
@@ -388,7 +407,7 @@ def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
     one), with its chart, name and «کنار گذاشته شود»."""
     c = load()
     esc, fa = rr.esc, rr.fa
-    projects, w0 = projects_overview(conn, now)
+    projects = projects_overview(conn, now)
     TL = projects_timeline(conn, now)
     msg_html = ""
     if msg == "saved":
@@ -413,13 +432,11 @@ def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
             key = f"{sy}{SEP}{e['pid']}"
             r = c["projects"].get(key) or {}
             first, last = eng.local(e["first"]), eng.local(e["last"])
-            mx = max(e["weeks"]) or 1
-            spark = "".join(f'<i class="{"z" if not v else ""}" style="height:{max(v / mx * 100, 4):.0f}%" title="{esc(rr.jdm(w0 + timedelta(days=7 * k)))}"></i>'
-                            for k, v in enumerate(e["weeks"]))
+            spark = _days_spark(TL, sy, e["pid"])
             excl = ('<span class="hint">روی خود سیستم کنار گذاشته شده است</span>' if e["client_excluded"] and not r.get("exclude")
                     else f'<label><input type="checkbox" name="pex_{j}" data-kx="{esc(key)}" value="1"{" checked" if r.get("exclude") else ""}> کنار گذاشته شود</label>')
             prow += (f'<tr{" class=off" if r.get("exclude") or e["client_excluded"] else ""}><td class="al"><input type="hidden" name="pkey_{j}" value="{esc(key)}">'
-                     f'پروژهٔ {fa(e["num"] or 0)}</td>'
+                     f'<span><b class="ch" data-kc="{esc(key)}"></b>پروژهٔ {fa(e["num"] or 0)}</span></td>'
                      f'<td><input type="text" class="nm" name="pname_{j}" data-k="{esc(key)}" value="{esc(r.get("name") or "")}" maxlength="60" placeholder="نام در گزارش"></td>'
                      f'<td>{excl}</td><td class="n">{fa(e["sessions"])}</td>'
                      f'<td class="n">{rr.jdm(first)} تا {rr.jdm(last)}</td><td><span class="spark">{spark}</span></td>'
@@ -428,7 +445,7 @@ def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
             j += 1
         psecs += (f'<section><h2>پروژه‌های <bdi class="lat">{esc(sy)}</bdi></h2>{_timeline_html(sy, ps, TL, c)}'
                   f'<table><thead><tr><th>پروژه</th><th>نام در گزارش</th><th>کنار گذاشتن</th><th>نشست‌ها</th>'
-                  f'<th>نخستین و آخرین کار</th><th>۱۲ هفتهٔ اخیر</th><th>سهم از مصرف سیستم در ۳۰ روز اخیر</th></tr></thead><tbody>{prow}</tbody></table></section>')
+                  f'<th>نخستین و آخرین کار</th><th>۷ روز اخیر</th><th>سهم از مصرف سیستم در ۳۰ روز اخیر</th></tr></thead><tbody>{prow}</tbody></table></section>')
     if psecs:
         psecs = ('<section><h2>شناختن پروژه‌ها</h2><p class="hint">زیر نام هر سیستم، نمودار «مصرف پروژه‌ها در طول زمان» آمده است. هر ستون یک روز یا شش ساعت است '
                  'و بلندی‌اش مصرف همهٔ آن سیستم در همان روز، نسبت به پرکارترین روز سیستم در این بازه. رنگ‌های هر ستون سهم پروژه‌ها از همان روز است. '
