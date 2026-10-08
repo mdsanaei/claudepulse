@@ -359,6 +359,13 @@ def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None, who="
         if u.get("role") != "viewer" or (who == "scoped" and (u.get("scope") != scope or name == me["name"])):
             continue
         sees = "همهٔ سیستم‌ها" if not u.get("scope") else f'فقط سیستم <bdi class="lat">{esc(u["scope"])}</bdi>'
+        if who == "owner":  # the owner changes what a viewer sees in place (2026-10-08); the viewer stays signed in
+            cur = u.get("scope") or ""
+            so = "".join(f'<option value="{esc(v)}"{" selected" if v == cur else ""}>{t}</option>'
+                         for v, t in [("", "همهٔ سیستم‌ها")] + [(s, f"فقط {esc(s)}") for s in sysnames + ([cur] if cur and cur not in sysnames else [])])
+            sees = (f'<form class="inl scf" method="post" action="/access"><input type="hidden" name="do" value="vscope">'
+                    f'<input type="hidden" name="name" value="{esc(name)}"><select name="scope" aria-label="چه ببیند">{so}</select>'
+                    f'<button class="b" type="submit">ذخیره</button></form>')
         vrows += (f'<tr><td data-label="نام کاربری"><span class="v"><bdi class="lat"><b>{esc(name)}</b></bdi></span></td>'
                   f'<td data-label="چه می‌بیند"><span class="v">{sees}</span></td>'
                   f'<td data-label="آخرین بازدید"><span class="v">{when(u.get("seen"))}</span></td>'
@@ -376,7 +383,8 @@ def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None, who="
     intro_v = ('<p class="hint">هر بیننده با نام کاربری و گذرواژهٔ خودش وارد می‌شود. بیننده‌ای که فقط یک سیستم را می‌بیند، '
              'روزها، مدل‌ها، نشست‌ها و ابزارهای همان سیستم را می‌بیند و فهرست سیستم‌ها، صفحهٔ وضعیت سیستم‌ها و نام سیستم‌های دیگر را نمی‌بیند؛ '
              'سقف هفتگی و پیش‌بینی را مثل همه برای کل حساب می‌بیند. در همین صفحه گذرواژه‌اش را عوض می‌کند، بیننده‌های همان سیستم را می‌سازد و برمی‌دارد، '
-             'و دستور اتصال و کلید تازهٔ همان سیستم را می‌گیرد. هیچ بیننده‌ای منابع مالی و پروژه‌های کنارگذاشته را نمی‌بیند.</p>')
+             'و دستور اتصال و کلید تازهٔ همان سیستم را می‌گیرد. هیچ بیننده‌ای منابع مالی و پروژه‌های کنارگذاشته را نمی‌بیند. '
+             'برای عوض کردن دسترسی یک بیننده، در ستون «چه می‌بیند» گزینهٔ تازه را بردارید و «ذخیره» را بزنید؛ لازم نیست دوباره وارد شود.</p>')
     if who == "scoped":
         intro_v = (f'<p class="hint">بیننده‌های دیگر سیستم <bdi class="lat">{esc(scope)}</bdi>. هر کدام با نام کاربری و گذرواژهٔ خودش وارد می‌شود و، مثل شما، '
                    'فقط همین سیستم را می‌بیند؛ سقف هفتگی و پیش‌بینی را برای کل حساب.</p>')
@@ -503,6 +511,22 @@ def apply(form, me, via, keys_load, keys_save, sysnames, base, who="owner", scop
         pw = set_user(name, "viewer", u.get("scope"))
         return "ok", (f'<p>گذرواژهٔ تازهٔ {esc(name)} ساخته شد و گذرواژهٔ پیشین دیگر کار نمی‌کند. این را برایش بفرستید؛ فقط همین یک بار نشان داده می‌شود:</p>'
                       f'<div class="cmd"><code class="cred">نشانی: {esc(base)}\nنام کاربری: {esc(name)}\nگذرواژه: {esc(pw)}</code><button type="button" class="cp">کپی</button></div>')
+    if do == "vscope":
+        u = users().get(name)
+        if not u or u.get("role") != "viewer":
+            return "err", "این بیننده پیدا نشد."
+        new = (form.get("scope") or "").strip() or None
+        if new and new not in sysnames:
+            return "err", "این سیستم شناخته نیست."
+        if new == u.get("scope"):
+            return "ok", f"<p>دسترسی {esc(name)} همان بود و تغییری نکرد.</p>"
+        with LOCK:
+            uu = users()
+            uu[name]["scope"] = new
+            save_users(uu)
+        what = "همهٔ سیستم‌ها" if not new else f'فقط سیستم <bdi class="lat">{esc(new)}</bdi>'
+        return "ok", (f"<p>{esc(name)} از این پس {what} را می‌بیند. اگر وارد است، لازم نیست دوباره وارد شود؛ "
+                      "با بارگذاری دوبارهٔ صفحه، گزارش تازه را می‌بیند.</p>")
     if do == "vdel":
         u = users().get(name)
         if not u or u.get("role") != "viewer":
