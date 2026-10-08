@@ -1695,7 +1695,6 @@ def compare_html(D, pc, pct, ctx):
     out = [CMP_CSS]
     out.append(_share_html(D, pc, pct, ctx, a, upto, pend))
     out.append(_pairs_html(D, C, pc, pctc, ctx, a, upto, pend))
-    out.append(_trend_html(D, pc, pct, ctx))
     out.append(_cum_html(D, C, pc, pctc, F, a, upto, pend))
     out.append(_style_html(D, C, pc, pctc, F))
     out.append(_phours_html(D, C, pc, pctc, F, ctx["TZ"]))
@@ -1980,17 +1979,21 @@ def _share_html(D, pc, pct, ctx, a, upto, pend):
         for w, t in reversed(list(zip(W, tots))):  # the newest window on top
             wa, wb = T(w["start"]), T(w["end"])
             items = _fold({n: x.get("cost_usd") or 0 for n, x in w["by_project"].items()}, pc, D)
-            lab = f"{jdm(wa)} تا {jdm(wb - dt.timedelta(minutes=1))}" + (" (تا اکنون)" if w.get("partial") else "")
+            lab = f"{jdm(wa)} تا {jdm(wb - dt.timedelta(minutes=1))}" + (" (تا اکنون)" if w.get("partial") else "") + (" · بازنشانی" if w.get("resets") else "")
             inr = wa < pend and wb > a
             bar = _sbar(items, False, t / ymax) or '<span class="pm">بی‌مصرف</span>'
             tt = ("≈" if wpct and w.get("calibration") == "borrowed" else "") + (P(t, 0) if wpct else usd(t))
             wk += (f'<div class="shrow wk{" inr" if inr else ""}"><div class="shl">{esc(lab)}</div><div class="shw">{lim}{bar}</div>'
                    f'<div class="sht">{tt}</div></div>')
+        done = [t for w, t in zip(W, tots) if not w.get("partial")]
         wk = (f'<h3>سهم هر پروژه در {fa(len(W))} پنجرهٔ هفتگی اخیر</h3>'
               + f'<p class="note">هر نوار یک پنجرهٔ هفتگی Claude است، تازه‌ترین در بالا. '
               + ("طول نوار مصرف کل آن هفته از سقف هفتگی است و عدد کنارش همان را می‌گوید؛ خط‌چین عمودی سقف ۱۰۰٪ است. " if wpct
                  else "طول نوار ارزش معادل API کل آن هفته است و عدد کنارش همان را می‌گوید. ")
-              + "رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از مصرف همان هفته‌اند." + ("" if window else " هفته‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.") + "</p>"
+              + "رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از مصرف همان هفته‌اند." + ("" if window else " هفته‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.")
+              + (f" میانگین {fa(len(done))} پنجرهٔ کامل {P(sum(done) / len(done), 0) if wpct else usd(sum(done) / len(done))} است." if done else "")
+              + (" «بازنشانی» کنار تاریخ یعنی در آن هفته یک بازنشانی رایگان سقف هفتگی به کار رفته است و مصرف پیش و پس از آن هر دو شمرده شده است." if any(w.get("resets") for w in W) else "")
+              + "</p>"
               + wk)
 
     # the Claude-window page (the owner, the same afternoon: the week in focus is a sliver in the weeks' chart): this week
@@ -2068,62 +2071,6 @@ def _pairs_html(D, C, pc, pctc, ctx, a, upto, pend):
           f'<span><span class="dot hd"></span>{esc(prev_l)}{" تا همان نقطه" if running else ""}</span></div>')
     return (f'<section id="pcompare"><h2>{esc(cur_l)} در برابر {esc(prev_l)}، پروژه به پروژه</h2>'
             f'<p class="lede">{esc(" ".join(lines))}</p>{lg}{html_}</section>')
-
-
-def _trend_html(D, pc, pct, ctx):
-    W = D.get("trend_weeks") or []
-    if len(W) < 2:
-        return ""
-    wpct = pct and all(w.get("pct_points") is not None for w in W)
-    tot = [(w["pct_points"] if wpct else w["cost_usd"]) or 0 for w in W]
-    names = []
-    for w in W:
-        for n in w["by_project"]:
-            if n not in names:
-                names.append(n)
-    slots = {n: _slot(n, pc, D) for n in names}
-    named = [n for n in names if slots[n] != "so"]
-    other = [n for n in names if slots[n] == "so"]
-    top = max(tot + ([100] if wpct else []))
-    step = _nice(top * 1.08)
-    ymax = math.ceil(top * 1.08 / step) * step
-    ps, pe = T(D["compare"]["start"]), ctx["pend"]
-    cols = ""
-    for w, t in zip(W, tot):
-        wa, wb = T(w["start"]), T(w["end"])
-        bp = w["by_project"]
-
-        def val(n):
-            x = bp.get(n) or {}
-            return (x.get("pct_points") if wpct else x.get("cost_usd")) or 0
-        segs = [(slots[n], val(n), n) for n in named if val(n) > 0]
-        ov = sum(val(n) for n in other)
-        if ov > 0:
-            segs.append(("so", ov, other[0] if len(other) == 1 else f"سایر ({fa(len(other))} پروژه)"))
-        span = f"{jdm(wa)} تا {jdm(wb - dt.timedelta(minutes=1))}"
-        fmt = (lambda v: P(v, 1)) if wpct else usd
-        seg_html = "".join(f'<i class="{c}" style="flex:{v:.4f} 1 0" data-tip="{esc(f"{n} · {span}: {fmt(v)}")}"></i>' for c, v, n in segs)
-        h = t / ymax * 100
-        cls = ("part " if w.get("partial") else "") + ("inr" if wa < pe and wb > ps else "")
-        approx = "≈" if w.get("calibration") == "borrowed" else ""
-        lab = jdm(wa) + ("<br>تا اکنون" if w.get("partial") else ("<br>بازنشانی" if w.get("resets") else ""))
-        ttip = f"{span}: {fmt(t)}" + (f"، {usd(w['cost_usd'])} ارزش API" if wpct else "") + (" (تا اکنون)" if w.get("partial") else "") \
-            + (f"؛ {fa(w['resets'])} بار بازنشانی رایگان میانهٔ هفته" if w.get("resets") else "") + ("؛ ضریب از نزدیک‌ترین هفتهٔ اندازه‌گیری‌شده" if approx else "")
-        cols += (f'<div class="wc {cls.strip()}" data-tip="{esc(ttip)}"><div class="ws" style="height:{h:.2f}%">{seg_html}</div>'
-                 f'<div class="wt" style="bottom:{h:.2f}%">{approx}{fa(t, 0) + "٪" if wpct else fa(t, 0)}</div><div class="wl">{lab}</div></div>')
-    lim = f'<div class="lim" style="bottom:{100 / ymax * 100:.2f}%"><span dir="rtl">سقف هفتگی ۱۰۰٪</span></div>' if wpct else ""
-    done = [t for w, t in zip(W, tot) if not w.get("partial")]
-    lines = [("مصرف هر پنجرهٔ هفتگی Claude از سقف آن" if wpct else "ارزش معادل API هر پنجرهٔ هفتگی Claude (دلار)")
-             + f" در {fa(len(W))} پنجرهٔ اخیر، به تفکیک پروژه. هر پنجره با ضریب تبدیل خودش سنجیده شده است."]
-    if done:
-        avg = sum(done) / len(done)
-        lines.append(f"میانگین {fa(len(done))} پنجرهٔ کامل {P(avg, 0) if wpct else usd(avg)} است.")
-    if wpct and any(t > 100 for t in tot):
-        lines.append("ستونی که از ۱۰۰٪ بالاتر رفته، در آن هفته یک بازنشانی رایگان سقف هفتگی به کار رفته است و مصرف پیش و پس از آن هر دو شمرده شده است.")
-    lines.append("ستون‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.")
-    allp = [(slots[n], f'<bdi class="lat">{esc(n)}</bdi>') for n in named] + ([("so", "سایر پروژه‌ها" if len(other) > 1 else f'<bdi class="lat">{esc(other[0])}</bdi>')] if other else [])
-    return (f'<section id="ptrend"><h2>پروژه‌ها در هفته‌های اخیر</h2><p class="lede">{esc(" ".join(lines))}</p>'
-            f'{legend_html(allp)}<div class="wkc">{lim}{cols}</div></section>')
 
 
 def _cum_html(D, C, pc, pctc, F, a, upto, pend):
@@ -3005,7 +2952,7 @@ def render_efficiency_html(D):
 # ================================================================= topic tabs (2026-10-06, private/report-pages-split-design.md)
 TABS = [
     ("summary", "خلاصه", ["verdict", "callout", "scngap", "sshare", "status", "pbox", "limits", "cost"]),
-    ("projects", "پروژه‌ها", ["pshare", "pcum", "projects", "pcompare", "ptrend", "pstyle", "phours"]),
+    ("projects", "پروژه‌ها", ["pshare", "pcum", "projects", "pcompare", "pstyle", "phours"]),
     ("funds", "پروژه‌ها", ["funds", "fweeks"]),  # the central report's projects (2026-10-08; «منابع مالی» until then); the projects tab there reads «سیستم‌ها»
     ("models", "مدل‌ها", ["models", "mlost", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
