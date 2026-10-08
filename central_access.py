@@ -317,17 +317,29 @@ def login_page(css, msg=None, nxt="/", name="", note=None):
             '<p class="hint">نام کاربری و گذرواژه را صاحب گزارش می‌دهد. مرورگر شما را ۹۰ روز به خاطر می‌سپارد.</p></div></div></body></html>')
 
 
-def _flash(msg):
-    if not msg:
-        return ""
-    kind, body = msg
-    return f'<div class="fp-msg {"ok" if kind == "ok" else "err"}">{body}</div>'
+def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None, who="owner", scope=None):
+    """/access: the owner's own sign-in, the viewers, the systems, and the old links.
+    systems: [{name, key, last (UTC datetime or None)}]; ago(minutes) -> Persian.
+    who (2026-10-08): "owner" sees all of it; "scoped", a viewer of the system `scope`, sees the same page cut to that system
+    (its viewers, its own row with «دستور اتصال» and «کلید تازه»; `systems` holds only it); "viewer", who sees every system,
+    only their own sign-in. Adding a system, «باطل کردن کلید» and the old links stay the owner's."""
+    esc, fa = rr.esc, rr.fa
+    now = datetime.now(timezone.utc)
 
+    def when(s):
+        if not s:
+            return '<span class="hint">هنوز وارد نشده</span>'
+        t = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return esc(ago((now - t).total_seconds() / 60))
 
-def _sec_me(me, via):
-    """«ورود شما»: who is signed in, and the form to change the password."""
+    flash_html = ""
+    if msg:
+        kind, body = msg
+        flash_html = f'<div class="fp-msg {"ok" if kind == "ok" else "err"}">{body}</div>'
+
+    # sign-in of the owner
     if via == "session":
-        mine = (f'<p>با نام کاربری <bdi class="lat"><b>{rr.esc(me["name"])}</b></bdi> وارد شده‌اید. '
+        mine = (f'<p>با نام کاربری <bdi class="lat"><b>{esc(me["name"])}</b></bdi> وارد شده‌اید. '
                 '<a href="/logout">خروج از این مرورگر</a></p>'
                 '<form class="pwf" method="post" action="/access"><input type="hidden" name="do" value="pw">'
                 '<label>گذرواژهٔ کنونی <input type="password" name="cur" autocomplete="current-password" required></label>'
@@ -338,44 +350,17 @@ def _sec_me(me, via):
     else:
         mine = ('<p>با پیوند قدیمی کلیددار وارد شده‌اید، نه با گذرواژه. برای ورود با گذرواژه، از '
                 '<a href="/logout">این‌جا خارج شوید</a> و با نام کاربری خودتان وارد شوید.</p>')
-    return f'<section><h2>ورود شما</h2>{mine}</section>'
-
-
-def viewer_page(css, nav, me, scope, projects, js, msg=None):
-    """/access for a viewer (2026-10-08): their own password and, for a viewer of one system, that system's projects to name
-    (`projects`, central_funds.viewer_projects, with its script `js`). No other system's name appears here."""
-    ln = datetime.now()
-    sub = (f'گذرواژهٔ شما و نام پروژه‌های سیستم <bdi class="lat">{rr.esc(scope)}</bdi>.' if scope else 'گذرواژهٔ شما.')
-    return (_head("دسترسی‌ها", css) + nav +
-            f'<h1>دسترسی‌ها</h1><p class="sub">{sub} {rr.jfull(ln)}، ساعت {rr.hm(ln)}</p>'
-            f'{_flash(msg)}{_sec_me(me, "session")}{projects}</div>{COPY_JS}{js}</body></html>')
-
-
-def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None):
-    """/access: the owner's own sign-in, the viewers, the systems, and the old links.
-    systems: [{name, key, last (UTC datetime or None)}]; ago(minutes) -> Persian."""
-    esc, fa = rr.esc, rr.fa
-    now = datetime.now(timezone.utc)
-
-    def when(s):
-        if not s:
-            return '<span class="hint">هنوز وارد نشده</span>'
-        t = datetime.fromisoformat(s.replace("Z", "+00:00"))
-        return esc(ago((now - t).total_seconds() / 60))
-
-    flash_html = _flash(msg)
-
-    sec_me = _sec_me(me, via)
+    sec_me = f'<section><h2>ورود شما</h2>{mine}</section>'
 
     # viewers
     sysnames = [s["name"] for s in systems]
     vrows = ""
     for name, u in sorted(users().items()):
-        if u.get("role") != "viewer":
+        if u.get("role") != "viewer" or (who == "scoped" and (u.get("scope") != scope or name == me["name"])):
             continue
-        scope = "همهٔ سیستم‌ها" if not u.get("scope") else f'فقط سیستم <bdi class="lat">{esc(u["scope"])}</bdi>'
+        sees = "همهٔ سیستم‌ها" if not u.get("scope") else f'فقط سیستم <bdi class="lat">{esc(u["scope"])}</bdi>'
         vrows += (f'<tr><td data-label="نام کاربری"><span class="v"><bdi class="lat"><b>{esc(name)}</b></bdi></span></td>'
-                  f'<td data-label="چه می‌بیند"><span class="v">{scope}</span></td>'
+                  f'<td data-label="چه می‌بیند"><span class="v">{sees}</span></td>'
                   f'<td data-label="آخرین بازدید"><span class="v">{when(u.get("seen"))}</span></td>'
                   f'<td class="act" data-label=""><div class="acts">'
                   f'<form class="inl" method="post" action="/access" data-confirm="گذرواژهٔ تازه برای {esc(name)} ساخته شود؟ گذرواژهٔ کنونی‌اش دیگر کار نمی‌کند.">'
@@ -386,14 +371,20 @@ def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None):
     vtable = (f'<table><thead><tr><th>نام کاربری</th><th>چه می‌بیند</th><th>آخرین بازدید</th><th></th></tr></thead><tbody>{vrows}</tbody></table>'
               if vrows else '<p class="hint">هنوز بیننده‌ای نساخته‌اید.</p>')
     opts = '<option value="">همهٔ سیستم‌ها</option>' + "".join(f'<option value="{esc(s)}">فقط {esc(s)}</option>' for s in sysnames)
-    sec_v = ('<section><h2>بیننده‌ها</h2><p class="hint">هر بیننده با نام کاربری و گذرواژهٔ خودش وارد می‌شود. بیننده‌ای که فقط یک سیستم را می‌بیند، '
+    what = (f'<label>چه ببیند <select name="scope">{opts}</select></label>' if who == "owner" else
+            f'<input type="hidden" name="scope" value="{esc(scope or "")}"><span>فقط سیستم <bdi class="lat">{esc(scope or "")}</bdi></span>')
+    intro_v = ('<p class="hint">هر بیننده با نام کاربری و گذرواژهٔ خودش وارد می‌شود. بیننده‌ای که فقط یک سیستم را می‌بیند، '
              'روزها، مدل‌ها، نشست‌ها و ابزارهای همان سیستم را می‌بیند و فهرست سیستم‌ها، صفحهٔ وضعیت سیستم‌ها و نام سیستم‌های دیگر را نمی‌بیند؛ '
-             'سقف هفتگی و پیش‌بینی را مثل همه برای کل حساب می‌بیند، و در صفحهٔ «دسترسی‌ها»ی خودش به پروژه‌های همان سیستم نام می‌دهد. '
-             'هر بیننده گذرواژه‌اش را خودش عوض می‌کند. هیچ بیننده‌ای منابع مالی، بیننده‌های دیگر و کلید سیستم‌ها را نمی‌بیند.</p>'
+             'سقف هفتگی و پیش‌بینی را مثل همه برای کل حساب می‌بیند. در همین صفحه گذرواژه‌اش را عوض می‌کند، بیننده‌های همان سیستم را می‌سازد و برمی‌دارد، '
+             'و دستور اتصال و کلید تازهٔ همان سیستم را می‌گیرد. هیچ بیننده‌ای منابع مالی و پروژه‌های کنارگذاشته را نمی‌بیند.</p>')
+    if who == "scoped":
+        intro_v = (f'<p class="hint">بیننده‌های دیگر سیستم <bdi class="lat">{esc(scope)}</bdi>. هر کدام با نام کاربری و گذرواژهٔ خودش وارد می‌شود و، مثل شما، '
+                   'فقط همین سیستم را می‌بیند؛ سقف هفتگی و پیش‌بینی را برای کل حساب.</p>')
+    sec_v = ('<section><h2>بیننده‌ها</h2>' + intro_v +
              f'{vtable}<form class="add" method="post" action="/access"><input type="hidden" name="do" value="vadd">'
              '<label>نام کاربری <input class="lt" type="text" name="name" pattern="[a-z0-9][a-z0-9._-]{1,31}" required placeholder="مثلاً viewer1" '
              'autocapitalize="none" spellcheck="false"></label>'
-             f'<label>چه ببیند <select name="scope">{opts}</select></label><button class="b pri" type="submit">ساختن بیننده</button>'
+             f'{what}<button class="b pri" type="submit">ساختن بیننده</button>'
              '<span class="hint">حروف کوچک لاتین، رقم، نقطه، خط تیره؛ گذرواژه را صفحه می‌سازد و یک بار نشان می‌دهد.</span></form></section>')
 
     # systems
@@ -404,10 +395,14 @@ def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None):
                   '<span class="hint">هنوز چیزی نفرستاده</span>')
             acts = (f'<form class="inl" method="post" action="/access" data-confirm="کلید تازه برای {esc(s["name"])} ساخته شود؟ '
                     f'تا دستور تازه روی خود سیستم زده نشود، ارسالش می‌ایستد.">'
-                    f'<input type="hidden" name="do" value="srot"><input type="hidden" name="name" value="{esc(s["name"])}"><button class="b" type="submit">کلید تازه</button></form>'
-                    f'<form class="inl" method="post" action="/access" data-confirm="کلید {esc(s["name"])} باطل شود؟ دیگر نمی‌تواند داده بفرستد؛ داده‌های گذشته‌اش می‌ماند.">'
-                    f'<input type="hidden" name="do" value="sdel"><input type="hidden" name="name" value="{esc(s["name"])}"><button class="b del" type="submit">باطل کردن کلید</button></form>')
+                    f'<input type="hidden" name="do" value="srot"><input type="hidden" name="name" value="{esc(s["name"])}"><button class="b" type="submit">کلید تازه</button></form>')
+            if who == "owner":
+                acts += (f'<form class="inl" method="post" action="/access" data-confirm="کلید {esc(s["name"])} باطل شود؟ دیگر نمی‌تواند داده بفرستد؛ داده‌های گذشته‌اش می‌ماند.">'
+                         f'<input type="hidden" name="do" value="sdel"><input type="hidden" name="name" value="{esc(s["name"])}"><button class="b del" type="submit">باطل کردن کلید</button></form>')
             cmd = f'<details class="cmds"><summary>دستور اتصال</summary>{_cmd_html(base, s["key"], not s["last"])}</details>'
+        elif who != "owner":
+            st = '<span class="hint">کلید ندارد و نمی‌تواند بفرستد؛ کلید تازه را صاحب حساب می‌سازد</span>'
+            acts, cmd = "", ""
         else:
             st = '<span class="hint">کلید ندارد و نمی‌تواند بفرستد؛ داده‌های گذشته‌اش در گزارش می‌ماند</span>'
             acts = (f'<form class="inl" method="post" action="/access"><input type="hidden" name="do" value="sadd">'
@@ -416,7 +411,12 @@ def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None):
         srows += (f'<tr><td data-label="سیستم"><span class="v"><bdi class="lat"><b>{esc(s["name"])}</b></bdi></span></td>'
                   f'<td data-label="وضعیت"><span class="v">{st}</span></td>'
                   f'<td class="act" data-label=""><div class="acts">{acts}</div>{cmd}</td></tr>')
-    sec_s = ('<section><h2>سیستم‌ها</h2><p class="hint">هر سیستم با کلید خودش داده می‌فرستد و کلید درون «دستور اتصال» است؛ لازم نیست جای دیگری نگهش دارید. '
+    if who == "scoped":
+        sec_s = ('<section><h2>سیستم شما</h2><p class="hint">این سیستم با کلید خودش داده می‌فرستد و کلید درون «دستور اتصال» است. اگر کلید جای دیگری افتاده است، '
+                 '«کلید تازه» بسازید و دستور تازه را روی خود سیستم بزنید؛ تا آن وقت ارسالش می‌ایستد.</p>'
+                 f'<table><thead><tr><th>سیستم</th><th>وضعیت</th><th></th></tr></thead><tbody>{srows}</tbody></table></section>')
+    else:
+        sec_s = ('<section><h2>سیستم‌ها</h2><p class="hint">هر سیستم با کلید خودش داده می‌فرستد و کلید درون «دستور اتصال» است؛ لازم نیست جای دیگری نگهش دارید. '
              'برای سیستم تازه، نامش را بنویسید و دستوری را که ساخته می‌شود برای گردانندهٔ آن بفرستید.</p>'
              f'<table><thead><tr><th>سیستم</th><th>وضعیت</th><th></th></tr></thead><tbody>{srows}</tbody></table>'
              '<form class="add" method="post" action="/access"><input type="hidden" name="do" value="sadd">'
@@ -424,9 +424,11 @@ def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None):
              'spellcheck="false"></label><button class="b pri" type="submit">افزودن سیستم</button>'
              '<span class="hint">حروف لاتین، رقم، نقطه، خط تیره؛ همین نام در گزارش می‌آید.</span></form></section>')
 
+    if who == "viewer":
+        sec_v = sec_s = ""
     # old links
     sec_o = ""
-    if old_keys:
+    if old_keys and who == "owner":
         if via == "session":
             act = (f'<form class="inl" method="post" action="/access" data-confirm="همهٔ پیوندهای قدیمی کلیددار باطل شوند؟ هر کس با آن‌ها وارد شده است، '
                    f'باید با نام کاربری و گذرواژه وارد شود."><input type="hidden" name="do" value="oldoff">'
@@ -438,17 +440,33 @@ def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None):
                  f'{act}</section>')
 
     ln = datetime.now()
+    sub = ("چه کسی گزارش را می‌بیند و کدام سیستم داده می‌فرستد." if who == "owner" else
+           f'گذرواژهٔ شما، بیننده‌های سیستم <bdi class="lat">{esc(scope)}</bdi> و کلید آن.' if who == "scoped" else "گذرواژهٔ شما.")
     return (_head("دسترسی‌ها", css) + nav +
-            f'<h1>دسترسی‌ها</h1><p class="sub">چه کسی گزارش را می‌بیند و کدام سیستم داده می‌فرستد. {rr.jfull(ln)}، ساعت {rr.hm(ln)}</p>'
+            f'<h1>دسترسی‌ها</h1><p class="sub">{sub} {rr.jfull(ln)}، ساعت {rr.hm(ln)}</p>'
             f'{flash_html}{sec_me}{sec_v}{sec_s}{sec_o}</div>{COPY_JS}</body></html>')
 
 
 # ---------------------------------------------------------------- the panel's actions
-def apply(form, me, via, keys_load, keys_save, sysnames, base):
-    """One action of /access. Returns (kind, html) for the one-time message."""
+def apply(form, me, via, keys_load, keys_save, sysnames, base, who="owner", scope=None):
+    """One action of /access. Returns (kind, html) for the one-time message. `who` and `scope` as in access_page: a viewer of
+    every system may only change their password; a viewer of one system also make, reset and remove the other viewers of
+    that system and make it a new key."""
     esc = rr.esc
     do = form.get("do")
     name = (form.get("name") or "").strip()
+    if who != "owner":
+        allowed = ("pw",) if who == "viewer" else ("pw", "vadd", "vreset", "vdel", "srot")
+        if do not in allowed:
+            return "err", "این کار با دسترسی شما ممکن نیست."
+        if do == "vadd":
+            form = {**form, "scope": scope}
+        elif do in ("vreset", "vdel"):
+            u = users().get(name)
+            if not u or u.get("scope") != scope or name == me["name"]:
+                return "err", "این بیننده پیدا نشد."
+        elif do == "srot" and name != scope:
+            return "err", "این کار با دسترسی شما ممکن نیست."
     if do == "pw":
         if via != "session":
             return "err", "برای عوض کردن گذرواژه باید با گذرواژه وارد شده باشید."

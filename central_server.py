@@ -14,7 +14,8 @@ name, folder path or session title: the systems never send them.
 Signing in (2026-10-08, central_access.py): people sign in at /login with a user name and a password, and the owner manages
 the viewers, the systems' keys and his own password on /access, «دسترسی‌ها». A viewer sees every system, or only one (then
 no system select, no /systems, no other system's name). System keys (DIR/keys.json, «sys_…» since then) can only push.
-A viewer's /access has their own password and, for a viewer of one system, that system's projects to name (2026-10-08).
+Every signed-in person has /access, cut to what they may see (2026-10-08): a viewer of one system gets its other viewers and
+its own row («دستور اتصال», «کلید تازه»), a viewer of every system only their own password.
 
   python central_server.py --data DIR --user NAME --owner           (make the owner, or give him a new password; prints it)
   python central_server.py --data DIR --user NAME [--scope SYSTEM]  (the same for a viewer)
@@ -362,9 +363,8 @@ def central_nav_html(params, key, now, fname, error=None):
     funds = ('<!--keep--><a class="tog sys" href="/funds" title="منبع‌های مالی، قاعده‌ها، و نام و کنار گذاشتن پروژه‌ها">منابع مالی و پروژه‌ها</a><!--/keep-->'
              if owner else "")
     via = getattr(ROLE, "via", None)
-    tip = ("بیننده‌ها، کلید سیستم‌ها و گذرواژهٔ شما" if owner else "گذرواژهٔ شما و نام پروژه‌های این سیستم" if scope else "گذرواژهٔ شما")
-    access = (f'<!--keep--><a class="tog sys" href="/access" title="{tip}">دسترسی‌ها</a><!--/keep-->'
-              if owner or via == "session" else "")
+    tip = ("بیننده‌ها، کلید سیستم‌ها و گذرواژهٔ شما" if owner else "گذرواژهٔ شما، بیننده‌ها و کلید این سیستم" if scope else "گذرواژهٔ شما")
+    access = f'<a class="tog sys" href="/access" title="{tip}">دسترسی‌ها</a>' if owner or via == "session" else ""
     pages = ("" if scope else systems_link()) + funds + access
     logout = ('<a class="tog sys" href="/logout" title="خروج از گزارش در این مرورگر">خروج</a>'
               if via == "session" else "")
@@ -973,53 +973,23 @@ def all_system_names():
     return sorted(set(systems()) | set(load_keys()["systems"].values()))
 
 
-def access_page(params, user, via, base):
+def access_who(role, scope):
+    """How much of /access a person sees (central_access.access_page): "owner", "scoped" (a viewer of one system), "viewer"."""
+    return "owner" if role == "owner" else "scoped" if scope else "viewer"
+
+
+def access_page(params, user, via, base, role="owner", scope=None):
+    who = access_who(role, scope)
     k = load_keys()
     pushes = push_status()
     by = {n: x for x, n in k["systems"].items()}
-    S = [{"name": n, "key": by.get(n), "last": _utc((pushes.get(n) or {}).get("last_push_utc"))} for n in all_system_names()]
+    names = all_system_names() if who == "owner" else [scope] if who == "scoped" else []
+    S = [{"name": n, "key": by.get(n), "last": _utc((pushes.get(n) or {}).get("last_push_utc"))} for n in names]
     nav = (f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span>'
-           '<a class="tog" href="/funds">منابع مالی و پروژه‌ها</a><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>')
-    return ca.access_page(SYS_CSS, nav, user, via, S, len(k["owner"]) + len(k["share"]), base, ago, ca.take_flash(params.get("m")))
-
-
-def viewer_access_page(params, user, scope):
-    """/access for a viewer: their password, and for a viewer of one system its projects to name (central_funds)."""
-    nav = f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a></nav>'
-    projects, js = "", ""
-    if scope:
-        conn = eng.open_ledger(rs.LEDGER[0])
-        try:
-            cf.ensure_schema(conn)
-            projects = cf.viewer_projects(conn, scope, datetime.now())
-        finally:
-            conn.close()
-        js = cf.TIMELINE_JS if "tlc" in projects else ""
-    return ca.viewer_page(SYS_CSS + cf.PANEL_CSS, nav, user, scope, projects, js, ca.take_flash(params.get("m")))
-
-
-def save_names(form, system):
-    """A viewer of `system` named its projects. Only names change and they show only in the owner's «منابع مالی» tab, so the
-    built pages are marked for a rebuild instead of dropped: they are served meanwhile and rebuilt in the background."""
-    with rs.LOCK:
-        conn = eng.open_ledger(rs.LEDGER[0])
-        try:
-            cf.ensure_schema(conn)
-            pids = {p for (p,) in conn.execute("SELECT DISTINCT pid FROM session_projects WHERE system=?", (system,))}
-        finally:
-            conn.close()
-        new, n = cf.apply_names(form, system, pids)
-        if n:
-            cf.save(new)
-            rs.STATE["stamp"] = rs.settings_stamp()
-            rs.STATE["marks"] += 1
-            for e in rs.CACHE.values():
-                e["dirty"] = True
-    if n:
-        with PUSH_LOCK:
-            PUSH["seq"] += 1
-        rs.WAKE.set()
-    return n
+           '<a class="tog" href="/funds">منابع مالی و پروژه‌ها</a><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>' if who == "owner" else
+           f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a></nav>')
+    return ca.access_page(SYS_CSS, nav, user, via, S, len(k["owner"]) + len(k["share"]), base, ago, ca.take_flash(params.get("m")),
+                          who=who, scope=scope)
 
 
 def safe_next(n):
@@ -1140,12 +1110,10 @@ class Handler(rs.Handler):
                 return self._send(303, "", headers={"Location": "/login" + nxt})
             return self._send(404, "")
         ROLE.v, ROLE.scope, ROLE.user, ROLE.via = role, scope, user, via
-        if u.path == "/access":
-            if role == "owner":
-                return self._send(200, access_page(params, user, via, self._base()))
-            if via != "session":
+        if u.path == "/access":  # everyone signed in with a password, each seeing only what they may (2026-10-08)
+            if role != "owner" and via != "session":
                 return self._send(403, locked_page())
-            return self._send(200, viewer_access_page(params, user, scope))
+            return self._send(200, access_page(params, user, via, self._base(), role, scope))
         if scope:  # a viewer of one system: every page is that system's, and the pages about all systems are closed
             if u.path in ("/status", "/systems", "/funds"):
                 return self._send(403, locked_page())
@@ -1232,16 +1200,8 @@ class Handler(rs.Handler):
         if not role or not self._same_origin() or (role != "owner" and via != "session"):
             return self._send(403, locked_page())
         try:
-            form = self._form(1024 * 1024)
-            if role == "owner":
-                kind, body = ca.apply(form, user, via, load_keys, save_keys, all_system_names(), self._base())
-            elif form.get("do") == "pw":  # a viewer: their own password
-                kind, body = ca.apply(form, user, via, load_keys, save_keys, [], self._base())
-            elif form.get("do") == "pnames" and scope:  # a viewer of one system: its projects' names
-                n = save_names(form, scope)
-                kind, body = "ok", (f"<p>{rr.fa(n)} نام ذخیره شد.</p>" if n else "<p>نامی تغییر نکرده بود.</p>")
-            else:
-                return self._send(403, locked_page())
+            form = self._form(64 * 1024)
+            kind, body = ca.apply(form, user, via, load_keys, save_keys, all_system_names(), self._base(), access_who(role, scope), scope)
         except ValueError:
             return self._send(400, "")
         except Exception:

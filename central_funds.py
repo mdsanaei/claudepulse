@@ -14,8 +14,6 @@ The server never learns a project's name. Each system sends, for every session, 
 of that system, numbered in order of first use; the owner tells them apart by when and how much they were used, and may
 give each one a name, which is kept on the server only. A project given the same name on two systems is counted as one.
 The same page leaves a project out of the central report («کنار گذاشته شود»), as central_sync.py --exclude does on a system.
-A viewer who sees one system names that system's projects on their own page /access (2026-10-08, viewer_projects and
-apply_names); a name saved by one side is never undone by the other's older copy of the page (the hidden pname0_ fields).
 
 Settings: DIR/funds.json. Tables in the central ledger: session_projects (system, session, project hash) and project_alias.
 """
@@ -440,34 +438,6 @@ def _date_input(name, v):
             'pattern="[0-9۰-۹]{4}[-/][0-9۰-۹]{1,2}[-/][0-9۰-۹]{1,2}" title="روز شمسی، مانند 1405-07-01؛ خالی یعنی از آغاز">')
 
 
-def _name_input(j, key, name):
-    """A project's name field, with the name the page was built with beside it: a save changes a name only when it was
-    edited here, so the owner's older copy of /funds does not undo a name a viewer saved since, nor the other way round."""
-    v = rr.esc(name or "")
-    return (f'<input type="hidden" name="pname0_{j}" value="{v}">'
-            f'<input type="text" class="nm" name="pname_{j}" data-k="{rr.esc(key)}" value="{v}" maxlength="60" placeholder="نام در گزارش">')
-
-
-def _row_tail(e, w0):
-    """A project row's sessions, first and last day, its 12 weeks and its share of the system's usage."""
-    esc, fa = rr.esc, rr.fa
-    first, last = eng.local(e["first"]), eng.local(e["last"])
-    mx = max(e["weeks"]) or 1
-    spark = "".join(f'<i class="{"z" if not v else ""}" style="height:{max(v / mx * 100, 4):.0f}%" title="{esc(rr.jdm(w0 + timedelta(days=7 * k)))}"></i>'
-                    for k, v in enumerate(e["weeks"]))
-    return (f'<td class="n" data-label="نشست‌ها"><span class="v">{fa(e["sessions"])}</span></td>'
-            f'<td class="n" data-label="نخستین و آخرین کار"><span class="v">{rr.jdm(first)} تا {rr.jdm(last)}</span></td>'
-            f'<td data-label="۱۲ هفتهٔ اخیر"><span class="spark">{spark}</span></td>'
-            f'<td class="n" data-label="سهم در ۳۰ روز"><span class="v"><span class="sh" style="width:{e["share30"] * 60:.0f}px"></span>{rr.share(e["share30"])}'
-            f'<span class="hint"> · کل: {rr.share(e["share_all"])}</span></span></td>')
-
-
-def _span_bar():
-    return ('<div class="tlbar"><span>بازهٔ نمودارها:</span>'
-            + "".join(f'<button type="button" data-span="{k}" aria-pressed="{"true" if k == "30" else "false"}">{SPAN_LABEL[k]}</button>' for k, _, _ in SPANS)
-            + '</div>')
-
-
 def panel_page(conn, systems, accounts, now, css, nav, msg=None):
     """The page /funds: sources, rules for a whole system or account, and every project of every system."""
     c = load()
@@ -524,13 +494,20 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
                 continue
             key = f"{sy}{SEP}{e['pid']}"
             r = c["projects"].get(key) or {}
+            first, last = eng.local(e["first"]), eng.local(e["last"])
+            mx = max(e["weeks"]) or 1
+            spark = "".join(f'<i class="{"z" if not v else ""}" style="height:{max(v / mx * 100, 4):.0f}%" title="{esc(rr.jdm(w0 + timedelta(days=7 * k)))}"></i>'
+                            for k, v in enumerate(e["weeks"]))
             excl = ('<span class="hint">روی خود سیستم کنار گذاشته شده است</span>' if e["client_excluded"] and not r.get("exclude")
                     else f'<label><input type="checkbox" name="pex_{j}" data-kx="{esc(key)}" value="1"{" checked" if r.get("exclude") else ""}> کنار گذاشته شود</label>')
             prow += (f'<tr{" class=off" if r.get("exclude") or e["client_excluded"] else ""}><td class="al"><input type="hidden" name="pkey_{j}" value="{esc(key)}">'
                      f'پروژهٔ {fa(e["num"] or 0)}</td>'
-                     f'<td>{_name_input(j, key, r.get("name"))}</td>'
+                     f'<td><input type="text" class="nm" name="pname_{j}" data-k="{esc(key)}" value="{esc(r.get("name") or "")}" maxlength="60" placeholder="نام در گزارش"></td>'
                      f'<td>{_fund_select(f"pfund_{j}", c, r.get("fund"), "طبق قاعدهٔ سیستم")}</td><td>{_date_input(f"pfrom_{j}", r.get("from"))}</td>'
-                     f'<td>{excl}</td>{_row_tail(e, w0)}</tr>')
+                     f'<td>{excl}</td><td class="n">{fa(e["sessions"])}</td>'
+                     f'<td class="n">{rr.jdm(first)} تا {rr.jdm(last)}</td><td><span class="spark">{spark}</span></td>'
+                     f'<td class="n"><span class="sh" style="width:{e["share30"] * 60:.0f}px"></span>{rr.share(e["share30"])}'
+                     f'<span class="hint"> · کل: {rr.share(e["share_all"])}</span></td></tr>')
             j += 1
         psecs += (f'<section><h2>پروژه‌های <bdi class="lat">{esc(sy)}</bdi></h2>{_timeline_html(sy, ps, TL, c)}'
                   f'<table><thead><tr><th>پروژه</th><th>نام در گزارش</th><th>منبع مالی</th><th>از روز</th><th>کنار گذاشتن</th><th>نشست‌ها</th>'
@@ -540,9 +517,10 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
                  'و بلندی‌اش مصرف همهٔ آن سیستم در همان روز، نسبت به پرکارترین روز سیستم در این بازه. رنگ‌های هر ستون سهم پروژه‌ها از همان روز است. '
                  'پروژه‌هایی که در جدول یک نام بگیرند، یک پروژه شمرده می‌شوند و یک رنگ می‌گیرند؛ نامی که می‌نویسید و کادر «کنار گذاشته شود» همان لحظه '
                  'در نمودار دیده می‌شوند، حتی پیش از ذخیره. پروژهٔ کنارگذاشته هاشور خاکستری دارد. با بردن نشانگر روی هر ستون، تاریخ و سهم و نشست‌های '
-                 'هر پروژه در همان روز دیده می‌شود. بینندهٔ هر سیستم هم در صفحهٔ «دسترسی‌ها»ی خودش به پروژه‌های همان سیستم نام می‌دهد، '
-                 'و نامی که او بگذارد همین‌جا دیده می‌شود.</p>'
-                 + _span_bar() + '</section>' + psecs)
+                 'هر پروژه در همان روز دیده می‌شود.</p>'
+                 '<div class="tlbar"><span>بازهٔ نمودارها:</span>'
+                 + "".join(f'<button type="button" data-span="{k}" aria-pressed="{"true" if k == "30" else "false"}">{SPAN_LABEL[k]}</button>' for k, _, _ in SPANS)
+                 + '</div></section>' + psecs)
     if not psecs:
         psecs = ('<section><h2>پروژه‌ها</h2><p>هنوز هیچ سیستمی فهرست پروژه‌هایش را نفرستاده است. هر سیستم پس از یک بار <code>git pull</code> '
                  'در پوشهٔ ابزار، از نوبت بعدی ارسال آن را می‌فرستد.</p></section>')
@@ -615,8 +593,6 @@ def apply_form(form, systems, account_ids):
         if SEP in k and k.split(SEP, 1)[0] in systems:
             r = rule(f"pfund_{i}", f"pfrom_{i}") or {}
             nm = g(f"pname_{i}")[:60]
-            if f"pname0_{i}" in form and nm == g(f"pname0_{i}")[:60]:  # not edited on this copy of the page: keep what is stored now
-                nm = (old["projects"].get(k) or {}).get("name") or ""
             v = {**r, **({"name": nm} if nm else {}), **({"exclude": True} if g(f"pex_{i}") else {})}
             if v:
                 prj[k] = v
@@ -626,66 +602,6 @@ def apply_form(form, systems, account_ids):
     prj = {k: ({kk: vv for kk, vv in v.items() if kk not in ("fund", "from")} if v.get("fund") not in ids else v) for k, v in prj.items()}
     prj = {k: v for k, v in prj.items() if v}
     return {"funds": funds, "default_name": g("fdef")[:60] or old["default_name"], "projects": prj, "systems": sysr, "accounts": accr}, bad
-
-
-# ---------------------------------------------------------------- a viewer of one system names its projects (2026-10-08)
-def viewer_projects(conn, sy, now):
-    """The part of /access a viewer of one system sees about its projects: the chart, and a table where each project gets a
-    name. Only that system's projects, and nothing about sources, from-days or leaving out, which stay the owner's."""
-    c = load()
-    esc, fa = rr.esc, rr.fa
-    projects, w0 = projects_overview(conn, now)
-    ps = sorted((e for e in projects.values() if e["system"] == sy), key=lambda e: e["last"] or "", reverse=True)
-    head = f'<section><h2>پروژه‌های <bdi class="lat">{esc(sy)}</bdi></h2>'
-    if not any(e["pid"] for e in ps):
-        return (head + '<p>هنوز فهرست پروژه‌های این سیستم به سرور نرسیده است. اگر ابزار ارسال روی سیستم کهنه است، یک بار <code>git pull</code> '
-                'در پوشهٔ ابزار بزنید؛ از نوبت بعدی ارسال، پروژه‌ها این‌جا می‌آیند.</p></section>')
-    rows, j = "", 0
-    for e in ps:
-        if not e["pid"]:
-            rows += (f'<tr class="off"><td class="first">پروژهٔ نامعلوم</td><td class="hint" data-label=""><span class="v">نشست‌هایی که پروژه‌شان هنوز نرسیده است</span></td>'
-                     f'{_row_tail(e, w0)}</tr>')
-            continue
-        key = f"{sy}{SEP}{e['pid']}"
-        r = c["projects"].get(key) or {}
-        off = r.get("exclude") or e["client_excluded"]
-        rows += (f'<tr{" class=off" if off else ""}><td class="al first"><input type="hidden" name="pkey_{j}" value="{esc(key)}">پروژهٔ {fa(e["num"] or 0)}'
-                 + ('<br><span class="hint">کنار گذاشته شده</span>' if off else "")
-                 + f'</td><td data-label="نام در گزارش">{_name_input(j, key, r.get("name"))}</td>{_row_tail(e, w0)}</tr>')
-        j += 1
-    TL = projects_timeline(conn, now)
-    return (head + '<p class="hint">پروژه‌های این سیستم با نام مستعار آمده‌اند، چون نام پوشه‌ها هرگز از سیستم بیرون نمی‌آید. از روی نمودار و زمان کار '
-            'بشناسیدشان و برای هر کدام نامی بنویسید؛ نام فقط روی همین سرور می‌ماند و صاحب حساب هم آن را می‌بیند. دو پروژه با یک نام، یک پروژه شمرده می‌شوند '
-            'و در نمودار یک رنگ می‌گیرند. نامی که می‌نویسید پیش از ذخیره هم در نمودار دیده می‌شود.</p>'
-            + _span_bar() + '<form method="post" action="/access"><input type="hidden" name="do" value="pnames">'
-            + _timeline_html(sy, ps, TL, c).replace("<h3>تنظیم پروژه‌ها</h3>", "<h3>نام پروژه‌ها</h3>")
-            + f'<table><thead><tr><th>پروژه</th><th>نام در گزارش</th><th>نشست‌ها</th><th>نخستین و آخرین کار</th><th>۱۲ هفتهٔ اخیر</th>'
-            f'<th>سهم از مصرف سیستم در ۳۰ روز اخیر</th></tr></thead><tbody>{rows}</tbody></table>'
-            '<div class="fp-save" style="position:static;background:none"><button type="submit">ذخیرهٔ نام‌ها</button></div></form></section>')
-
-
-def apply_names(form, system, pids):
-    """The names a viewer of `system` posted; `pids` = that system's known projects. Everything else in funds.json stays.
-    Returns (new settings, how many names changed)."""
-    c = load()
-    n, i = 0, 0
-    while (form.get(f"pkey_{i}") or "").strip():
-        k = form[f"pkey_{i}"].strip()
-        sy, _, pid = k.partition(SEP)
-        nm = (form.get(f"pname_{i}") or "").strip()[:60]
-        if sy == system and pid in pids and nm != (form.get(f"pname0_{i}") or "").strip()[:60]:
-            v = dict(c["projects"].get(k) or {})
-            if nm:
-                v["name"] = nm
-            else:
-                v.pop("name", None)
-            if v:
-                c["projects"][k] = v
-            else:
-                c["projects"].pop(k, None)
-            n += 1
-        i += 1
-    return c, n
 
 
 # ---------------------------------------------------------------- one resolver per build, kept while nothing changes
