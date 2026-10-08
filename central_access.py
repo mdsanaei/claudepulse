@@ -317,6 +317,40 @@ def login_page(css, msg=None, nxt="/", name="", note=None):
             '<p class="hint">نام کاربری و گذرواژه را صاحب گزارش می‌دهد. مرورگر شما را ۹۰ روز به خاطر می‌سپارد.</p></div></div></body></html>')
 
 
+def _flash(msg):
+    if not msg:
+        return ""
+    kind, body = msg
+    return f'<div class="fp-msg {"ok" if kind == "ok" else "err"}">{body}</div>'
+
+
+def _sec_me(me, via):
+    """«ورود شما»: who is signed in, and the form to change the password."""
+    if via == "session":
+        mine = (f'<p>با نام کاربری <bdi class="lat"><b>{rr.esc(me["name"])}</b></bdi> وارد شده‌اید. '
+                '<a href="/logout">خروج از این مرورگر</a></p>'
+                '<form class="pwf" method="post" action="/access"><input type="hidden" name="do" value="pw">'
+                '<label>گذرواژهٔ کنونی <input type="password" name="cur" autocomplete="current-password" required></label>'
+                '<label>گذرواژهٔ تازه <input type="password" name="new" autocomplete="new-password" minlength="8" required></label>'
+                '<label>تکرار آن <input type="password" name="new2" autocomplete="new-password" minlength="8" required></label>'
+                '<button class="b pri" type="submit">عوض کردن گذرواژه</button></form>'
+                '<p class="hint">گذرواژهٔ تازه دست‌کم ۸ نویسه باشد. مرورگرهای دیگری که با آن وارد شده‌اند، وارد می‌مانند.</p>')
+    else:
+        mine = ('<p>با پیوند قدیمی کلیددار وارد شده‌اید، نه با گذرواژه. برای ورود با گذرواژه، از '
+                '<a href="/logout">این‌جا خارج شوید</a> و با نام کاربری خودتان وارد شوید.</p>')
+    return f'<section><h2>ورود شما</h2>{mine}</section>'
+
+
+def viewer_page(css, nav, me, scope, projects, js, msg=None):
+    """/access for a viewer (2026-10-08): their own password and, for a viewer of one system, that system's projects to name
+    (`projects`, central_funds.viewer_projects, with its script `js`). No other system's name appears here."""
+    ln = datetime.now()
+    sub = (f'گذرواژهٔ شما و نام پروژه‌های سیستم <bdi class="lat">{rr.esc(scope)}</bdi>.' if scope else 'گذرواژهٔ شما.')
+    return (_head("دسترسی‌ها", css) + nav +
+            f'<h1>دسترسی‌ها</h1><p class="sub">{sub} {rr.jfull(ln)}، ساعت {rr.hm(ln)}</p>'
+            f'{_flash(msg)}{_sec_me(me, "session")}{projects}</div>{COPY_JS}{js}</body></html>')
+
+
 def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None):
     """/access: the owner's own sign-in, the viewers, the systems, and the old links.
     systems: [{name, key, last (UTC datetime or None)}]; ago(minutes) -> Persian."""
@@ -329,25 +363,9 @@ def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None):
         t = datetime.fromisoformat(s.replace("Z", "+00:00"))
         return esc(ago((now - t).total_seconds() / 60))
 
-    flash_html = ""
-    if msg:
-        kind, body = msg
-        flash_html = f'<div class="fp-msg {"ok" if kind == "ok" else "err"}">{body}</div>'
+    flash_html = _flash(msg)
 
-    # sign-in of the owner
-    if via == "session":
-        mine = (f'<p>با نام کاربری <bdi class="lat"><b>{esc(me["name"])}</b></bdi> وارد شده‌اید. '
-                '<a href="/logout">خروج از این مرورگر</a></p>'
-                '<form class="pwf" method="post" action="/access"><input type="hidden" name="do" value="pw">'
-                '<label>گذرواژهٔ کنونی <input type="password" name="cur" autocomplete="current-password" required></label>'
-                '<label>گذرواژهٔ تازه <input type="password" name="new" autocomplete="new-password" minlength="8" required></label>'
-                '<label>تکرار آن <input type="password" name="new2" autocomplete="new-password" minlength="8" required></label>'
-                '<button class="b pri" type="submit">عوض کردن گذرواژه</button></form>'
-                '<p class="hint">گذرواژهٔ تازه دست‌کم ۸ نویسه باشد. مرورگرهای دیگری که با آن وارد شده‌اند، وارد می‌مانند.</p>')
-    else:
-        mine = ('<p>با پیوند قدیمی کلیددار وارد شده‌اید، نه با گذرواژه. برای ورود با گذرواژه، از '
-                '<a href="/logout">این‌جا خارج شوید</a> و با نام کاربری خودتان وارد شوید.</p>')
-    sec_me = f'<section><h2>ورود شما</h2>{mine}</section>'
+    sec_me = _sec_me(me, via)
 
     # viewers
     sysnames = [s["name"] for s in systems]
@@ -370,7 +388,8 @@ def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None):
     opts = '<option value="">همهٔ سیستم‌ها</option>' + "".join(f'<option value="{esc(s)}">فقط {esc(s)}</option>' for s in sysnames)
     sec_v = ('<section><h2>بیننده‌ها</h2><p class="hint">هر بیننده با نام کاربری و گذرواژهٔ خودش وارد می‌شود. بیننده‌ای که فقط یک سیستم را می‌بیند، '
              'روزها، مدل‌ها، نشست‌ها و ابزارهای همان سیستم را می‌بیند و فهرست سیستم‌ها، صفحهٔ وضعیت سیستم‌ها و نام سیستم‌های دیگر را نمی‌بیند؛ '
-             'سقف هفتگی و پیش‌بینی را مثل همه برای کل حساب می‌بیند. هیچ بیننده‌ای منابع مالی، پروژه‌های کنارگذاشته و این صفحه را نمی‌بیند.</p>'
+             'سقف هفتگی و پیش‌بینی را مثل همه برای کل حساب می‌بیند، و در صفحهٔ «دسترسی‌ها»ی خودش به پروژه‌های همان سیستم نام می‌دهد. '
+             'هر بیننده گذرواژه‌اش را خودش عوض می‌کند. هیچ بیننده‌ای منابع مالی، بیننده‌های دیگر و کلید سیستم‌ها را نمی‌بیند.</p>'
              f'{vtable}<form class="add" method="post" action="/access"><input type="hidden" name="do" value="vadd">'
              '<label>نام کاربری <input class="lt" type="text" name="name" pattern="[a-z0-9][a-z0-9._-]{1,31}" required placeholder="مثلاً viewer1" '
              'autocapitalize="none" spellcheck="false"></label>'
