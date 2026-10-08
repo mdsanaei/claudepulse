@@ -39,11 +39,10 @@ sessions is filed under «<system> · کنارگذاشته» instead of the syst
 show (the engine's hide_projects) but not out of the limit, the estimate and the forecast, and say how much was left out.
 An owner can count them in again with ?x=all (the link in the picker); a share key always sees them left out.
 
-Funding sources (2026-10-07, central_funds.py): the owner's page /funds, «منابع مالی و پروژه‌ها», names the sources that pay
-for the account and says which project, system or account each one pays for; the report then has the tab «منابع مالی» and
-the picker a select «منبع مالی» (?f=) that limits every tab to one source. Projects are known only by a salted hash their
-system sends with each session, shown as «پروژهٔ n»; the same page can leave a project out, like central_sync.py --exclude.
-Everything about funds is the owner's: a share key sees neither the tab, the select nor the page.
+Projects (central_funds.py): each system sends a salted hash of every session's project, shown as «پروژهٔ n» of that system.
+On the page /funds, «نام‌گذاری پروژه‌ها», the owner names or leaves out any system's projects, and a viewer of one system only
+that system's (2026-10-08); the report's tab «پروژه‌ها», which every viewer sees, gives each project's share of the usage and
+its % of the weekly limit. The funding sources that sat above the projects until 2026-10-08 were dropped at the owner's word.
 """
 import argparse
 import hmac
@@ -219,31 +218,28 @@ def systems():
 
 
 def central_variant(params):
-    """(x, s, m, a, f): «all» when the left-out projects are counted in, the one system the page is limited to (`?s=`,
-    2026-10-07), «new» for the «what if» view (`?m=new`, the same day), the account when it is not the default one (`?a=`,
-    the same day), and the one funding source the page is limited to (`?f=`, the same day; owner only); None for the default
-    page (every system, left-out projects left out, real models, the default account, every source)."""
+    """(x, s, m, a): «all» when the left-out projects are counted in, the one system the page is limited to (`?s=`,
+    2026-10-07), «new» for the «what if» view (`?m=new`, the same day), and the account when it is not the default one (`?a=`,
+    the same day); None for the default page (every system, left-out projects left out, real models, the default account).
+    A fifth part, one funding source (`?f=`), was dropped with the sources on 2026-10-08."""
     x = "all" if params.get("x") == "all" else None
     sy = params.get("s")
     sy = sy if sy and sy in systems() else None
     m = "new" if params.get("m") == "new" else None
     a = rs.chosen_account(params)
-    f = params.get("f")
-    c = cf.load()
-    f = f if f and cf.active(c) and f in cf.names(c) else None
-    return (x, sy, m, a, f) if x or sy or m or a or f else None
+    return (x, sy, m, a) if x or sy or m or a else None
 
 
 def vparts(var):
-    """A variant as (x, s, m, a, f); a key saved before the «what if» view, the accounts or the funds reads with None for
-    what it lacks."""
-    v = tuple(var or ())
-    return v + (None,) * (5 - len(v))
+    """A variant as (x, s, m, a); a key saved before the «what if» view or the accounts reads with None for what it lacks,
+    and one saved while the funding sources existed loses its fifth part."""
+    v = tuple(var or ())[:4]
+    return v + (None,) * (4 - len(v))
 
 
 def var_params(var):
-    x, sy, m, a, f = vparts(var)
-    return {"x": x, "s": sy, "m": m, "a": a, "f": f}
+    x, sy, m, a = vparts(var)
+    return {"x": x, "s": sy, "m": m, "a": a}
 
 
 def var_account(var):
@@ -253,9 +249,9 @@ def var_account(var):
 def central_settings_for(var):
     """The left-out projects are hidden unless counted in; with one system chosen, every other system is hidden too. The
     limit, the official number, the estimate and the forecast stay the account's: the engine hides rows only from what a page
-    shows. With funding sources defined, every build says which source each response belongs to (the tab «منابع مالی»), and a
-    page of one source shows only its responses (`keep_row`)."""
-    x, sy, m, a, f = vparts(var)
+    shows. Once systems have sent their projects, every build says which project each response belongs to, by the name given
+    on /funds or the alias (`group_of`, the engine's funds_block: the tab «پروژه‌ها»)."""
+    x, sy, m, a = vparts(var)
     s = eng.load_settings()
     if m == "new":
         s["scenario"] = "new"
@@ -267,14 +263,11 @@ def central_settings_for(var):
             hide.append(p)
     if hide:
         s["hide_projects"] = hide
-    c = cf.load()
-    if cf.shown(c):
-        with PUSH_LOCK:
-            seq = PUSH["seq"]
-        R = cf.resolver(lambda: eng.open_ledger(rs.LEDGER[0]), rs.accounts()["default"], seq)
-        s["group_of"], s["sub_of"], s["group_names"] = R.group, R.sub, cf.names(c)
-        if f:
-            s["keep_row"] = lambda r: R.group(r) == f
+    with PUSH_LOCK:
+        seq = PUSH["seq"]
+    R = cf.resolver(lambda: eng.open_ledger(rs.LEDGER[0]), seq)
+    if R.smap:
+        s["group_of"] = R.sub
     return s
 
 
@@ -292,14 +285,9 @@ _page_data = rs.page_data
 def central_page_data(params, now):
     data, key, error = _page_data(params, now)
     sy = systems()
-    x, only, _, _, f = vparts(key[4])
-    data["central"] = {"systems": sy, "excluded_counted": x == "all", "only": only}
-    if getattr(ROLE, "v", None) != "owner":  # the funding sources are the owner's (Q7 of private/funding-sources-design.md)
-        data.pop("funds", None)
-        if data.get("trend_weeks"):
-            data["trend_weeks"] = [{k: v for k, v in w.items() if k != "by_group"} for w in data["trend_weeks"]]
-    elif f:
-        data["central"]["fund"] = cf.names(cf.load()).get(f)
+    x, only, _, _ = vparts(key[4])
+    data["central"] = {"systems": sy, "excluded_counted": x == "all", "only": only,
+                       "can_name": getattr(ROLE, "v", None) == "owner" or bool(getattr(ROLE, "scope", None))}  # may open /funds
     if isinstance(data.get("validity"), dict):
         data["validity"] = dict(data["validity"], systems_included=sy)
     scope = getattr(ROLE, "scope", None)
@@ -328,7 +316,7 @@ _nav_html = rs.nav_html
 def central_nav_html(params, key, now, fname, error=None):
     # no «خلاصهٔ سیستم» toggle: the central ledger has no project names to hide, and hiding systems would leave nothing
     out = re.sub(r'<a class="tog"[^>]*>.*?</a>', "", _nav_html(params, key, now, fname, error), count=1)
-    x, only, _, _, fsel = vparts(key[4])
+    x, only, _, _ = vparts(key[4])
     sy = systems()
     owner = getattr(ROLE, "v", None) == "owner"
     scope = getattr(ROLE, "scope", None)
@@ -342,15 +330,6 @@ def central_nav_html(params, key, now, fname, error=None):
         pick = (f'<label class="syspick" style="display:inline-flex;gap:8px;align-items:center"><span class="lab">سیستم</span>'
                 f'<select aria-label="سیستم" onchange="location.href=this.value+{keep}">{o}</select></label>')
         out = out.replace("</form>", "</form>" + pick, 1)
-    c = cf.load()
-    if owner and cf.active(c):  # one funding source's report (2026-10-07), like the system select
-        cur = rs.same_period(key, "full")
-        o = "".join(f'<option value="{html.escape(rs.q(dict(cur, f=v or None), "/"))}"{" selected" if (v or None) == fsel else ""}>{html.escape(lab)}</option>'
-                    for v, lab in [("", "همهٔ منابع")] + list(cf.names(c).items()))
-        keep = "(/^#tab-[a-z]+$/.test(location.hash)?location.hash:'')"
-        pick = (f'<!--keep--><label class="fundpick" style="display:inline-flex;gap:8px;align-items:center"><span class="lab">منبع مالی</span>'
-                f'<select aria-label="منبع مالی" onchange="location.href=this.value+{keep}">{o}</select></label><!--/keep-->')
-        out = out.replace("<!--r1-->", pick + "<!--r1-->", 1)
     if owner and any(p.endswith(MARK) for p in projects_all()):
         on = x != "all"
         href = rs.q(dict(rs.same_period(key, "full"), x=None if not on else "all"), "/")
@@ -360,8 +339,9 @@ def central_nav_html(params, key, now, fname, error=None):
                 f'{"☑" if on else "☐"} کنار گذاشتن نتایج پروژه‌های غیرمرتبط</a><!--/keep-->')
         out = out.replace("<!--r2-->", link, 1)
     # the other pages and «خروج» on a row of their own (2026-10-08: on the first row they pushed it onto a second line)
-    funds = ('<!--keep--><a class="tog sys" href="/funds" title="منبع‌های مالی، قاعده‌ها، و نام و کنار گذاشتن پروژه‌ها">منابع مالی و پروژه‌ها</a><!--/keep-->'
-             if owner else "")
+    funds = ('<!--keep--><a class="tog sys" href="/funds" title="'
+             + ("نام دادن به پروژه‌های هر سیستم و کنار گذاشتن پروژه‌های غیرمرتبط" if owner else "نام دادن به پروژه‌های این سیستم و کنار گذاشتن پروژه‌های غیرمرتبط")
+             + '">نام‌گذاری پروژه‌ها</a><!--/keep-->' if owner or scope else "")
     via = getattr(ROLE, "via", None)
     tip = ("بیننده‌ها، کلید سیستم‌ها و گذرواژهٔ شما" if owner else "گذرواژهٔ شما، بیننده‌ها و کلید این سیستم" if scope else "گذرواژهٔ شما")
     access = f'<a class="tog sys" href="/access" title="{tip}">دسترسی‌ها</a>' if owner or via == "session" else ""
@@ -377,11 +357,11 @@ _file_name = rs.file_name
 
 
 def central_file_name(data, key, view):
-    only, f = vparts(key[4])[1], vparts(key[4])[4]
+    only = vparts(key[4])[1]
     name = _file_name(data, key, view)
     if only:
         name = name[:-5] + "-" + re.sub(r"[^A-Za-z0-9_-]", "_", only) + ".html"
-    return name[:-5] + "-fund-" + re.sub(r"[^A-Za-z0-9_-]", "_", f) + ".html" if f else name
+    return name
 
 
 _render = rs.render
@@ -390,13 +370,9 @@ _render = rs.render
 def central_render(params, download=False):
     params = {k: v for k, v in params.items() if k not in ("view", "k")}
     out, fname = _render(params, download)
-    var = vparts(central_variant(params))
-    only, f = var[1], var[4]
+    only = vparts(central_variant(params))[1]
     if only:  # the heading says it too, so a saved or printed page cannot be taken for the whole account
         out = out.replace("</h1>", f' <span class="only">· فقط سیستم «{html.escape(only)}»</span></h1>', 1)
-    if f and getattr(ROLE, "v", None) == "owner":
-        fn = cf.names(cf.load()).get(f) or f
-        out = out.replace("</h1>", f' <span class="only"><!--keep-->· فقط منبع مالی «{html.escape(fn)}»<!--/keep--></span></h1>', 1)
     parts = re.split(r"(<!--keep-->.*?<!--/keep-->)", out, flags=re.S)
     for i in range(0, len(parts), 2):  # odd parts are kept as written: they mean «project», not «system»
         for a, b in WORDS:
@@ -489,8 +465,8 @@ def store_excluded(system, rows, nproj, nbytes=0, client=None):
 
 
 def store_projects(system, rows, nbytes=0, client=None):
-    """A system's sessions with the hash of their project (2026-10-07): which sessions are one project, for the panel /funds and
-    the funding sources. A session of a project left out in the panel is filed as left out at once."""
+    """A system's sessions with the hash of their project (2026-10-07): which sessions are one project, for the page /funds and
+    the tab «پروژه‌ها». A session of a project left out on /funds is filed as left out at once."""
     with rs.LOCK:
         conn = eng.open_ledger(rs.LEDGER[0])
         try:
@@ -520,15 +496,16 @@ def store_projects(system, rows, nbytes=0, client=None):
         if moved:
             PUSH["snap"] = True
             PUSH["min_ts"] = "2000-01-01T00:00:00.000Z"
-        elif first and cf.shown(c) and (PUSH["min_ts"] is None or first < PUSH["min_ts"]):
-            PUSH["min_ts"] = first  # those responses may now belong to another source
+        elif first and (PUSH["min_ts"] is None or first < PUSH["min_ts"]):
+            PUSH["min_ts"] = first  # those responses may now belong to another project
     return n
 
 
-def save_funds(form):
-    """The panel /funds was posted: save it, file the projects left out there, and build every page again."""
-    sy = systems()
-    new, bad = cf.apply_form(form, sy, rs.accounts()["ids"])
+def save_funds(form, scope=None):
+    """The page /funds was posted: save it, file the projects left out there, and build every page again. A viewer of one
+    system (`scope`) changes only that system's projects."""
+    sy = [scope] if scope else systems()
+    new = cf.apply_form(form, sy)
     with rs.LOCK:
         conn = eng.open_ledger(rs.LEDGER[0])
         try:
@@ -555,7 +532,6 @@ def save_funds(form):
     with PUSH_LOCK:
         PUSH["seq"] += 1
     rs.WAKE.set()
-    return bad
 
 
 def store(system, table, rows, nbytes=0, client=None):
@@ -957,14 +933,15 @@ def systems_page(now_utc=None):
             f'{verdict}<div class="tiles">{tiles}</div>{table}{notes}</div>{SYS_JS}</body></html>')
 
 
-def funds_page(params):
-    msg = "saved" if params.get("saved") else (f"{rr.fa(int(params['bad']))} روز درست نوشته نشده بود و ثبت نشد؛ بقیهٔ تغییرها ذخیره شد. "
-                                               "روز را شمسی و به شکل 1405-07-01 بنویسید." if (params.get("bad") or "").isdigit() else None)
-    nav = (f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><a href="/#tab-funds">زبانهٔ «منابع مالی»</a>'
-           '<span class="sp"></span><a class="tog" href="/access">دسترسی‌ها</a><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>')
+def funds_page(params, scope=None):
+    """«نام‌گذاری پروژه‌ها»: every system's projects for the owner, one system's for a viewer of that system (2026-10-08)."""
+    msg = "saved" if params.get("saved") else None
+    nav = (f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><a href="/#tab-funds">زبانهٔ «پروژه‌ها»</a>'
+           '<span class="sp"></span><a class="tog" href="/access">دسترسی‌ها</a>'
+           + ("" if scope else '<a class="tog" href="/systems">وضعیت سیستم‌ها</a>') + '</nav>')
     conn = eng.open_ledger(rs.LEDGER[0])
     try:
-        return cf.panel_page(conn, systems(), rs.accounts()["accounts"], datetime.now(), SYS_CSS, nav, msg)
+        return cf.panel_page(conn, ([scope] if scope in systems() else []) if scope else systems(), datetime.now(), SYS_CSS, nav, msg, scope)
     finally:
         conn.close()
 
@@ -986,7 +963,9 @@ def access_page(params, user, via, base, role="owner", scope=None):
     names = all_system_names() if who == "owner" else [scope] if who == "scoped" else []
     S = [{"name": n, "key": by.get(n), "last": _utc((pushes.get(n) or {}).get("last_push_utc"))} for n in names]
     nav = (f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span>'
-           '<a class="tog" href="/funds">منابع مالی و پروژه‌ها</a><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>' if who == "owner" else
+           '<a class="tog" href="/funds">نام‌گذاری پروژه‌ها</a><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>' if who == "owner" else
+           f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span>'
+           '<a class="tog" href="/funds">نام‌گذاری پروژه‌ها</a></nav>' if who == "scoped" else
            f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a></nav>')
     return ca.access_page(SYS_CSS, nav, user, via, S, len(k["owner"]) + len(k["share"]), base, ago, ca.take_flash(params.get("m")),
                           who=who, scope=scope)
@@ -1145,15 +1124,17 @@ class Handler(rs.Handler):
                 return self._send(403, locked_page())
             return self._send(200, access_page(params, user, via, self._base(), role, scope))
         if scope:  # a viewer of one system: every page is that system's, and the pages about all systems are closed
-            if u.path in ("/status", "/systems", "/funds"):
+            if u.path == "/funds":  # that system's projects only (2026-10-08)
+                return self._send(200, funds_page(params, scope))
+            if u.path in ("/status", "/systems"):
                 return self._send(403, locked_page())
             if scope not in systems():
                 return self._send(200, empty_page())
-            rest = {k: v for k, v in params.items() if k not in ("x", "f", "s")}
+            rest = {k: v for k, v in params.items() if k not in ("x", "s")}
             rest["s"] = scope
             self.path = u.path + "?" + urllib.parse.urlencode(rest)
-        elif role != "owner" and ("x" in params or "f" in params):  # only the owner may count the left-out projects in, or see a source
-            rest = urllib.parse.urlencode({k: v for k, v in params.items() if k not in ("x", "f")})
+        elif role != "owner" and "x" in params:  # only the owner may count the left-out projects in
+            rest = urllib.parse.urlencode({k: v for k, v in params.items() if k != "x"})
             self.path = u.path + ("?" + rest if rest else "")
         if u.path == "/status":
             if role != "owner":
@@ -1240,20 +1221,21 @@ class Handler(rs.Handler):
         return self._send(303, "", headers={"Location": "/access?m=" + ca.flash(kind, body)})
 
     def post_funds(self):
-        """The panel's form. Owner cookie only; the cookie is SameSite=Lax, so another site cannot post it, and a browser's
-        Origin, when sent, must be this host."""
-        if self._auth()[0] != "owner" or not self._same_origin():
+        """The form of /funds: the owner, or a viewer of one system for that system's projects. The cookies are SameSite=Lax,
+        so another site cannot post it, and a browser's Origin, when sent, must be this host."""
+        role, scope = self._auth()[:2]
+        if not (role == "owner" or scope) or not self._same_origin():
             return self._send(403, locked_page())
         n = int(self.headers.get("Content-Length") or 0)
         if n <= 0 or n > 2 * 1024 * 1024:
             return self._send(400, "")
         form = {k: v[-1] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True).items()}
         try:
-            bad = save_funds(form)
+            save_funds(form, None if role == "owner" else scope)
         except Exception:
             eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} central funds save FAILED\n{traceback.format_exc()}")
             return self._send(500, locked_page())
-        return self._send(303, "", headers={"Location": "/funds?" + ("bad=" + str(bad) if bad else "saved=1")})
+        return self._send(303, "", headers={"Location": "/funds?saved=1"})
 
 
 def setup(data_dir):

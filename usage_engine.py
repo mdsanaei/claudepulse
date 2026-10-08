@@ -1318,9 +1318,8 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
     """The last `count` Claude windows up to the one holding `end_at`, each with every project's usage (2026-10-07): the trend
     chart of the comparison tab. Each window is calibrated on its own, as the period pages' «هفته‌های این بازه» are, so its
     % points are the ones that window's own limit counted. `recs` (loaded by the caller, sorted) are extended backwards
-    from the ledger when they do not reach the first window. With `group` (the central server's funding sources) each window
-    also gets `by_group`, every source's usage, counted over every project not hidden whatever `keep_row` keeps."""
-    keep = settings.get("keep_row")
+    from the ledger when they do not reach the first window. With `group` (the central server's projects, funds_block) each
+    window also gets `by_group`, every group's usage, counted over every project not hidden."""
     ws0 = compute_window(now, 0, live, settings)[0]
     last = math.floor((min(end_at, now) - timedelta(seconds=1) - ws0) / timedelta(days=7))
     wins = [(ws0 + timedelta(days=7 * k), ws0 + timedelta(days=7 * (k + 1))) for k in range(last - count + 1, last + 1)]
@@ -1352,14 +1351,13 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
     for wa, wb in wins:
         lo, hi = bisect.bisect_left(tss, wa), bisect.bisect_left(tss, min(wb, now))
         vis = [r for r in allr[lo:hi] if r["proj"] not in hide]
-        rs = vis if keep is None else [r for r in vis if keep(r)]
         if not vis and not out:
             continue  # before the ledger's first record
         cal = calibrate(wa, wb, now, snaps, events, allr, cost_range)
         u = cal["usd_per_pct"]
         bp = collections.defaultdict(float)
         lost = collections.defaultdict(float)  # what the old models cost beyond the newer ones (chart «مدل قدیمی در هفته‌های اخیر»)
-        for r in rs:
+        for r in vis:
             n = names.get(r["proj"], short(r["proj"]))
             bp[n] += r["cost"]
             if r["cost0"] > r["cs"]:
@@ -1496,7 +1494,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     settings, showr = shown_rows(settings, recs, af)
     hide = hidden_projects(settings)
     cur_all = [r for r in recs if start <= r["ts"] < end and r["ts"] <= now]
-    vis = [r for r in cur_all if r["proj"] not in hide]  # every funding source's rows, for the funds block
+    vis = [r for r in cur_all if r["proj"] not in hide]  # for the funds block
     cur = [r for r in cur_all if showr(r)]  # what the report shows; the limit, the rate and the forecast use cur_all
     prev = [r for r in recs if prev_start <= r["ts"] < start and showr(r)]
     for r in cur + prev:
@@ -1784,23 +1782,20 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
 
 
 def shown_rows(settings, recs, af):
-    """(settings, shown): which loaded records a page shows. Not those of a hidden project (hidden_projects), and, when the
-    central server has set `keep_row` (one funding source's page, 2026-10-07), only the ones it keeps. The efficiency analysis
-    reads tool calls, compactions and API errors by session, so `_sessions` gets the sessions left: one account's, one
-    source's. The limit, the rate and the forecast never use this: they are the account's."""
+    """(settings, shown): which loaded records a page shows: not those of a hidden project (hidden_projects). The efficiency
+    analysis reads tool calls, compactions and API errors by session, so with one account chosen `_sessions` gets that
+    account's sessions. The limit, the rate and the forecast never use this: they are the account's. (A `keep_row` hook for
+    one funding source's page, 2026-10-07, went with the sources on 2026-10-08.)"""
     hide = hidden_projects(settings)
-    keep = settings.get("keep_row")
-    if af.sel or keep:
-        settings = dict(settings, _sessions={r["sess"] for r in recs if keep is None or keep(r)})
-    if keep is None:
-        return settings, lambda r: r["proj"] not in hide
-    return settings, lambda r: r["proj"] not in hide and keep(r)
+    if af.sel:
+        settings = dict(settings, _sessions={r["sess"] for r in recs})
+    return settings, lambda r: r["proj"] not in hide
 
 
 def funds_block(rows, prev_rows, settings, names, wfun, weeks):
-    """Usage by funding source (2026-10-07, private/funding-sources-design.md): `settings["group_of"]` (set by the central
-    server) says which source a record belongs to, `group_names` names them in order, `sub_of` names the record's project as
-    the owner calls it. In % of the weekly limit when every record has a rate (each its own window's on a period page), else
+    """Usage by group: `settings["group_of"]`, set by the central server, says which group a record belongs to; since
+    2026-10-08 a group is a project, by the name given on the server's page /funds or its alias (the tab «پروژه‌ها»; until
+    then a funding source). Optional: `group_names` names and orders the groups, `sub_of` splits each into named parts. In % of the weekly limit when every record has a rate (each its own window's on a period page), else
     API-equivalent dollars; shares are of API-equivalent dollars, as everywhere else."""
     g_of, sub_of = settings["group_of"], settings.get("sub_of") or (lambda r: None)
     order = list(settings.get("group_names") or {})
@@ -1842,7 +1837,7 @@ def funds_block(rows, prev_rows, settings, names, wfun, weeks):
                        "last": b["last"].strftime(FMT) if b["last"] else None,
                        "prev_cost_usd": round(pb["cost"], 2) if pb else 0, "prev_pct_points": round(pb["pct"], 3) if pb and have_w else (0 if have_w else None),
                        "prev_share": round(pb["cost"] / ptot, 4) if pb and ptot else 0,
-                       "by_system": {n: round(v, 3) for n, v in sorted(b["sys"].items(), key=lambda kv: -kv[1])},
+                       "by_system": {n: round(v, 3) for n, v in sorted((b["sys"] or (pb or {}).get("sys") or {}).items(), key=lambda kv: -kv[1])},
                        "by_project": [{"name": n, "value": round(x[0], 3), "cost_usd": round(x[1], 2), "systems": sorted(x[2])}
                                       for n, x in sorted(b["sub"].items(), key=lambda kv: -kv[1][0])]})
     return {"unit": "pct" if have_w else "usd", "groups": groups, "total_cost_usd": round(tot, 2),

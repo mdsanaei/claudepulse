@@ -15,9 +15,9 @@ row was sent with goes as a hash without a salt (usage_engine.account_id), the s
 each account's limit apart (2026-10-07).
 
 Each session also goes with a salted hash of its project (session_projects, 2026-10-07): never the project's name, only
-which sessions belong to one project, so the server's panel «منابع مالی و پروژه‌ها» can show this system's projects under
-aliases like «پروژهٔ ۳», let the owner tell them apart by when and how much they were used, give each one a funding source
-and leave one out. The name stays on this computer.
+which sessions belong to one project, so the server's page «نام‌گذاری پروژه‌ها» can show this system's projects under
+aliases like «پروژهٔ ۳», tell them apart by when and how much they were used, name them or leave one out, and the
+report give each project's share. The name stays on this computer.
 
 A project left out (--exclude, for work that has nothing to do with what the central report is for) is still sent, as
 numbers like the rest, together with the hashed list of its sessions: the account's weekly limit counts it, so the server

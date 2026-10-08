@@ -1,37 +1,30 @@
-"""Funding sources on the central report (2026-10-07, private/funding-sources-design.md).
-
-The owner pays for one Claude account from several places: a university research fund, a company, his own pocket. This
-module lets the central report split the usage by who pays for it, in % of the weekly limit, and keeps every setting in one
-page of the central site, «منابع مالی و پروژه‌ها» (/funds, owner key only), instead of commands on each system.
-
-Which source a response belongs to is worked out when a page is built, never stored, so a rule set today moves past usage
-too from the date it names. The most specific rule wins: a project of a system, then a whole system, then a whole account,
-then the default source «شخصی» (its name can be changed). Each rule may have a first Jalali day; before it the next rule
-down applies.
+"""The projects of each system on the central report (2026-10-07; cut down to the projects alone on 2026-10-08).
 
 The server never learns a project's name. Each system sends, for every session, a salted hash of its project
 (central_sync.session_projects), so the server knows which sessions are one project and shows it under an alias, «پروژهٔ n»
-of that system, numbered in order of first use; the owner tells them apart by when and how much they were used, and may
-give each one a name, which is kept on the server only. A project given the same name on two systems is counted as one.
-The same page leaves a project out of the central report («کنار گذاشته شود»), as central_sync.py --exclude does on a system.
+of that system, numbered in order of first use. On the page /funds, «نام‌گذاری پروژه‌ها», a project can be given a name,
+which is kept on the server only, or be left out of the central report («کنار گذاشته شود»), as central_sync.py --exclude
+does on a system. A project given the same name on two systems is counted as one. The owner sees and sets every system's
+projects there; a viewer of one system (central_access, `scope`) sees and sets only that system's.
 
-Settings: DIR/funds.json. Tables in the central ledger: session_projects (system, session, project hash) and project_alias.
+The report's tab «پروژه‌ها» (`funds` in the data, built by the engine's funds_block with `group_of` = the project's name)
+gives each project's share of the usage and its % of the weekly limit. Until 2026-10-08 this module also split the usage by
+funding source, with rules per system and per account; the owner dropped that layer: he works out who pays from the
+projects' shares himself.
+
+Settings: DIR/funds.json ({"projects": {"<system>|<project hash>": {name, exclude}}}). Tables in the central ledger:
+session_projects (system, session, project hash) and project_alias.
 """
-import html
 import json
 import os
-import secrets
 import threading
 from datetime import datetime, timedelta
 
-import jalali
 import report_render as rr
 import usage_engine as eng
 
 FILE = [None]
-DEFAULT = "_"          # the id of the default source
 SEP = "|"              # "<system>|<project hash>", the key of a project in funds.json
-MAX_FUNDS = 12
 MARK = [" · کنارگذاشته"]  # central_server.MARK, set again by its setup()
 
 
@@ -42,13 +35,10 @@ def ensure_schema(conn):
 
 # ---------------------------------------------------------------- settings
 def load():
+    """funds.json; the sources, rules and from-days of the funding layer dropped on 2026-10-08 are ignored if still there."""
     c = eng.load_json(FILE[0], None) or {}
-    funds = [{"id": str(f["id"]), "name": str(f["name"]).strip()} for f in c.get("funds") or []
-             if isinstance(f, dict) and f.get("id") and str(f.get("name") or "").strip()]
-    return {"funds": funds, "default_name": str(c.get("default_name") or "").strip() or "شخصی",
-            "projects": {k: v for k, v in (c.get("projects") or {}).items() if isinstance(v, dict)},
-            "systems": {k: v for k, v in (c.get("systems") or {}).items() if isinstance(v, dict)},
-            "accounts": {k: v for k, v in (c.get("accounts") or {}).items() if isinstance(v, dict)}}
+    return {"projects": {k: {kk: v[kk] for kk in ("name", "exclude") if v.get(kk)}
+                         for k, v in (c.get("projects") or {}).items() if isinstance(v, dict)}}
 
 
 def save(c):
@@ -65,22 +55,6 @@ def stamp():
         return None
 
 
-def active(c):
-    """Whether the report splits by source at all: only once the owner has defined one besides the default."""
-    return bool(c["funds"])
-
-
-def shown(c):
-    """Whether the report gets the tab «منابع مالی»: once a source is defined, or a project named (2026-10-08: with names but
-    no source the names were shown nowhere; the tab then holds one source, the default, and its projects by name)."""
-    return active(c) or any(v.get("name") for v in c["projects"].values())
-
-
-def names(c):
-    """{id: name} in the order the report shows them: the owner's sources, then the default one."""
-    return {**{f["id"]: f["name"] for f in c["funds"]}, DEFAULT: c["default_name"]}
-
-
 def panel_excluded(c, system):
     """The project hashes of `system` the owner left out in the panel."""
     return {k.split(SEP, 1)[1] for k, v in c["projects"].items() if v.get("exclude") and k.split(SEP, 1)[0] == system}
@@ -95,47 +69,23 @@ def panel_sessions(conn, c, system):
     return {s for s, p in conn.execute("SELECT session, pid FROM session_projects WHERE system=?", (system,)) if p in pids}
 
 
-def day(s):
-    """A Jalali day as local midnight, or None for an empty or wrong one."""
-    try:
-        return jalali.jdate(*jalali.parse_jdate(s)) if s else None
-    except (ValueError, TypeError):
-        return None
-
-
-# ---------------------------------------------------------------- which source a response belongs to
+# ---------------------------------------------------------------- which project a response belongs to
 class Resolver:
-    """Built for each page build from funds.json and the session map; `group(r)` and `sub(r)` read an engine record."""
+    """Built from funds.json and the session map; `sub(r)` names an engine record's project as the report shows it."""
 
-    def __init__(self, conn, c, default_account, mark):
+    def __init__(self, conn, c, mark):
         ensure_schema(conn)
         self.mark = mark
-        self.default_account = default_account
         self.smap = {(sy, s): p for sy, s, p in conn.execute("SELECT system, session, pid FROM session_projects")}
         self.alias = {(sy, p): n for sy, p, n in conn.execute("SELECT system, pid, num FROM project_alias")}
-        ids = {f["id"] for f in c["funds"]}
-
-        def rule(v):
-            f = v.get("fund")
-            return (f, day(v.get("from"))) if f in ids else None
-        self.prj = {tuple(k.split(SEP, 1)): rule(v) for k, v in c["projects"].items() if SEP in k and rule(v)}
-        self.sysr = {k: rule(v) for k, v in c["systems"].items() if rule(v)}
-        self.accr = {k: rule(v) for k, v in c["accounts"].items() if rule(v)}
         self.pname = {tuple(k.split(SEP, 1)): str(v.get("name")).strip() for k, v in c["projects"].items()
                       if SEP in k and str(v.get("name") or "").strip()}
 
     def base(self, proj):
         return proj[:-len(self.mark)] if proj.endswith(self.mark) else proj
 
-    def group(self, r):
-        sy = self.base(r["proj"])
-        pid = self.smap.get((sy, r["sess"]))
-        for x in (self.prj.get((sy, pid)) if pid else None, self.sysr.get(sy), self.accr.get(r.get("acct") or self.default_account)):
-            if x and (x[1] is None or r["ts"] >= x[1]):
-                return x[0]
-        return DEFAULT
-
     def sub(self, r):
+        """The owner's name for the project (the same name on two systems is one project), else «SYS · پروژهٔ n»."""
         sy = self.base(r["proj"])
         pid = self.smap.get((sy, r["sess"]))
         if not pid:
@@ -433,19 +383,9 @@ h3{font-size:1rem;margin:18px 0 6px}
 </style>"""
 
 
-def _fund_select(name, c, cur, none_label):
-    o = f'<option value=""{" selected" if not cur else ""}>{html.escape(none_label)}</option>'
-    o += "".join(f'<option value="{html.escape(f["id"])}"{" selected" if f["id"] == cur else ""}>{html.escape(f["name"])}</option>' for f in c["funds"])
-    return f'<select name="{name}">{o}</select>'
-
-
-def _date_input(name, v):
-    return (f'<input type="text" class="d" name="{name}" value="{html.escape(v or "")}" placeholder="از آغاز" inputmode="numeric" '
-            'pattern="[0-9۰-۹]{4}[-/][0-9۰-۹]{1,2}[-/][0-9۰-۹]{1,2}" title="روز شمسی، مانند 1405-07-01؛ خالی یعنی از آغاز">')
-
-
-def panel_page(conn, systems, accounts, now, css, nav, msg=None):
-    """The page /funds: sources, rules for a whole system or account, and every project of every system."""
+def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
+    """The page /funds, «نام‌گذاری پروژه‌ها»: every project of `systems` (the owner: all of them; a viewer of one system: that
+    one), with its chart, name and «کنار گذاشته شود»."""
     c = load()
     esc, fa = rr.esc, rr.fa
     projects, w0 = projects_overview(conn, now)
@@ -455,34 +395,6 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
         msg_html = '<div class="fp-msg ok">ذخیره شد. صفحه‌های گزارش با این تنظیمات از نو ساخته می‌شوند؛ نخستین بار چند ثانیه طول می‌کشد.</div>'
     elif msg:
         msg_html = f'<div class="fp-msg err">{esc(msg)}</div>'
-
-    rows = ""
-    for i, f in enumerate(c["funds"]):
-        rows += (f'<tr><td><input type="hidden" name="fid_{i}" value="{esc(f["id"])}"><input type="text" class="nm" name="fname_{i}" value="{esc(f["name"])}" maxlength="60"></td>'
-                 f'<td><label><input type="checkbox" name="fdel_{i}" value="1"> حذف</label></td></tr>')
-    rows += ('<tr><td><input type="text" class="nm" name="fnew" value="" maxlength="60" placeholder="نام منبع تازه، مانند فاند دانشگاه"></td>'
-             '<td class="hint">با ذخیره افزوده می‌شود</td></tr>')
-    rows += (f'<tr><td><input type="text" class="nm" name="fdef" value="{esc(c["default_name"])}" maxlength="60"></td>'
-             '<td class="hint">منبع پیش‌فرض: هر مصرفی که هیچ قاعده‌ای نگرفته است</td></tr>')
-    funds_sec = (f'<section><h2>منبع‌های مالی</h2><p class="hint">با حذف یک منبع، قاعده‌هایش هم پاک می‌شوند و مصرف آن به قاعدهٔ بعدی یا منبع پیش‌فرض می‌رسد.</p>'
-                 f'<table><thead><tr><th>نام</th><th></th></tr></thead><tbody>{rows}</tbody></table></section>')
-
-    srows = ""
-    for i, sy in enumerate(systems):
-        r = c["systems"].get(sy) or {}
-        srows += (f'<tr><td><input type="hidden" name="sname_{i}" value="{esc(sy)}"><bdi class="lat">{esc(sy)}</bdi></td>'
-                  f'<td>{_fund_select(f"sfund_{i}", c, r.get("fund"), "بی‌قاعده")}</td><td>{_date_input(f"sfrom_{i}", r.get("from"))}</td></tr>')
-    arows = ""
-    for i, a in enumerate(accounts):
-        r = c["accounts"].get(a["id"]) or {}
-        arows += (f'<tr><td><input type="hidden" name="aid_{i}" value="{esc(a["id"])}">{esc(a["name"])}'
-                  + (f' <span class="hint">({esc(a["plan"])})</span>' if a.get("plan") else "")
-                  + f'</td><td>{_fund_select(f"afund_{i}", c, r.get("fund"), "بی‌قاعده")}</td><td>{_date_input(f"afrom_{i}", r.get("from"))}</td></tr>')
-    rules_sec = ('<section><h2>قاعده برای کل یک سیستم یا کل یک حساب</h2><p class="hint">همهٔ مصرف آن سیستم یا حساب، از روزی که می‌نویسید، سهم منبعی است که انتخاب می‌کنید؛ '
-                 'مگر پروژه‌ای که در جدول پروژه‌ها منبع جدایی گرفته است. روز را شمسی بنویسید، مانند 1405-07-01؛ خالی یعنی از آغاز.</p>'
-                 f'<table><thead><tr><th>سیستم</th><th>منبع مالی</th><th>از روز</th></tr></thead><tbody>{srows}</tbody></table>'
-                 + (f'<table style="margin-top:14px"><thead><tr><th>حساب</th><th>منبع مالی</th><th>از روز</th></tr></thead><tbody>{arows}</tbody></table>' if arows else "")
-                 + '</section>')
 
     psecs = ""
     j = 0
@@ -494,7 +406,7 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
         prow = ""
         for e in ps:
             if not e["pid"]:
-                prow += (f'<tr class="off"><td>پروژهٔ نامعلوم</td><td colspan="4" class="hint">نشست‌هایی که سیستم هنوز پروژه‌شان را نفرستاده است '
+                prow += (f'<tr class="off"><td>پروژهٔ نامعلوم</td><td colspan="2" class="hint">نشست‌هایی که سیستم هنوز پروژه‌شان را نفرستاده است '
                          f'(ابزار ارسال آن سیستم کهنه است، یا هنوز نوبت ارسالش نرسیده)</td>'
                          f'<td class="n">{fa(e["sessions"])}</td><td></td><td></td><td class="n">{rr.share(e["share30"])}</td></tr>')
                 continue
@@ -509,14 +421,13 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
             prow += (f'<tr{" class=off" if r.get("exclude") or e["client_excluded"] else ""}><td class="al"><input type="hidden" name="pkey_{j}" value="{esc(key)}">'
                      f'پروژهٔ {fa(e["num"] or 0)}</td>'
                      f'<td><input type="text" class="nm" name="pname_{j}" data-k="{esc(key)}" value="{esc(r.get("name") or "")}" maxlength="60" placeholder="نام در گزارش"></td>'
-                     f'<td>{_fund_select(f"pfund_{j}", c, r.get("fund"), "طبق قاعدهٔ سیستم")}</td><td>{_date_input(f"pfrom_{j}", r.get("from"))}</td>'
                      f'<td>{excl}</td><td class="n">{fa(e["sessions"])}</td>'
                      f'<td class="n">{rr.jdm(first)} تا {rr.jdm(last)}</td><td><span class="spark">{spark}</span></td>'
                      f'<td class="n"><span class="sh" style="width:{e["share30"] * 60:.0f}px"></span>{rr.share(e["share30"])}'
                      f'<span class="hint"> · کل: {rr.share(e["share_all"])}</span></td></tr>')
             j += 1
         psecs += (f'<section><h2>پروژه‌های <bdi class="lat">{esc(sy)}</bdi></h2>{_timeline_html(sy, ps, TL, c)}'
-                  f'<table><thead><tr><th>پروژه</th><th>نام در گزارش</th><th>منبع مالی</th><th>از روز</th><th>کنار گذاشتن</th><th>نشست‌ها</th>'
+                  f'<table><thead><tr><th>پروژه</th><th>نام در گزارش</th><th>کنار گذاشتن</th><th>نشست‌ها</th>'
                   f'<th>نخستین و آخرین کار</th><th>۱۲ هفتهٔ اخیر</th><th>سهم از مصرف سیستم در ۳۰ روز اخیر</th></tr></thead><tbody>{prow}</tbody></table></section>')
     if psecs:
         psecs = ('<section><h2>شناختن پروژه‌ها</h2><p class="hint">زیر نام هر سیستم، نمودار «مصرف پروژه‌ها در طول زمان» آمده است. هر ستون یک روز یا شش ساعت است '
@@ -527,88 +438,42 @@ def panel_page(conn, systems, accounts, now, css, nav, msg=None):
                  '<div class="tlbar"><span>بازهٔ نمودارها:</span>'
                  + "".join(f'<button type="button" data-span="{k}" aria-pressed="{"true" if k == "30" else "false"}">{SPAN_LABEL[k]}</button>' for k, _, _ in SPANS)
                  + '</div></section>' + psecs)
-    if not psecs:
-        psecs = ('<section><h2>پروژه‌ها</h2><p>هنوز هیچ سیستمی فهرست پروژه‌هایش را نفرستاده است. هر سیستم پس از یک بار <code>git pull</code> '
-                 'در پوشهٔ ابزار، از نوبت بعدی ارسال آن را می‌فرستد.</p></section>')
+    else:
+        psecs = ('<section><h2>پروژه‌ها</h2><p>هنوز ' + ("این سیستم" if scope else "هیچ سیستمی") + ' فهرست پروژه‌هایش را نفرستاده است. '
+                 'هر سیستم پس از یک بار <code>git pull</code> در پوشهٔ ابزار، از نوبت بعدی ارسال آن را می‌فرستد.</p></section>')
 
-    intro = ('<p class="fp-intro">مصرف هر پاسخ با این ترتیب به یک منبع نسبت داده می‌شود: اول منبع پروژه، بعد قاعدهٔ سیستم، بعد قاعدهٔ حساب، و اگر هیچ‌کدام نبود، منبع پیش‌فرض. '
-             'پروژه‌ها با نام مستعار آمده‌اند، چون نام پوشه‌ها هرگز از سیستم‌ها بیرون نمی‌آید؛ از روی زمان کار و مقدار مصرف شناخته می‌شوند، و هر نامی که بنویسید '
-             'فقط روی همین سرور می‌ماند. پروژه‌ای که روی دو سیستم دنبال می‌شود، اگر روی هر دو یک نام بگیرد، در گزارش یک‌جا شمرده می‌شود. '
-             'قاعده‌ها هنگام ساختن گزارش اعمال می‌شوند، پس مصرف گذشته را هم از روزی که می‌نویسید جابه‌جا می‌کنند. '
-             'نام پروژه‌ها و سهم هر منبع در زبانهٔ «منابع مالی» گزارش دیده می‌شود، که فقط شما آن را می‌بینید.</p>')
-    form = (f'<form method="post" action="/funds">{funds_sec}{rules_sec}{psecs}'
+    intro = ('<p class="fp-intro">پروژه‌ها با نام مستعار آمده‌اند، چون نام پوشه‌ها هرگز از سیستم‌ها بیرون نمی‌آید؛ از روی زمان کار و مقدار مصرف شناخته می‌شوند، '
+             'و هر نامی که بنویسید فقط روی همین سرور می‌ماند. پروژه‌ای که روی دو سیستم دنبال می‌شود، اگر روی هر دو یک نام بگیرد، در گزارش یک‌جا شمرده می‌شود. '
+             'سهم هر پروژه از مصرف، با همین نام‌ها، در زبانهٔ «پروژه‌ها»ی گزارش دیده می‌شود و همهٔ بینندگان آن را می‌بینند. '
+             'پروژهٔ کنارگذاشته در هیچ سهمی شمرده نمی‌شود، ولی در سقف هفتگی و پیش‌بینی، که برای کل حساب است، می‌ماند.</p>')
+    if scope:
+        intro += f'<p class="fp-intro">این صفحه فقط پروژه‌های سیستم <bdi class="lat">{esc(scope)}</bdi> را نشان می‌دهد و فقط همان‌ها را تغییر می‌دهد.</p>'
+    form = (f'<form method="post" action="/funds">{psecs}'
             '<div class="fp-save"><button type="submit">ذخیره</button><span>همهٔ تغییرهای این صفحه با هم ذخیره می‌شوند.</span></div></form>')
-    ln = now
+    title = f"پروژه‌های {scope}" if scope else "نام‌گذاری پروژه‌ها"
     return ("<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"<title>منابع مالی و پروژه‌ها</title>{rr.font_css('/font/vazirmatn.woff2')}{css}{PANEL_CSS}</head><body><div class=wrap>{nav}"
-            f'<h1>منابع مالی و پروژه‌ها</h1><p class="sub">{rr.jfull(ln)}، ساعت {rr.hm(ln)}</p>{msg_html}{intro}{form}</div>{TIMELINE_JS}</body></html>')
+            f"<title>{esc(title)}</title>{rr.font_css('/font/vazirmatn.woff2')}{css}{PANEL_CSS}</head><body><div class=wrap>{nav}"
+            f'<h1>{esc(title)}</h1><p class="sub">{rr.jfull(now)}، ساعت {rr.hm(now)}</p>{msg_html}{intro}{form}</div>{TIMELINE_JS}</body></html>')
 
 
-def apply_form(form, systems, account_ids):
-    """The posted panel -> (new settings, the number of days that were not valid and were left out)."""
-    old = load()
-    bad = 0
-
+def apply_form(form, systems):
+    """The posted panel -> the new settings. Only projects of `systems` change (a viewer of one system posts for that system
+    alone); every other project keeps what it had, as does a project not on the page (a system gone quiet)."""
     def g(k):
         return (form.get(k) or "").strip()
-    funds = []
-    for i in range(MAX_FUNDS * 2):
-        fid = g(f"fid_{i}")
-        if not fid:
-            continue
-        if g(f"fdel_{i}"):
-            continue
-        name = g(f"fname_{i}")[:60] or next((f["name"] for f in old["funds"] if f["id"] == fid), "")
-        if name:
-            funds.append({"id": fid, "name": name})
-    if g("fnew") and len(funds) < MAX_FUNDS:
-        funds.append({"id": "f" + secrets.token_hex(4), "name": g("fnew")[:60]})
-    ids = {f["id"] for f in funds}
-
-    def when(k):
-        nonlocal bad
-        v = g(k)
-        if not v:
-            return None
-        if day(v) is None:
-            bad += 1
-            return None
-        y, m, d = jalali.parse_jdate(v)
-        return f"{y:04d}-{m:02d}-{d:02d}"
-
-    def rule(fk, dk):
-        f = g(fk)
-        return {"fund": f, "from": when(dk)} if f in ids else None
-    sysr = {}
-    for i in range(len(systems) + 50):
-        sy = g(f"sname_{i}")
-        if sy and sy in systems:
-            r = rule(f"sfund_{i}", f"sfrom_{i}")
-            if r:
-                sysr[sy] = r
-    accr = {}
-    for i in range(len(account_ids) + 20):
-        a = g(f"aid_{i}")
-        if a and a in account_ids:
-            r = rule(f"afund_{i}", f"afrom_{i}")
-            if r:
-                accr[a] = r
-    prj = {k: v for k, v in old["projects"].items()}  # projects not on the page (a system gone quiet) keep their settings
+    prj = dict(load()["projects"])
     i = 0
     while g(f"pkey_{i}"):
         k = g(f"pkey_{i}")
         if SEP in k and k.split(SEP, 1)[0] in systems:
-            r = rule(f"pfund_{i}", f"pfrom_{i}") or {}
             nm = g(f"pname_{i}")[:60]
-            v = {**r, **({"name": nm} if nm else {}), **({"exclude": True} if g(f"pex_{i}") else {})}
+            v = {**({"name": nm} if nm else {}), **({"exclude": True} if g(f"pex_{i}") else {})}
             if v:
                 prj[k] = v
             else:
                 prj.pop(k, None)
         i += 1
-    prj = {k: ({kk: vv for kk, vv in v.items() if kk not in ("fund", "from")} if v.get("fund") not in ids else v) for k, v in prj.items()}
-    prj = {k: v for k, v in prj.items() if v}
-    return {"funds": funds, "default_name": g("fdef")[:60] or old["default_name"], "projects": prj, "systems": sysr, "accounts": accr}, bad
+    return {"projects": prj}
 
 
 # ---------------------------------------------------------------- one resolver per build, kept while nothing changes
@@ -616,15 +481,15 @@ _RES = {"key": None, "r": None}
 _RES_LOCK = threading.Lock()
 
 
-def resolver(conn_factory, default_account, seq):
+def resolver(conn_factory, seq):
     """The Resolver for the current funds.json and session map; rebuilt after a save or a push."""
-    key = (stamp(), seq, default_account)
+    key = (stamp(), seq)
     with _RES_LOCK:
         if _RES["key"] == key:
             return _RES["r"]
     conn = conn_factory()
     try:
-        r = Resolver(conn, load(), default_account, MARK[0])
+        r = Resolver(conn, load(), MARK[0])
     finally:
         conn.close()
     with _RES_LOCK:
