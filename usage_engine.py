@@ -1316,8 +1316,9 @@ def model_time(per, a, b, upto, names, wfun):
 
 def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, names, count=8, af=None, group=None):
     """The last `count` Claude windows up to the one holding `end_at`, each with every project's usage (2026-10-07): the trend
-    chart of the comparison tab. Each window is calibrated on its own, as the period pages' «هفته‌های این بازه» are, so its
-    % points are the ones that window's own limit counted. `recs` (loaded by the caller, sorted) are extended backwards
+    chart of the comparison tab. Each window is calibrated on its own, as the period pages' «هفته‌های این بازه» are. Since
+    2026-10-09 its % points are of that window's capacity: one weekly limit, plus one for each free reset used in it
+    (`limit_pct_points` keeps them in weekly limits). `recs` (loaded by the caller, sorted) are extended backwards
     from the ledger when they do not reach the first window. With `group` (the central server's projects, funds_block) each
     window also gets `by_group`, every group's usage, counted over every project not hidden."""
     ws0 = compute_window(now, 0, live, settings)[0]
@@ -1354,7 +1355,8 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
         if not vis and not out:
             continue  # before the ledger's first record
         cal = calibrate(wa, wb, now, snaps, events, allr, cost_range)
-        u = cal["usd_per_pct"]
+        nres = len([x for x in cal["resets"] if x["resumed_at"] <= now])
+        u = cal["usd_per_pct"] * (1 + nres) if cal["usd_per_pct"] else None  # % of the window's capacity (2026-10-09)
         bp = collections.defaultdict(float)
         lost = collections.defaultdict(float)  # what the old models cost beyond the newer ones (chart «مدل قدیمی در هفته‌های اخیر»)
         for r in vis:
@@ -1364,10 +1366,12 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
                 lost[n] += r["cost0"] - r["cs"]
         tot = sum(bp.values())
         lt = sum(lost.values())
-        out.append({"start": wa.strftime(FMT), "end": wb.strftime(FMT), "partial": wb > now, "usd_per_pct": round(u, 2) if u else None,
+        out.append({"start": wa.strftime(FMT), "end": wb.strftime(FMT), "partial": wb > now,
+                    "usd_per_pct": round(cal["usd_per_pct"], 2) if u else None, "usd_per_capacity_pct": round(u, 4) if u else None,
                     "calibration": None if not u else {"official": "measured"}.get(cal["source"], cal["source"]),
                     "cost_usd": round(tot, 2), "pct_points": round(tot / u, 2) if u else None,
-                    "resets": len([x for x in cal["resets"] if x["resumed_at"] <= now]),
+                    "limit_pct_points": round(tot / cal["usd_per_pct"], 2) if u else None,
+                    "resets": nres, "capacity_weeks": 1 + nres,
                     "by_project": {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None}
                                    for k, v in sorted(bp.items(), key=lambda kv: -kv[1])},
                     "lost_usd": round(lt, 2), "lost_pct_points": round(lt / u, 3) if u else None,
@@ -1518,6 +1522,10 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     cal = calibrate(start, end, now, snaps, events, recs, cost_range0)
     in_win, valid_in, chosen, fallback = cal["in_win"], cal["valid_in"], cal["chosen"], cal["fallback"]
     usd_per_pct, spread = cal["usd_per_pct"], cal["spread"]
+    # the window's capacity (2026-10-09): one weekly limit, plus one for each free reset used in it by now. The meter, the
+    # estimate and the forecast stay in % of the weekly limit; every other % of the page is of this capacity (`ucap` per 1 %).
+    kcap = 1 + len([x for x in cal["resets"] if x["resumed_at"] <= now])
+    ucap = usd_per_pct * kcap if usd_per_pct else None
     hours_left = max(0.0, (end - now).total_seconds() / 3600)
     upto_ = min(end, now + timedelta(microseconds=1))
     base = max([start] + [x["resumed_at"] for x in cal["resets"] if x["resumed_at"] <= now])
@@ -1577,7 +1585,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         projects.append({
             "slug": p, "name": names.get(p, short(p)), "sessions": len({r["sess"] for r in rs}), "responses": len(rs),
             "tokens": tok(rs), "cost_usd": round(c, 2), "cost_share": round(c / total_cost, 4) if total_cost else 0,
-            "est_pct_points": round(c / usd_per_pct, 2) if usd_per_pct else None,
+            "est_pct_points": round(c / ucap, 2) if ucap else None,
             "subagent_cost_share": round(sum(r["cost"] for r in rs if r["sub"]) / c, 4) if c else 0,
             "token_share": None,
             "models_cost_usd": {k: round(v, 2) for k, v in sorted(mc.items(), key=lambda kv: -kv[1])},
@@ -1610,7 +1618,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
             bp[names.get(r["proj"], short(r["proj"]))] += r["cost"]
         dc = sum(r["cost"] for r in rs)
         days.append({"from": d.strftime("%Y-%m-%d %H:%M"), "to": nd.strftime("%Y-%m-%d %H:%M"), "cost_usd": round(dc, 2),
-                     "est_pct_points": round(dc / usd_per_pct, 2) if usd_per_pct else None,
+                     "est_pct_points": round(dc / ucap, 2) if ucap else None,
                      "by_project_cost_usd": {k: round(v, 2) for k, v in bp.items()}})
         d = nd
     hours = [0.0] * 24
@@ -1637,7 +1645,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
             "first_activity": min(r["ts"] for r in rs).strftime("%Y-%m-%d %H:%M"),
             "last_activity": max(r["ts"] for r in rs).strftime("%Y-%m-%d %H:%M"), "cost_usd": round(c, 2),
             "responses": len(rs), "subagent_cost_share": round(sum(r["cost"] for r in rs if r["sub"]) / c, 4) if c else 0,
-            "est_pct_points": round(c / usd_per_pct, 2) if usd_per_pct else None})
+            "est_pct_points": round(c / ucap, 2) if ucap else None})
 
     # additive keys for the renderer (never change the values above)
     first_seen = {}
@@ -1667,11 +1675,12 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         m["projects_cost_usd"] = {names.get(p, short(p)): round(sum(r["cost"] for r in rs if r["model"] == m["model"]), 2)
                                   for p, rs in pc.items() if any(r["model"] == m["model"] for r in rs)}
         m["projects_cost_usd"] = dict(sorted(m["projects_cost_usd"].items(), key=lambda kv: -kv[1]))
-    tokens_breakdown = token_breakdown(cur, names, usd_per_pct)
-    old_models = old_model_rows(cur, names, pricer, settings, usd_per_pct, total_cost)
+    tokens_breakdown = token_breakdown(cur, names, ucap)
+    old_models = old_model_rows(cur, names, pricer, settings, ucap, total_cost)
     segs, assumed = plan_segments(load_plan_history(conn, af), start, end, settings)
     sub_cost = subscription_cost(segs)
-    subscription = subscription_block(segs, assumed, sub_cost, consumed, 100.0, total_cost, sum(pr.get("est_pct_points") or 0 for pr in projects))
+    subscription = subscription_block(segs, assumed, sub_cost, consumed / kcap if consumed is not None else None, 100.0, total_cost,
+                                      sum(pr.get("est_pct_points") or 0 for pr in projects))
     if subscription.get("per_pct_usd") is not None:
         for pr in projects:
             pr["real_cost_usd"] = round((pr["est_pct_points"] or 0) * subscription["per_pct_usd"], 2) if pr.get("est_pct_points") is not None else None
@@ -1739,15 +1748,20 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                                "projects_before_usd": {k: round(v, 2) for k, v in sorted(bp.items(), key=lambda kv: -kv[1])}}
     import efficiency
     data["efficiency"], data["_agent_runs"] = efficiency.analyze(
-        conn, cur, names, titles, pricer, settings, start, min(end, now) if weeks_ago == 0 else end, lambda r: weight(r, usd_per_pct),
+        conn, cur, names, titles, pricer, settings, start, min(end, now) if weeks_ago == 0 else end, lambda r: weight(r, ucap),
         old_models=old_models, span_label=f"{start:%Y-%m-%d %H:%M} to {min(end, now):%Y-%m-%d %H:%M}")
     data["calibration"]["resets"] = resets_public(cal["resets"])
     data["calibration"]["observations"] = cal["observations"]
     data["estimate"]["window_consumed_pct"] = round(consumed, 1) if consumed is not None else None
+    data["capacity"] = {"standard_pct": 100.0, "pct": 100.0 * kcap, "extra_pct": 100.0 * (kcap - 1), "standard_weeks": 1.0,
+                        "weeks": float(kcap), "resets": kcap - 1, "usd_per_pct": round(ucap, 4) if ucap else None,
+                        "consumed_pct": round(consumed / kcap, 1) if consumed is not None else None}
     # the «what if» view (2026-10-07): both sides in every page, so the real one can say what the newer models would have saved
     # and the «what if» one can show what was real behind it
     rnd = lambda v, d=1: round(v, d) if v is not None else None
-    per_real = (subscription_block(segs, assumed, sub_cost, real["consumed"], 100.0, 0, 0) if scen else subscription).get("per_pct_usd")
+    per_real = (subscription_block(segs, assumed, sub_cost, real["consumed"] / kcap if real["consumed"] is not None else None, 100.0, 0, 0)
+                if scen else subscription).get("per_pct_usd")
+    per_real = per_real / kcap if per_real is not None else None  # per weekly-limit point, the unit of the gap below
     sc = scenario_rows(cur, names, (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
     gap = saved(start) if usd_per_pct else None
     el_days = elapsed_h / 24
@@ -1763,16 +1777,28 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     data["scenario"] = sc
     if scen:
         data["chart_line_real"] = meter_line(start, min(end, now), [d["to"] for d in days], cal["resets"], cost_range0, usd_per_pct)
-    data["hidden"] = hidden_block(cur_all, hide, names, (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
-    data["compare"] = compare_data(cur, start, end, now, names, lambda r: weight(r, usd_per_pct), prev, prev_start, start,
-                                   (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
+    data["hidden"] = hidden_block(cur_all, hide, names, (lambda r: 1 / ucap) if ucap else None)
     data["trend_weeks"] = trend_weeks(conn, real_now, live, settings, pricer, recs, snaps, end, hide, names, af=af,
                                       group=settings.get("group_of"))
+    # the previous window in % of its own capacity, at its own rate (until 2026-10-09 it was weighted at this window's rate)
+    pw = next((w for w in data["trend_weeks"] if w["start"] == prev_start.strftime(FMT)), None)
+    uprev = pw["usd_per_capacity_pct"] if pw and pw.get("usd_per_capacity_pct") else ucap
+    pv = lambda c: round(c / uprev, 2) if uprev else None
+    data["previous_week"].update({"pct_points": pv(prev_cost), "usd_per_pct": round(uprev, 4) if uprev else None,
+                                  "capacity_weeks": pw["capacity_weeks"] if pw else 1, "resets": pw["resets"] if pw else 0,
+                                  "own_rate": bool(pw and pw.get("usd_per_capacity_pct"))})
+    for pr in projects:
+        pr["prev_pct_points"] = pv(pr["prev_week_cost_usd"])
+    for pr in idle:
+        pr["prev_pct_points"] = pv(pr["prev_week_cost_usd"])
+    data["compare"] = compare_data(cur, start, end, now, names, lambda r: weight(r, ucap), prev, prev_start, start,
+                                   (lambda r: 1 / uprev) if uprev else None)
     data["project_colors"] = project_colors(conn, names)
     data["account"] = account_block(conn, af, settings)
     if settings.get("group_of"):
         prev_vis = [r for r in recs if prev_start <= r["ts"] < start and r["proj"] not in hide]
-        data["funds"] = funds_block(vis, prev_vis, settings, names, lambda r: weight(r, usd_per_pct), data["trend_weeks"])
+        data["funds"] = funds_block(vis, prev_vis, settings, names,
+                                    lambda r: weight(r, ucap if r["ts"] >= start else uprev), data["trend_weeks"])
         pw = next((w for w in data["trend_weeks"] if w["start"] == prev_start.strftime(FMT)), None)
         if pw and data["funds"]["unit"] == "pct":  # the previous window in its own window's % points, not this one's rate
             for g in data["funds"]["groups"]:
@@ -1975,6 +2001,16 @@ def old_model_rows(cur, names, pricer, settings, upp, total_cost):
     return rows
 
 
+def capacity_block(std, real, capw, a0, b0):
+    """What 100 % means on a page (2026-10-09): the span's capacity in % of one weekly limit, standard (days ÷ 7) and real
+    (a week more for each free reset used in a window it overlaps, by the part it overlaps), and the windows that added to it."""
+    rw = [{"start": a.strftime(FMT), "end": b.strftime(FMT), "resets": k_ - 1,
+           "extra_pct": round(max(0.0, (min(b, b0) - max(a, a0)).total_seconds()) / 86400 / 7 * 100 * (k_ - 1), 2)}
+          for (a, b), k_ in sorted(capw.items()) if k_ > 1 and min(b, b0) > max(a, a0)]
+    return {"standard_pct": round(std, 2), "pct": round(real, 2), "extra_pct": round(real - std, 2),
+            "standard_weeks": round(std / 100, 2), "weeks": round(real / 100, 2), "resets": sum(w["resets"] for w in rw), "reset_windows": rw}
+
+
 def subscription_block(segs, assumed, cost, consumed, capacity, api_value, attributed_pct):
     """Real cost (Q1 of the plan, 2026-10-05): 1 % of the period's capacity costs 1/capacity of what the subscription costs for
     the period; when more than the capacity was used (a reset in the window), the cost is shared by the use instead."""
@@ -2063,8 +2099,9 @@ def custom_bounds(from_j, to_j):
 
 
 def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, extra=None):
-    """Usage over any [ps, pe): a billing month, a Jalali week or month, or a custom range. Each response is turned into % of the
-    weekly limit with the rate of its own Claude window, so periods that cut across windows add up correctly."""
+    """Usage over any [ps, pe): a billing month, a Jalali week or month, or a custom range. Each response is turned into weekly
+    limits with the rate of its own Claude window, so periods that cut across windows add up correctly, and then into % of
+    the period's capacity (capacity_of; since 2026-10-09, before that every % was of one weekly limit)."""
     pricer.learn(conn)
     scen = settings.get("scenario") == "new"
     af = account_scope(conn, settings, now)
@@ -2111,23 +2148,45 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     cur = [r for r in cur_all if showr(r)]
     before = [r for r in recs if pps <= r["ts"] < min(ppe, now) and showr(r)]
     weeks = []
+    capw = {}  # window -> its capacity in weekly limits: 1, plus 1 for each free reset used in it by now (2026-10-09)
     for a, b in windows:
         if b <= lo_need:
             continue
         cal = calibrate(a, b, now, snaps, events, recs, cost_range)
         u = cal["usd_per_pct"]
+        nres = len([x for x in cal["resets"] if x["resumed_at"] <= now])
+        capw[(a, b)] = 1 + nres
         src = None if not u else {"official": "measured"}.get(cal["source"], cal["source"])
         for r in recs:
             if a <= r["ts"] < b and (pps <= r["ts"] < ppe or ps <= r["ts"] < pe):
-                r["w"] = 1 / u if u else None
+                r["w"] = 1 / u if u else None  # weekly limits for now; turned into % of the period's capacity below
         if b <= ps:
             continue  # a window of the previous period only: its rate was needed, its row is not shown
         c = sum(r["cost"] for r in cur if a <= r["ts"] < b)
         weeks.append({"start": a.strftime(FMT), "end": b.strftime(FMT), "overlap_from": max(a, ps).strftime(FMT),
                       "overlap_to": min(b, pe).strftime(FMT), "cost_usd": round(c, 2),
-                      "pct_points": round(c / u, 2) if u else None, "usd_per_pct": round(u, 2) if u else None,
-                      "calibration": src, "resets": len([x for x in cal["resets"] if x["resumed_at"] <= now]),
+                      "pct_points": round(c / u / (1 + nres), 2) if u else None, "limit_pct_points": round(c / u, 2) if u else None,
+                      "usd_per_pct": round(u, 2) if u else None, "capacity_weeks": 1 + nres,
+                      "calibration": src, "resets": nres,
                       "official_last": cal["chosen"]["percent"] if cal["chosen"] and not cal["fallback"] else None})
+
+    def capacity_of(a0, b0):
+        """(standard, real) capacity of [a0, b0) in % of one weekly limit: its days ÷ 7, and the same with each window's part
+        counted once more for every free reset used in that window (the owner's choice, 2026-10-09)."""
+        std = (b0 - a0).total_seconds() / 86400 / 7 * 100
+        real = sum(max(0.0, (min(b, b0) - max(a, a0)).total_seconds()) / 86400 / 7 * 100 * k_ for (a, b), k_ in capw.items())
+        return std, max(real, std)
+
+    cap_std, cap = capacity_of(ps, pe)
+    pcap_std, pcap = capacity_of(pps, ppe) if prev else (0.0, 0.0)
+    limit_pts = sum(r["cost"] * r["w"] for r in cur) if all(r.get("w") is not None for r in cur) else None
+    for r in recs:  # every percentage of the page is of the period's capacity (the owner's choice, 2026-10-09)
+        if r.get("w") is None:
+            continue
+        if ps <= r["ts"] < pe:
+            r["w"] *= 100 / cap
+        elif pcap and pps <= r["ts"] < ppe:
+            r["w"] *= 100 / pcap
     have_w = all(r.get("w") is not None for r in cur)
 
     def pts(rs):
@@ -2222,15 +2281,14 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
                              "est_pct_points": round(sp, 2) if sp is not None else None})
     segs, assumed = plan_segments(hist, ps, pe, settings)
     period_days = (pe - ps).total_seconds() / 86400
-    capacity = period_days / 7 * 100
     sub_cost = subscription_cost(segs, period_days if ptype == "billing" else None)
-    sub = subscription_block(segs, assumed, sub_cost, total_pts, capacity, total_cost, total_pts or 0)
+    sub = subscription_block(segs, assumed, sub_cost, total_pts, 100.0, total_cost, total_pts or 0)
     sc = scenario_rows(cur, names, lambda r: r.get("w"))
-    per_real = (subscription_block(segs, assumed, sub_cost, sc["real_shown_pct"], capacity, 0, 0) if scen else sub).get("per_pct_usd")
+    per_real = (subscription_block(segs, assumed, sub_cost, sc["real_shown_pct"], 100.0, 0, 0) if scen else sub).get("per_pct_usd")
     gap = sc["gap_shown_pct"]
-    sc.update({"mode": "new" if scen else None, "kind": "period", "capacity_pct": round(capacity, 2), "gap_pct_points": gap,
-               "gap_share_of_capacity": round(gap / capacity, 4) if gap is not None and capacity else None,
-               "gap_days_limit": round(gap * 7 / 100, 2) if gap is not None else None, "per_pct_usd": per_real,
+    sc.update({"mode": "new" if scen else None, "kind": "period", "capacity_pct": 100.0, "gap_pct_points": gap,
+               "gap_share_of_capacity": round(gap / 100, 4) if gap is not None else None,
+               "gap_days_limit": round(gap * cap / 100 * 7 / 100, 2) if gap is not None else None, "per_pct_usd": per_real,
                "gap_usd_subscription": round(gap * per_real, 2) if gap is not None and per_real is not None else None})
     if sub.get("per_pct_usd") is not None:
         for pr in projects:
@@ -2260,8 +2318,10 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         "generated_at": now.strftime(FMT),
         "period": period,
         "previous_period": {"start": pps.strftime(FMT), "end": ppe.strftime(FMT), "cost_usd": round(sum(r["cost"] for r in before), 2),
-                            "pct_points": round(prev_pts, 2) if prev_pts is not None else None} if prev else None,
-        "subscription": sub, "equivalent_full_weeks": round(total_pts / 100, 2) if total_pts is not None else None,
+                            "pct_points": round(prev_pts, 2) if prev_pts is not None else None,
+                            "capacity": capacity_block(pcap_std, pcap, capw, pps, ppe)} if prev else None,
+        "subscription": sub, "equivalent_full_weeks": round(limit_pts / 100, 2) if limit_pts is not None else None,
+        "capacity": capacity_block(cap_std, cap, capw, ps, pe),
         "weeks": weeks,
         "totals": {"tokens": {TOKEN_TYPES[i]: sum(r["v"][i] for r in cur) for i in range(5)}, "cost_usd": round(total_cost, 2),
                    "pct_points": round(total_pts, 2) if total_pts is not None else None, "responses": len(cur),
@@ -2573,7 +2633,7 @@ def process_alerts(conn, data, settings, enabled):
             if o["ignored"] or (o["saving_pct_points"] or 0) < thr or kind in sent:
                 continue
             todo.append((kind, f"پروژهٔ {o['project']} با مدل قدیمی {o['model']} کار می‌کند. با {o['successor']} حدود "
-                               f"{o['saving_pct_points']:.0f}% از سقف هفتگی کمتر مصرف می‌شد."))
+                               f"{o['saving_pct_points']:.0f}% از ظرفیت این هفته کمتر مصرف می‌شد."))
     for m, base in ((data.get("prices") or {}).get("provisional") or {}).items():
         kind = f"new-model:{m}"
         if not conn.execute("SELECT 1 FROM alerts_sent WHERE kind=?", (kind,)).fetchone():

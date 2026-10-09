@@ -7,6 +7,7 @@ Stdlib only. Every number shown comes from the data dict or is derived from it h
 """
 import base64
 import collections
+import contextvars
 import datetime as dt
 import functools
 import math
@@ -179,6 +180,49 @@ q(".wb-cd .wb-big").textContent=cd(e-now);q(".wb-cap").textContent=dhm(el)+" ا�
 var t=setInterval(up,1000);up()})();</script>"""
 
 
+# every % of a page other than the weekly meter is of the viewed span's capacity (the owner's choice, 2026-10-09): one weekly
+# limit per 7 days, plus one more for each free reset used in a window. The word for that span is set per render, and the
+# viewer renders in threads, hence a context variable.
+_CW = contextvars.ContextVar("capacity_word", default="هفته")
+
+
+def CW():
+    """«هفته», «ماه» or «بازه»: the span whose capacity the page's percentages are of."""
+    return _CW.get()
+
+
+def cap_word(D):
+    if D.get("kind") not in ("period", "monthly"):
+        return "هفته"
+    return {"billing": "ماه", "shamsi_week": "هفته", "shamsi_month": "ماه"}.get((D.get("period") or {}).get("type", "billing"), "بازه")
+
+
+def capacity_html(D):
+    """The note that this week or period has more than its standard capacity, because a free reset of the weekly limit was
+    used in it (2026-10-09). Nothing when the capacity is the standard one."""
+    CP = D.get("capacity") or {}
+    if (CP.get("extra_pct") or 0) < 0.5:
+        return ""
+    cw = CW()
+    if D.get("kind") not in ("period", "monthly"):
+        n = CP.get("resets") or 1
+        head = f"ظرفیت این هفته {fa(CP['weeks'], 0)} سقف هفتگی است، نه یکی"
+        body = (f"در این پنجره {fa(n)} بار بازنشانی رایگان سقف هفتگی به کار رفته است و هر بازنشانی یک سقف هفتگی کامل به ظرفیت هفته می‌افزاید. "
+                f"ظرفیت استاندارد هر هفته یک سقف است و ظرفیت این هفته {fa(CP['weeks'], 0)} سقف. "
+                "عدد رسمی، برآورد اکنون، آهنگ مصرف و پیش‌بینی همان شمارندهٔ سقف Claude‌اند که پس از بازنشانی از صفر شروع شده است. "
+                "بقیهٔ درصدهای صفحه از ظرفیت افزودهٔ هفته‌اند، پس ۱۰۰٪ در آن‌ها یعنی همهٔ این ظرفیت مصرف شده است.")
+    else:
+        ws_ = [f"{jdm(T(w['start']))} تا {jdm(T(w['end']) - dt.timedelta(minutes=1))}" for w in CP.get("reset_windows") or []]
+        where = ("پنجرهٔ هفتگی " + ws_[0]) if len(ws_) == 1 else ("پنجره‌های هفتگی " + "، ".join(ws_[:-1]) + " و " + ws_[-1])
+        head = f"این {cw} ظرفیتی بیش از ظرفیت استاندارد دارد"
+        body = (f"ظرفیت استاندارد این {cw} {fa(CP['standard_weeks'], 2)} هفتهٔ پر است (شمار روزها تقسیم بر ۷). "
+                f"در {where} بازنشانی رایگان سقف هفتگی به کار رفته است و هر بازنشانی یک سقف هفتگی کامل به ظرفیت همان هفته می‌افزاید؛ "
+                f"سهم این {cw} از این افزوده، به نسبت روزهایی از آن هفته که در این {cw} است، {fa(CP['extra_pct'] / 100, 2)} هفته است. "
+                f"پس ظرفیت این {cw} {fa(CP['weeks'], 2)} هفتهٔ پر است و همهٔ درصدهای صفحه از همین ظرفیت افزوده‌اند: ۱۰۰٪ یعنی همهٔ آن مصرف شده است.")
+    return (f'<div class="callout hidden-note cap-note" role="note"><p class="vl">ظرفیت افزوده</p>'
+            f'<h2>{esc(head)}</h2><p>{esc(body)}</p></div>')
+
+
 def week_usage(g, D):
     """The large usage figure of a Claude window page: the estimate now (or at the end of a past window)."""
     O, now_pct, at_reset, past, fetched = g["O"], g["now_pct"], g["at_reset"], g["past"], g["fetched"]
@@ -195,15 +239,19 @@ def week_usage(g, D):
 
 
 def period_usage(D, plabel, cap):
-    """The large usage figure of a period page: the share of the period's capacity used so far."""
+    """The large usage figure of a period page: the share of the period's capacity used so far (`cap`, in % of one weekly
+    limit; the engine already gives every % of a period in % of it, since 2026-10-09)."""
     t = D["totals"]
     pts = t.get("pct_points")
     if pts is None or not cap:
         return {"label": f"ارزش معادل API این {plabel}", "value": usd(t["cost_usd"])}
     weeks = D.get("equivalent_full_weeks")
     only = (D.get("central") or {}).get("only")
-    return {"label": f"مصرف «{only}» از ظرفیت این {plabel}" if only else f"مصرف از ظرفیت این {plabel}", "value": f"{fa(pts / cap * 100, 1)}٪", "meter": pts / cap * 100,
-            "sub": f"معادل {fa(weeks or 0, 2)} هفتهٔ پر، از ظرفیت {fa(cap / 100, 2)} هفته"}
+    CP = D.get("capacity") or {}
+    extra = (f" ({fa(CP['standard_weeks'], 2)} هفتهٔ استاندارد و {fa(CP['extra_pct'] / 100, 2)} هفتهٔ افزوده از بازنشانی رایگان)"
+             if (CP.get("extra_pct") or 0) >= 0.5 else "")
+    return {"label": f"مصرف «{only}» از ظرفیت این {plabel}" if only else f"مصرف از ظرفیت این {plabel}", "value": f"{fa(pts, 1)}٪", "meter": pts,
+            "sub": f"معادل {fa(weeks or 0, 2)} هفتهٔ پر، از ظرفیت {fa(cap / 100, 2)} هفته{extra}"}
 
 
 def cd_text(seconds):
@@ -348,7 +396,7 @@ def old_rows(D):
 
 def old_text(o, rate_known=True):
     who = f"پروژهٔ {o['project']} با" if o.get("project") else "این سیستم با"
-    sav = (f"حدود {fa(o['saving_pct_points'], 1)} درصد سقف هفتگی ({usd(o['saving_usd'])} ارزش API)" if o.get("saving_pct_points") is not None
+    sav = (f"حدود {fa(o['saving_pct_points'], 1)} درصد از ظرفیت این {CW()} ({usd(o['saving_usd'])} ارزش API)" if o.get("saving_pct_points") is not None
            else f"حدود {usd(o['saving_usd'])} ارزش API ({PR(o['saving_share_of_total'])} از کل)")
     return (f"{who} مدل {o['model']} کار کرده است ({fa(o['responses'])} پاسخ). جانشین این مدل {o['successor']} است و "
             f"همین کار با آن {sav} کمتر مصرف می‌کرد.")
@@ -422,6 +470,11 @@ def _make(D):
         ST = "ok"
     rate = None if ST == "none" else rate_raw
     HAS = bool(rate)
+    # `rate` is 1 % of the weekly meter; `crate` is 1 % of this window's capacity, one limit more for each free reset used in
+    # it (2026-10-09). The meter, the estimate and the forecast use `rate`; every other % of the page uses `crate`.
+    CP = D.get("capacity") or {}
+    kcap = CP.get("weeks") or 1
+    crate = rate * kcap if rate else None
 
     hi = D.get("hours_info") or {}
     off = hi.get("utc_offset_minutes")
@@ -451,7 +504,7 @@ def _make(D):
     def pts_of(usd_, given=None):
         if not rate:
             return None
-        return given if given is not None else usd_ / rate
+        return given if given is not None else usd_ / crate
 
     day_v = [(pts_of(d["cost_usd"], d.get("est_pct_points")) if rate else d["cost_usd"]) for d in days]
     cum = []
@@ -463,10 +516,10 @@ def _make(D):
     if partial_last is None:
         partial_last = bool(days) and T(days[-1]["to"]) > gen
     hour_total = sum(hours_usd)
-    hours_v = [h / rate for h in hours_usd] if rate else list(hours_usd)
+    hours_v = [h / crate for h in hours_usd] if rate else list(hours_usd)
     bands = [sum(hours_usd[b * 4:b * 4 + 4]) for b in range(6)]
     peak3 = sorted(range(24), key=lambda i: -hours_usd[i])[:3] if hour_total > 0 else []
-    heat = heat_rows(D, rate)
+    heat = heat_rows(D, crate)
     models = [m for m in (D.get("models") or []) if m["cost_usd"] > 0]
     zero_models = [m for m in (D.get("models") or []) if m["cost_usd"] <= 0]
     has_proj = (bool(projects) or D.get("view") == "system") and cost_total > 0
@@ -477,8 +530,10 @@ def _make(D):
     has_prev = bool(prev) and pc_prev > 0
     prev_partial = has_prev and X.get("previous_week_has_data") is False
 
+    prate = (prev or {}).get("usd_per_pct") or crate  # the previous window's own 1 % of its capacity
+
     def prev_pts(c):
-        return c / rate if rate else None
+        return c / prate if rate else None
 
     def change_text(p):
         if not has_prev:
@@ -487,7 +542,8 @@ def _make(D):
         if not c:
             return "جدید"
         if rate:
-            return f"{fa(prev_pts(c), 1)}٪ ← {fa(p['est_pct_points'] if p.get('est_pct_points') is not None else p['cost_usd'] / rate, 1)}٪"
+            pp_ = p.get("prev_pct_points") if p.get("prev_pct_points") is not None else prev_pts(c)
+            return f"{fa(pp_, 1)}٪ ← {fa(p['est_pct_points'] if p.get('est_pct_points') is not None else p['cost_usd'] / crate, 1)}٪"
         return f"{usd(c)} ← {usd(p['cost_usd'])}"
 
     if has_prev:
@@ -495,7 +551,10 @@ def _make(D):
         plab = f" ({jdm(T(prev['start']))} تا {jdm(pe)})" if prev.get("start") else ""
         now_word = "این پنجره در کل" if past else "این هفته تا اکنون"
         if rate:
-            prevline = (f"مصرف کل هفتهٔ قبل{plab} {P(pc_prev / rate, 1)} از سقف ({usd(pc_prev)}) بود؛ {now_word} {P(cost_total / rate, 1)} ({usd(cost_total)}) است.")
+            pk = prev.get("capacity_weeks") or 1
+            pcap = f"، که با بازنشانی رایگان {fa(pk)} سقف هفتگی بود" if pk > 1 else ""
+            prevline = (f"مصرف کل هفتهٔ قبل{plab} {P(prev_pts(pc_prev), 1)} از ظرفیت همان هفته{pcap} ({usd(pc_prev)}) بود؛ "
+                        f"{now_word} {P(cost_total / crate, 1)} از ظرفیت این هفته ({usd(cost_total)}) است.")
         else:
             prevline = f"هزینهٔ هفتهٔ قبل{plab} {usd(pc_prev)} بود؛ {now_word} {usd(cost_total)} است."
         if prev_partial:
@@ -521,7 +580,8 @@ def _make(D):
             if not rate:
                 return ("این پنجرهٔ هفتگی پایان یافته و پیش‌بینی ندارد",
                         f"ارزش معادل API کل پنجره {usd(cost_total)} است. ضریب تبدیلی برای تبدیل آن به درصد سقف در دسترس نیست.")
-            body = f"مصرف کل این پنجره حدود {fa(cost_total / rate, 1)} درصد از سقف برآورد می‌شود ({usd(cost_total)} ارزش معادل API). "
+            body = (f"مصرف کل این پنجره حدود {fa(cost_total / crate, 1)} درصد از ظرفیت آن برآورد می‌شود ({usd(cost_total)} ارزش معادل API)"
+                    + (f"؛ ظرفیت این پنجره با {fa(kcap - 1)} بازنشانی رایگان {fa(kcap)} سقف هفتگی است. " if kcap > 1 else ". "))
             if C.get("source") == "limit_hit":
                 body += "عدد رسمی این پنجره ثبت نشده است؛ ضریب تبدیل از لحظهٔ رسیدن به سقف هفتگی ساخته شده، چون مصرف در آن لحظه ۱۰۰ درصد بود."
             elif O and not fallback:
@@ -552,7 +612,7 @@ def _make(D):
     md_ico = {"critical": "warning", "over": "warning", "warning": "warning", "ok": "success", "none": "caution", "past": "info"}[ST]
 
     # ---- shared text
-    unit_col = "از سقف هفتگی (حداکثر)" if HAS else "ارزش معادل API"
+    unit_col = "از ظرفیت هفته" if HAS else "ارزش معادل API"
     sp_ = C.get("spread") or {}
     share_cc = O0.get("claude_code_share_pct")
     snaps = C.get("snapshots_used") or 0
@@ -571,6 +631,10 @@ def _make(D):
     METHOD = [
         ("ارزش معادل API", "هر پاسخ Claude Code بر پایهٔ مدل و نوع توکن (ورودی، خروجی، نوشتن در حافظهٔ نهان، خواندن از آن) با قیمت‌های API به دلار تبدیل می‌شود. این دلار پرداخت واقعی نیست و فقط وزن نسبی مصرف را می‌سنجد."),
         ("تبدیل به درصد سقف", m2),
+        ("درصد شمارنده و درصد ظرفیت", "در این صفحه دو گونه درصد هست. عدد رسمی، برآورد اکنون، آهنگ مصرف و پیش‌بینی درصد شمارندهٔ سقف هفتگی Claude‌اند، "
+                                      "همان که Claude Code نشان می‌دهد. بقیهٔ درصدها (سهم پروژه‌ها، روزها، ساعت‌ها، مدل‌ها و نشست‌ها) از ظرفیت این هفته‌اند: "
+                                      "یک سقف هفتگی، و یک سقف دیگر برای هر بازنشانی رایگانی که در هفته به کار رفته باشد. بدون بازنشانی این دو یکی‌اند. "
+                                      "«سهم از مصرف» چیز سومی است: سهم هر بخش از کل مصرف همین هفته، که جمعش ۱۰۰٪ است."),
         ("برآورد است، نه فرمول رسمی", "Anthropic فرمول وزن‌دهی سقف هفتگی را منتشر نکرده است. قیمت API فقط تقریبی برای وزن مصرف است و ممکن است نسبت واقعی مدل‌ها یا نوع توکن‌ها با آن فرق داشته باشد."),
     ]
     CEN = (D.get("central") or {}).get("systems")
@@ -620,14 +684,15 @@ def _make(D):
     sess_label = (f"همهٔ {fa(len(top))} نشست این {wk} به ترتیب هزینه آمده‌اند." if len(top) >= tot["sessions"]
                   else (f"{PR(top_cost / cost_total)} هزینهٔ {wk} مربوط به این {fa(len(top))} نشست از {fa(tot['sessions'])} نشست است." if cost_total else ""))
     peak_txt = (f"بیشترین مصرف در ساعت‌های {'، '.join(hlab(i) for i in peak3)} بوده است ({PR(sum(hours_usd[i] for i in peak3) / hour_total)} از کل هزینه)." if peak3 else "")
-    if rate and not past and O and any(T(r["resumed_at"]) <= gen for r in (C.get("resets") or [])):
-        ptot_txt = (f"مجموع سهم پروژه‌ها {P(sum_pts, 1)} از سقف یک هفته است. این مجموع مصرف پیش از بازنشانی رایگان میانهٔ پنجره را هم در بر دارد، "
-                    f"پس از عدد رسمی ({P(O['percent'])}) که فقط مصرف پس از بازنشانی را می‌شمارد بیشتر است. ضریب تبدیل کل عدد رسمی را به همین رایانه نسبت می‌دهد؛ "
-                    "اگر دستگاه‌های دیگر هم مصرف داشته‌اند، این درصدها بیش از واقع‌اند، ولی نسبت پروژه‌ها به یکدیگر دقیق است.")
+    if rate and not past and O and kcap > 1:
+        ptot_txt = (f"مجموع سهم پروژه‌ها {P(sum_pts, 1)} از ظرفیت این هفته است، که با بازنشانی رایگان {fa(kcap)} سقف هفتگی است. "
+                    f"این مجموع مصرف پیش از بازنشانی را هم در بر دارد، ولی عدد رسمی ({P(O['percent'])}) فقط مصرف پس از بازنشانی را از یک سقف می‌شمارد. "
+                    "ضریب تبدیل کل عدد رسمی را به همین رایانه نسبت می‌دهد؛ اگر دستگاه‌های دیگر هم مصرف داشته‌اند، این درصدها بیش از واقع‌اند، "
+                    "ولی نسبت پروژه‌ها به یکدیگر دقیق است.")
     elif rate and not past and O:
-        ptot_txt = f"مجموع سهم پروژه‌ها {P(sum_pts, 1)} از سقف است و تقریباً با عدد رسمی کل حساب ({P(O['percent'])}) برابر است، چون ضریب تبدیل کل آن عدد را به همین رایانه نسبت می‌دهد. اگر دستگاه‌های دیگر هم مصرف داشته‌اند، این درصدها بیش از واقع‌اند؛ نسبت پروژه‌ها به یکدیگر دقیق است."
+        ptot_txt = f"مجموع سهم پروژه‌ها {P(sum_pts, 1)} از ظرفیت این هفته است و تقریباً با عدد رسمی کل حساب ({P(O['percent'])}) برابر است، چون ضریب تبدیل کل آن عدد را به همین رایانه نسبت می‌دهد. اگر دستگاه‌های دیگر هم مصرف داشته‌اند، این درصدها بیش از واقع‌اند؛ نسبت پروژه‌ها به یکدیگر دقیق است."
     elif rate:
-        ptot_txt = f"مجموع سهم پروژه‌ها {P(sum_pts, 1)} از سقف است" + ("؛ درصدها تقریبی‌اند، چون ضریب از اندازهٔ رسمی پنجرهٔ دیگری آمده است." if fallback else ".")
+        ptot_txt = f"مجموع سهم پروژه‌ها {P(sum_pts, 1)} از ظرفیت این {wk} است" + ("؛ درصدها تقریبی‌اند، چون ضریب از اندازهٔ رسمی پنجرهٔ دیگری آمده است." if fallback else ".")
     else:
         ptot_txt = ""
     breakdown = "، ".join(f"{BREAKDOWN.get(b['key'], b.get('display_name', b['key']))} {P(b['percent'])}" for b in (O0.get("breakdown") or [])) if O else ""
@@ -640,6 +705,8 @@ def _make(D):
                  + ("، گرفته‌شده از پنجرهٔ دیگر." if fallback else "."))
     else:
         calib = "ضریب تبدیل ساخته نشده است."
+    if rate and kcap > 1:
+        calib += f" ظرفیت این هفته {fa(kcap)} سقف است، پس هر ۱ درصد از ظرفیت آن ≈ {usd2(crate)}."
     if breakdown:
         calib += f" سهم هر بخش از مصرف رسمی: {breakdown}."
 
@@ -679,8 +746,9 @@ def _make(D):
             r0 = T(r["resumed_at"])
             reset_txt += f"عدد رسمی پس از {jfull(r0)} ساعت {hm(r0)} از {fa(r['level_before'])} درصد پایین آمد؛ پس در میانهٔ پنجره یک بازنشانی رایگان سقف هفتگی به کار رفته است. "
     if resets and consumed is not None:
-        reset_txt += (f"مصرف کل پنجره تا اکنون حدود {fa(consumed)} درصد سقف یک هفته است. ضریب تبدیل فقط از مصرف پس از بازنشانی ساخته شده است، "
-                      "چون عدد رسمی فقط همان را می‌شمارد.")
+        reset_txt += (f"هر بازنشانی یک سقف هفتگی به ظرفیت این پنجره افزوده است، پس ظرفیت آن {fa(kcap)} سقف است و مصرف کل پنجره تا اکنون "
+                      f"حدود {fa(consumed / kcap, 1)} درصد از این ظرفیت است (معادل {fa(consumed / 100, 2)} سقف هفتگی). "
+                      "ضریب تبدیل فقط از مصرف پس از بازنشانی ساخته شده است، چون عدد رسمی فقط همان را می‌شمارد.")
 
     # real cost (subscription)
     sub_ok = SB.get("per_pct_usd") is not None and SB.get("period_cost_usd") is not None
@@ -699,9 +767,11 @@ def _make(D):
         sub_lines.append(f"{plan_txt}. سهم این {'پنجره' if past else 'هفته'} از اشتراک {usd2(SB['period_cost_usd'])} است"
                          + (" و هزینهٔ اشتراک به نسبت روزهای هر طرح تقسیم شده است." if len(plans) > 1 else "."))
         if used > SB["capacity_pct"]:
-            sub_lines.append(f"در این پنجره بیش از یک سقف کامل مصرف شد ({fa(used)} درصد)، پس سهم هفته به نسبت مصرف تقسیم شده است: هر ۱ درصد {usd2(per)}.")
+            sub_lines.append(f"در این پنجره بیش از ظرفیت آن مصرف شد ({fa(used)} درصد)، پس سهم هفته به نسبت مصرف تقسیم شده است: هر ۱ درصد {usd2(per)}.")
         else:
-            sub_lines.append(f"هر ۱ درصد از سقف هفتگی {usd2(per)} هزینهٔ واقعی دارد. بخش مصرف‌نشدهٔ سقف ({fa(SB['unused_pct'], 1)} درصد) {usd2(SB['unused_usd'])} است.")
+            sub_lines.append(f"هر ۱ درصد از ظرفیت این {'پنجره' if past else 'هفته'} {usd2(per)} هزینهٔ واقعی دارد"
+                             + (f"؛ ظرفیت این هفته با بازنشانی رایگان {fa(kcap)} سقف است، پس همان سهم اشتراک میان ظرفیت بیشتری تقسیم شده است" if kcap > 1 else "")
+                             + f". بخش مصرف‌نشدهٔ ظرفیت ({fa(SB['unused_pct'], 1)} درصد) {usd2(SB['unused_usd'])} است.")
         if SB.get("value_multiple"):
             sub_lines.append(f"ارزش معادل API همین مصرف {usd(SB['api_value_usd'])} است، یعنی {fa(SB['value_multiple'])} برابر هزینهٔ واقعی. "
                              "این اختلاف همان تخفیفی است که اشتراک نسبت به خرید توکن از API دارد.")
@@ -761,11 +831,13 @@ def _make(D):
         val_items.append(("قیمت‌ها", f"قیمت‌های API از «{VA['prices_source']}» آمده است. اگر Anthropic قیمتی را تغییر دهد، با به‌روز کردن prices.json همهٔ تاریخچه دوباره وزن‌دهی می‌شود."))
 
     METHOD.insert(2, ("هزینهٔ واقعی", "مبلغ اشتراک (از روی طرح حساب، که Claude Code در تنظیماتش نگه می‌دارد) به نسبت روزها میان هفته‌ها تقسیم می‌شود: "
-                      "سهم یک هفته = مبلغ ماهانه × ۱۲ ÷ ۵۲. هر ۱ درصد سقف یک‌صدم سهم هفته است؛ اگر در هفته‌ای بیش از یک سقف مصرف شود (با بازنشانی رایگان میانهٔ هفته)، سهم هفته به نسبت مصرف تقسیم می‌شود. "
+                      "سهم یک هفته = مبلغ ماهانه × ۱۲ ÷ ۵۲. هر ۱ درصد از ظرفیت هفته یک‌صدم سهم هفته است. ظرفیت هفته‌ای که در آن بازنشانی رایگان به کار رفته، یک سقف بیشتر است، "
+                      "پس همان سهم میان ظرفیت بیشتری تقسیم می‌شود؛ اگر بیش از ظرفیت مصرف شود، سهم هفته به نسبت مصرف تقسیم می‌شود. "
                       "اگر طرح در میانهٔ هفته عوض شود، هر روز با طرح همان روز حساب می‌شود."))
     METHOD.insert(3, ("بازنشانی در میانهٔ پنجره", "اگر Claude Code پیام رسیدن به سقف هفتگی را ثبت کرده باشد و کار پیش از زمان بازنشانی دوباره ادامه یافته باشد، "
                       "یا عدد رسمی در میانهٔ پنجره پایین بیاید، شمارنده از نو شروع شده است. چنین چیزی وقتی رخ می‌دهد که یک بازنشانی رایگان سقف هفتگی، که گاهی در اختیار حساب است، به کار برود. "
-                      "در این حالت ضریب تبدیل فقط از مصرف پس از آن ساخته می‌شود، و مصرف پیش از آن در سقف حساب نمی‌شود ولی در سهم پروژه‌ها و ارزش API می‌آید."))
+                      "در این حالت ضریب تبدیل فقط از مصرف پس از آن ساخته می‌شود و مصرف پیش از آن دیگر در شمارندهٔ سقف نیست. ولی بازنشانی یک سقف کامل به ظرفیت هفته می‌افزاید، "
+                      "و سهم پروژه‌ها و درصدهای دیگر صفحه، با مصرف پیش و پس از بازنشانی، از همین ظرفیت افزوده‌اند."))
     FILE_DESC.update({"system-summary.html": "خلاصهٔ سیستم بی‌نام پروژه‌ها، با نمودار؛ برای نشان دادن به دیگران",
                       "system-summary.json": "دادهٔ خلاصهٔ سیستم؛ همان که به گزارش مرکزی فرستاده می‌شود",
                       "claude-monthly-summary.html": "گزارش ماهانه با نمودار",
@@ -786,21 +858,21 @@ def _make(D):
 
 def reset_lines(g):
     """Q2 of private/report-additions-design.md: one sentence per section on the part of it that came before a free mid-window reset."""
-    RS, rate = g.get("RS"), g.get("rate")
+    RS, rate = g.get("RS"), g.get("crate")
     if not RS:
         return {}
     when = g["RS_WHEN"]
-    amt_ = (lambda c: f"{P(c / rate, 1)} سقف ({usd(c)} ارزش API)") if rate else (lambda c: f"{usd(c)} ارزش API")
-    out = {"share": (f"{PR(RS['share_before'])} مصرف این پنجره، یعنی {amt_(RS['cost_before_usd'])}، پیش از بازنشانی رایگان {when} بود و دیگر در سقف حساب نمی‌شود.")}
+    amt_ = (lambda c: f"{P(c / rate, 1)} از ظرفیت هفته ({usd(c)} ارزش API)") if rate else (lambda c: f"{usd(c)} ارزش API")
+    out = {"share": (f"{PR(RS['share_before'])} مصرف این پنجره، یعنی {amt_(RS['cost_before_usd'])}، پیش از بازنشانی رایگان {when} بود و دیگر در شمارندهٔ سقف نیست.")}
     pb = RS.get("projects_before_usd") or {}
     if pb and not g["SYSV"]:
         out["projects"] = ("پیش از بازنشانی رایگان " + when + "، " + "، ".join(f"{k} {amt_(v)}" for k, v in pb.items() if v >= 0.01)
-                           + " مصرف کرده بودند. این بخش در سهم پروژه‌ها آمده است، ولی دیگر در سقف حساب نمی‌شود.")
+                           + " مصرف کرده بودند. این بخش در سهم پروژه‌ها آمده است، ولی دیگر در شمارندهٔ سقف نیست.")
     else:
         out["projects"] = out["share"]
-    out["days"] = f"ستون‌های کم‌رنگ پیش از بازنشانی رایگان {when} است. مصرف پیش از این لحظه، یعنی {amt_(RS['cost_before_usd'])}، دیگر در سقف حساب نمی‌شود."
+    out["days"] = f"ستون‌های کم‌رنگ پیش از بازنشانی رایگان {when} است. مصرف پیش از این لحظه، یعنی {amt_(RS['cost_before_usd'])}، دیگر در شمارندهٔ سقف نیست."
     out["hours"] = f"{PR(RS['share_before'])} مصرف این نمودار پیش از بازنشانی رایگان {when} بود."
-    out["sessions"] = f"مصرف نشست‌هایی که پیش از {when} کار کرده‌اند تا آن لحظه ({PR(RS['share_before'])} کل پنجره) پیش از بازنشانی رایگان است و دیگر در سقف حساب نمی‌شود."
+    out["sessions"] = f"مصرف نشست‌هایی که پیش از {when} کار کرده‌اند تا آن لحظه ({PR(RS['share_before'])} کل پنجره) پیش از بازنشانی رایگان است و دیگر در شمارندهٔ سقف نیست."
     return out
 
 
@@ -824,6 +896,14 @@ def font_css(url=None):
 
 def render_html(D, font_url=None):
     """The report page, in topic tabs, the efficiency analysis included (2026-10-06). `font_url`: see font_css."""
+    tok_ = _CW.set(cap_word(D))
+    try:
+        return _render_html(D, font_url)
+    finally:
+        _CW.reset(tok_)
+
+
+def _render_html(D, font_url):
     page = render_monthly_html(D) if D.get("kind") in ("monthly", "period") else _report_page(D)
     scn = scenario_html(D)
     if scn:  # placed right under the header; tabify keeps the banner above the tabs and moves the gap section to the summary
@@ -889,9 +969,8 @@ def _scn_lines(D):
         if gap is None:
             out.append(f"در این بازه {usd(S.get('gap_usd') or 0)} ارزش معادل API کمتر مصرف می‌شد.")
         else:
-            t = (f"در این بازه {fa(gap, 1)} واحد درصد از سقف هفتگی کمتر مصرف می‌شد: {P(S['new_shown_pct'], 1)} به‌جای {P(S['real_shown_pct'], 1)}، "
-                 f"از ظرفیت {P(S['capacity_pct'], 0)} این بازه. این فاصله {share(S.get('gap_share_of_capacity') or 0)} از ظرفیت بازه و برابر حدود "
-                 f"{fa(S.get('gap_days_limit') or 0, 1)} روز از سقف هفتگی است")
+            t = (f"در این {CW()} {fa(gap, 1)} واحد درصد از ظرفیت آن کمتر مصرف می‌شد: {P(S['new_shown_pct'], 1)} به‌جای {P(S['real_shown_pct'], 1)}. "
+                 f"این فاصله برابر حدود {fa(S.get('gap_days_limit') or 0, 1)} روز از سقف هفتگی است")
             if S.get("gap_usd_subscription") is not None:
                 t += f"، یا {usd2(S['gap_usd_subscription'])} از هزینهٔ اشتراک"
             out.append(t + ".")
@@ -968,14 +1047,14 @@ def _report_page(D):
     tot, now_pct, burn, at_reset, hit, hours_left = g["tot"], g["now_pct"], g["burn"], g["at_reset"], g["hit"], g["hours_left"]
     pc, cum, day_v, hours_v, hours_usd, peak3 = g["pc"], g["cum"], g["day_v"], g["hours_v"], g["hours_usd"], g["peak3"]
     fetched, age_min, need, cost_total, TZ, fallback = g["fetched"], g["age_min"], g["need"], g["cost_total"], g["TZ"], g["fallback"]
-    change_text = g["change_text"]
+    change_text, crate = g["change_text"], g["crate"]
     ms = lambda t_: int(t_.replace(tzinfo=dt.timezone.utc).timestamp() * 1000)
 
     # ---- chart data
     day_json = []
     for i, d in enumerate(days):
         t0, t1 = T(d["from"]), T(d["to"])
-        by = [d["by_project_cost_usd"].get(p["name"], 0) / (rate or 1) for p in projects] if not g["SYSV"] else [day_v[i]]
+        by = [d["by_project_cost_usd"].get(p["name"], 0) / (crate or 1) for p in projects] if not g["SYSV"] else [day_v[i]]
         day_json.append({"label": jdm(t0), "future": False, "v": day_v[i], "usd": d["cost_usd"],
                          "partial": bool(g["partial_last"]) and i == len(days) - 1, "by": by,
                          "pre": bool(g["RS_AT"]) and t1 <= g["RS_AT"]})
@@ -1057,7 +1136,8 @@ def _report_page(D):
 </div>'''
     for p in idle:
         c = p["prev_week_cost_usd"]
-        was = (f"{fa(g['prev_pts'](c), 1)}٪ ← ۰٪" if rate else f"{usd(c)} ← ۰ دلار") if g["has_prev"] else "—"
+        was = (f"{fa(p['prev_pct_points'] if p.get('prev_pct_points') is not None else g['prev_pts'](c), 1)}٪ ← ۰٪" if rate
+               else f"{usd(c)} ← ۰ دلار") if g["has_prev"] else "—"
         prows += f'''<div class="prow idle" data-tip="{esc(p['name'])}: در این {g['wk']} تا اکنون مصرفی ثبت نشده است؛ هفتهٔ قبل {usd(c)} ارزش API">
  <div class="pn"><span class="dot {_slot(p["name"], pc, D)}"></span><bdi class="lat">{esc(p["name"])}</bdi><span class="pm">در این {g['wk']} مصرفی ندارد</span></div>
  <div class="pp" data-label="{esc(g["unit_col"])}"><b>{"۰٪" if rate else "۰ دلار"}</b><span>بی‌مصرف</span></div>
@@ -1073,9 +1153,10 @@ def _report_page(D):
         ptot += f'<p class="note reset">{esc(RL["projects"])}</p>'
 
     # ---- models, split by project (note 2 of the plan) and projects split by model (note 3)
-    mrows, mnote = models_by_project_html(models, projects, pc, rate, g["SYSV"])
-    pmsec = "" if g["SYSV"] else projects_by_model_html(projects, models, rate)
-    pfull = {p["name"]: (p.get("prev_week_cost_usd") or 0) / (rate or 1) for p in projects + (D.get("idle_projects") or [])}
+    mrows, mnote = models_by_project_html(models, projects, pc, crate, g["SYSV"])
+    pmsec = "" if g["SYSV"] else projects_by_model_html(projects, models, crate)
+    pfull = {p["name"]: (p["prev_pct_points"] if rate and p.get("prev_pct_points") is not None else (p.get("prev_week_cost_usd") or 0) / (crate or 1))
+             for p in projects + (D.get("idle_projects") or [])}
     pmsec += compare_html(D, pc, bool(rate), {"cur": f"این {g['wk']}", "prev": f"{g['wk']}ٔ قبل", "pend": we, "TZ": TZ,
                                               "prev_full": pfull if g["has_prev"] else {}})
 
@@ -1090,7 +1171,7 @@ def _report_page(D):
     for k in range(len(days), 7):
         t0 = (T(days[-1]["to"]) if days else ws) + dt.timedelta(days=k - len(days))
         drows += f'<tr><td>{fa(k + 1)} | {jfull(t0)}</td><td colspan="4">هنوز نرسیده</td></tr>'
-    hrows = "".join(f'<tr><td class="n">{hlab(i)}:۰۰</td><td class="n">{P(h / rate, 1) if rate else "—"}</td><td class="n">{usd(h)}</td></tr>' for i, h in enumerate(hours_usd))
+    hrows = "".join(f'<tr><td class="n">{hlab(i)}:۰۰</td><td class="n">{P(h / crate, 1) if rate else "—"}</td><td class="n">{usd(h)}</td></tr>' for i, h in enumerate(hours_usd))
 
     # ---- sessions
     srows = ""
@@ -1126,9 +1207,9 @@ def _report_page(D):
     techh += f"\n<dt>مدل ناشناخته</dt><dd>{unk}</dd>\n</dl>"
 
     head_sub = (f'پنجرهٔ هفتگی اشتراک | تهیه‌شده {jfull(gen)}، ساعت {hm(gen)}')
-    dayl = ((f"درصد از سقف هفتگی در هر روز. " if HAS else "ارزش معادل API (به دلار) در هر روز. ")
+    dayl = ((f"درصد از ظرفیت هفته در هر روز. " if HAS else "ارزش معادل API (به دلار) در هر روز. ")
             + f"هر ستون از ساعت بازنشانی ({hm(ws)}) تا همان ساعت روز بعد است و به تفکیک پروژه رنگ شده.")
-    hourl = (f"درصد از سقف هفتگی" if HAS else "ارزش معادل API (به دلار)") + f"، جمع {g['wk']} در هر ساعت از شبانه‌روز ({TZ})."
+    hourl = (f"درصد از ظرفیت هفته" if HAS else "ارزش معادل API (به دلار)") + f"، جمع {g['wk']} در هر ساعت از شبانه‌روز ({TZ})."
     pbars = ("در هر پروژه، نوار پر سهم از هزینه و نوار هاشورخورده سهم از توکن را نشان می‌دهد. سهم هزینه معیار است، چون بیشتر توکن‌ها خواندن ارزان از حافظهٔ نهان است."
              if projects else "")
 
@@ -1144,11 +1225,11 @@ def _report_page(D):
            "@@MODELNOTE@@": mnote, "@@DAYROWS@@": drows, "@@HOURROWS@@": hrows, "@@SESS@@": srows, "@@SESSNOTE@@": esc(g["sess_label"]),
            "@@METHOD@@": method, "@@FILES@@": files, "@@TECH@@": techh, "@@PEAKTXT@@": esc(g["peak_txt"]),
            "@@DAYLEDE@@": esc(dayl), "@@HOURLEDE@@": esc(hourl), "@@COLU@@": esc(g["unit_col"]),
-           "@@TITLE@@": esc(g["TITLE"]), "@@OLDBOX@@": oldbox_html(g["OLD"], rate),
+           "@@TITLE@@": esc(g["TITLE"]), "@@OLDBOX@@": oldbox_html(g["OLD"], crate),
            "@@RESETNOTE@@": f'<p class="note reset">{esc(g["reset_txt"])}</p>' if g["reset_txt"] else "",
            "@@COSTSEC@@": cost_section_html(g, past), "@@VALIDSEC@@": validity_html(g),
            "@@HEATLEDE@@": esc(heat_lede(g)), "@@HEATROWS@@": heat_table_html(g),
-           "@@PROJMODELSEC@@": pmsec, "@@TOKENSEC@@": tokens_html(g["TB"], rate, pc, projects, models, g["SYSV"])}
+           "@@PROJMODELSEC@@": pmsec, "@@TOKENSEC@@": tokens_html(g["TB"], crate, pc, projects, models, g["SYSV"])}
     if RL:
         rep["@@DAYLEDE@@"] += " " + esc(RL["days"])
         rep["@@HOURLEDE@@"] += " " + esc(RL["hours"])
@@ -1156,8 +1237,8 @@ def _report_page(D):
         rep["@@MODELNOTE@@"] += " " + esc(RL["share"])
     rep["@@WBAR@@"] = window_bar(ws, we, gen, "پنجره", "مانده تا بازنشانی", TZ, reset=g["RS_AT"], usage=week_usage(g, D),
                                  b_exact=dt.datetime.strptime(D["window"]["end"], "%Y-%m-%d %H:%M:%S"))
-    rep["@@OLDBOX@@"] = problems_box_html(D, rate)
-    rep["@@HIDDEN@@"] = hidden_html(D)
+    rep["@@OLDBOX@@"] = problems_box_html(D, crate)
+    rep["@@HIDDEN@@"] = capacity_html(D) + hidden_html(D)
     rep["@@XLINKS@@"] = xlinks_html(D, "report")
     rep["@@EFFCSS@@"] = EFF_CSS
     rep["@@COPYJS@@"] = COPY_JS
@@ -1171,7 +1252,7 @@ def oldbox_html(OLD, rate):
     if not OLD:
         return ""
     tot = sum(o.get("saving_pct_points") or 0 for o in OLD)
-    head = (f"با مدل‌های تازه‌تر، همین کار حدود {fa(tot)} درصد سقف هفتگی کمتر مصرف می‌کرد" if tot >= 1
+    head = (f"با مدل‌های تازه‌تر، همین کار حدود {fa(tot)} درصد از ظرفیت این {CW()} کمتر مصرف می‌کرد" if tot >= 1
             else "بخشی از کار با مدلی انجام شده که نسخهٔ تازه‌ترش موجود است")
     items = "".join(f"<li>{esc(old_text(o))}</li>" for o in OLD)
     return (f'<div class="callout" role="note"><p class="vl">مدل قدیمی</p><h2>{esc(head)}</h2><ul>{items}</ul>'
@@ -1188,8 +1269,8 @@ def cost_section_html(g, past):
             return f'<div class="tile"><div class="tl">{label}</div><div class="tv">{value}</div><div class="ts">{sub}</div></div>'
         wk = "پنجره" if past else "هفته"
         tl = tile(f"هزینهٔ واقعی این {wk}", usd2(SB["period_cost_usd"]), "سهم این بازه از اشتراک")
-        tl += tile("مصرف‌شده", usd2(min(used, cap) * per if used <= cap else SB["period_cost_usd"]), f"{fa(used, 1)}٪ از سقف هفتگی")
-        tl += tile("مصرف‌نشده", usd2(SB["unused_usd"] or 0), f"{fa(SB['unused_pct'] or 0, 1)}٪ از سقف هفتگی")
+        tl += tile("مصرف‌شده", usd2(min(used, cap) * per if used <= cap else SB["period_cost_usd"]), f"{fa(used, 1)}٪ از ظرفیت {wk}")
+        tl += tile("مصرف‌نشده", usd2(SB["unused_usd"] or 0), f"{fa(SB['unused_pct'] or 0, 1)}٪ از ظرفیت {wk}")
         if SB.get("value_multiple"):
             tl += tile("ارزش معادل API", usd(SB["api_value_usd"]), f"{fa(SB['value_multiple'])} برابر هزینهٔ واقعی")
         out += f'<div class="tiles">{tl}</div>'
@@ -1283,7 +1364,7 @@ def tokens_html(TB, rate, pc, projects, models, sysv):
                 f'<td class="n">{usd(r["cost_usd"])}</td><td class="n">{share(r["cost_share"])}</td>'
                 f'<td class="n">{P(r["pct_points"], 1) if r.get("pct_points") is not None else "—"}</td></tr>')
     table = (f'<table class="tt"><thead><tr><th>نوع توکن</th><th>توکن خام</th><th>سهم از توکن‌ها</th><th>ارزش معادل API</th>'
-             f'<th>سهم از مصرف وزن‌دار</th><th>از سقف هفتگی</th></tr></thead><tbody>{trs}</tbody></table>')
+             f'<th>سهم از مصرف وزن‌دار</th><th>از ظرفیت {CW()}</th></tr></thead><tbody>{trs}</tbody></table>')
     lg = legend_html([(c, n) for c, n, _ in TG])
 
     def block(title, items):
@@ -1344,7 +1425,7 @@ def _mweeks_rows(D):
         part = "" if (oa.date() == a.date() and ob.date() == b.date()) else f" (در این دوره: {jdm(oa)} تا {jdm(ob)})"
         rows.append((f"{jdm(a)} تا {jdm(b)}{part}", P(w["pct_points"], 1) if w.get("pct_points") is not None else "—", usd(w["cost_usd"]),
                      usd2(w["usd_per_pct"]) if w.get("usd_per_pct") else "—", lab.get(w.get("calibration"), "—"),
-                     f"{fa(w['resets'])} بار" if w.get("resets") else "—"))
+                     f"{fa(w['resets'])} بار (ظرفیت {fa(w.get('capacity_weeks') or 1 + w['resets'])} سقف)" if w.get("resets") else "—"))
     return rows
 
 
@@ -1372,7 +1453,9 @@ def _mmake(D):
     TZ = _tzlabel()
     partial = Pd.get("partial")
     weeks_eq = D.get("equivalent_full_weeks")
-    cap = SB.get("capacity_pct") or Pd["days_total"] / 7 * 100
+    CP = D.get("capacity") or {}
+    cap = CP.get("pct") or Pd["days_total"] / 7 * 100  # the period's capacity in % of one weekly limit, free resets included
+    cw = CW()
     projects = sorted(D.get("projects") or [], key=lambda p: -p["cost_usd"])
     models = [m for m in (D.get("models") or []) if m["cost_usd"] > 0]
     pc = {}
@@ -1388,12 +1471,16 @@ def _mmake(D):
     head_sub = (f'{esc(plabel)} | تهیه‌شده {jfull(gen)}، ساعت {hm(gen)}')
     wbar = window_bar(ps, pe, gen, "دوره" if ptype == "billing" else "بازه", "مانده تا پایان دوره" if ptype == "billing" else "مانده تا پایان بازه",
                       TZ, day_end=ptype != "billing", usage=period_usage(D, plabel, cap))
-    if weeks_eq is not None:
-        VT = (f"در این {plabel} تا اکنون معادل {fa(weeks_eq, 2)} هفتهٔ پر از سقف مصرف شده است" if partial
-              else f"در این {plabel} معادل {fa(weeks_eq, 2)} هفتهٔ پر از سقف مصرف شد")
+    if weeks_eq is not None and tot.get("pct_points") is not None:
+        VT = (f"در این {plabel} تا اکنون {fa(tot['pct_points'], 1)} درصد از ظرفیت آن مصرف شده است، معادل {fa(weeks_eq, 2)} هفتهٔ پر" if partial
+              else f"در این {plabel} {fa(tot['pct_points'], 1)} درصد از ظرفیت آن مصرف شد، معادل {fa(weeks_eq, 2)} هفتهٔ پر")
     else:
         VT = f"ارزش معادل API مصرف این {plabel} {usd(tot['cost_usd'])} است"
-    vb = [f"ظرفیت کل این بازه {fa(cap / 100, 2)} هفتهٔ پر است ({fa(Pd['days_total'])} روز)."]
+    if (CP.get("extra_pct") or 0) >= 0.5:
+        vb = [f"ظرفیت کل این {cw} {fa(cap / 100, 2)} هفتهٔ پر است: {fa(CP['standard_weeks'], 2)} هفتهٔ استاندارد ({fa(Pd['days_total'])} روز ÷ ۷) "
+              f"و {fa(CP['extra_pct'] / 100, 2)} هفتهٔ افزوده از بازنشانی رایگان سقف هفتگی."]
+    else:
+        vb = [f"ظرفیت کل این {cw} {fa(cap / 100, 2)} هفتهٔ پر است ({fa(Pd['days_total'])} روز)."]
     if partial:
         vb.append(f"بازه هنوز تمام نشده است و {fa(Pd['days_elapsed'], 1)} روز از آن گذشته است.")
     plans = SB.get("plans") or []
@@ -1402,14 +1489,16 @@ def _mmake(D):
         vb.append(f"هزینهٔ واقعی این بازه {usd2(SB['period_cost_usd'])} است ({plan_txt}). ارزش معادل API همین مصرف {usd(SB['api_value_usd'])} است، "
                   f"یعنی {fa(SB['value_multiple'] or 0)} برابر هزینهٔ واقعی.")
     if weeks_eq is None:
-        vb.append("برای بخشی از هفته‌ها ضریب تبدیلی در دسترس نبود، پس درصد سقف محاسبه نشد.")
+        vb.append("برای بخشی از هفته‌ها ضریب تبدیلی در دسترس نبود، پس درصد ظرفیت محاسبه نشد.")
     PP = D.get("previous_period")
     prev_txt = ""
     if PP:
         pa, pb = T(PP["start"]), T(PP["end"])
         pspan = f"{jdm(pa)} تا {jdm(pb - dt.timedelta(days=1))}" if ptype != "billing" else f"{jdm(pa)} تا {jdm(pb)}"
         if PP.get("pct_points") is not None and tot.get("pct_points") is not None:
-            prev_txt = f"در {plabel} قبل ({pspan}) {P(PP['pct_points'], 1)} از سقف هفتگی مصرف شده بود ({usd(PP['cost_usd'])})."
+            PC = PP.get("capacity") or {}
+            pext = (f"، که با بازنشانی رایگان {fa(PC['weeks'], 2)} هفتهٔ پر بود" if (PC.get("extra_pct") or 0) >= 0.5 else "")
+            prev_txt = f"در {plabel} قبل ({pspan}) {P(PP['pct_points'], 1)} از ظرفیت همان {cw}{pext} مصرف شده بود ({usd(PP['cost_usd'])})."
         else:
             prev_txt = f"ارزش معادل API {plabel} قبل ({pspan}) {usd(PP['cost_usd'])} بود."
     notes = []
@@ -1430,11 +1519,15 @@ def _mmake(D):
     }[ptype if ptype in PTYPE else "custom"]
     METHOD = [
         first_kind,
-        ("درصد سقف در این بازه", "هر پاسخ با ضریب تبدیل هفتهٔ خودش به درصد سقف هفتگی تبدیل می‌شود و درصدها جمع می‌شوند؛ پس ۱۰۰ درصد یعنی مصرف یک هفتهٔ پر. "
-                                 "ظرفیت بازه شمار روزهای آن تقسیم بر ۷ است."),
+        ("درصد از ظرفیت بازه", f"هر پاسخ با ضریب تبدیل هفتهٔ خودش به سقف هفتگی تبدیل می‌شود و سپس به درصد از ظرفیت این {cw}، پس ۱۰۰٪ یعنی همهٔ ظرفیت آن. "
+                               "ظرفیت استاندارد شمار روزها تقسیم بر ۷ است، یعنی یک سقف هفتگی برای هر هفته. در هفته‌ای که بازنشانی رایگان سقف هفتگی به کار رفته، "
+                               "یک سقف کامل به ظرفیت همان هفته افزوده می‌شود، و بازه به نسبت روزهایی که از آن هفته در بر دارد از این افزوده سهم می‌برد. "
+                               "چون ظرفیت هر هفته به نسبت روزها تقسیم می‌شود، بازه‌ای که فقط بخشی از یک پنجرهٔ هفتگی را در بر دارد و مصرف آن پنجره در همان روزها متمرکز بوده، "
+                               "می‌تواند بیش از ۱۰۰٪ ظرفیت خود را نشان دهد. "
+                               "«سهم از مصرف» چیز دیگری است: سهم هر بخش از کل مصرف همین بازه، که جمعش ۱۰۰٪ است."),
         ("هزینهٔ واقعی", ("مبلغ ماهانهٔ طرح به نسبت روزهایی که هر طرح فعال بوده است میان دوره تقسیم می‌شود. " if ptype == "billing" else
                           "سهم هر روز از اشتراک برابر مبلغ ماهانه × ۱۲ ÷ ۳۶۵ است و سهم بازه جمع روزهای آن است. ")
-                         + "هر ۱ درصد سقف برابر هزینهٔ بازه تقسیم بر ظرفیت آن است؛ اگر بیش از ظرفیت مصرف شده باشد، هزینه به نسبت مصرف تقسیم می‌شود."),
+                         + "هر ۱ درصد از ظرفیت یک‌صدم هزینهٔ بازه است؛ اگر بیش از ظرفیت مصرف شده باشد، هزینه به نسبت مصرف تقسیم می‌شود."),
         ("ارزش معادل API", "قیمت همین توکن‌ها اگر از API خریده می‌شد. پرداخت واقعی نیست و فقط وزن نسبی مصرف را می‌سنجد."),
         ("سیستم‌ها", f"این گزارش ثبت‌های سیستم‌های {'، '.join(D['central']['systems'])} را دارد که خلاصهٔ مصرف خود را به مرکز می‌فرستند.")
         if (D.get("central") or {}).get("systems") else ("دستگاه‌های دیگر", "این گزارش فقط ثبت‌های همین سیستم را دارد."),
@@ -1477,7 +1570,7 @@ def _days_html(D, g, unit_pct):
         inner = "".join(f'<i class="{c}" style="height:{c_ * ratio / mx * 100:.2f}%"></i>' for c, c_ in segs if c_ > 0)
         tip = f"{lab}: " + (P(v, 1) if unit_pct else usd(v)) + f" ({usd(d['cost_usd'])})"
         cols += f'<div class="dcol" data-tip="{esc(tip)}"><div class="dst">{inner}</div><span class="dl">{show}</span></div>'
-    return (f'<section id="days"><h2>مصرف روزانه</h2><p class="lede">{"درصد از سقف هفتگی" if unit_pct else "ارزش معادل API"}؛ {kind} '
+    return (f'<section id="days"><h2>مصرف روزانه</h2><p class="lede">{f"درصد از ظرفیت {CW()}" if unit_pct else "ارزش معادل API"}؛ {kind} '
             f'(از نیمه‌شب تا نیمه‌شب، {g["TZ"]})' + ("، به تفکیک پروژه." if not g["SYSV"] else ".") + f'</p><div class="dchart">{cols}</div></section>')
 
 
@@ -1495,7 +1588,7 @@ def _hours_html(D, g, unit_pct):
         cols += (f'<div class="dcol" data-tip="ساعت {hlab(i)}: {U(v)}"><div class="dst"><i class="{cls}" style="height:{v / mx * 100:.2f}%"></i></div>'
                  f'<span class="dl">{hlab(i) if i % 3 == 0 else ""}</span></div>')
     peak_txt = "، ".join(hlab(i) for i in sorted(peak))
-    lede = (f"{'درصد از سقف هفتگی' if unit_pct else 'ارزش معادل API'}، جمع همهٔ روزهای بازه در هر ساعت ({g['TZ']}). "
+    lede = (f"{'درصد از ظرفیت ' + CW() if unit_pct else 'ارزش معادل API'}، جمع همهٔ روزهای بازه در هر ساعت ({g['TZ']}). "
             f"بیشترین مصرف در ساعت‌های {peak_txt} بوده است ({PR(sum(hv[i] for i in peak) / tot_)} از کل).")
     # heatmap: one row per day, or per weekday above 62 days
     rows = D.get("day_hour_values") or []
@@ -1545,13 +1638,13 @@ def _sessions_html(D, g, unit_pct):
         title = s.get("title") or "بدون عنوان"
         rows += f'''<div class="srow" data-tip="شناسهٔ کامل: {esc(s['session_id'])}">
  <div class="sk"><span class="rk">{fa(i + 1)}</span><span class="dot {g["pc"].get(s["project"], "so")}"></span><div class="sx"><bdi class="st" dir="auto">{esc(title)}</bdi><bdi class="lat sp">{esc(s["project"])}</bdi></div></div>
- <div class="sv" data-label="از سقف هفتگی"><b>{v[0]}</b><span>{v[1]}</span></div>
+ <div class="sv" data-label="از ظرفیت {CW()}"><b>{v[0]}</b><span>{v[1]}</span></div>
  <div class="sd" data-label="بازهٔ فعالیت">{jdm(f0)} {hm(f0)} ← {jdm(l0)} {hm(l0)}</div>
  <div class="sr" data-label="پاسخ‌ها">{fa(s["responses"])}</div>
  <div class="sa" data-label="سهم زیرعامل">{share(s["subagent_cost_share"])}</div>
  <code class="sid" dir="ltr">{esc(s["session_id"].split("-")[0])}</code></div>'''
     return (f'<section id="sessions"><h2>پرمصرف‌ترین نشست‌ها</h2><p class="lede">ده نشستی که در این بازه بیشترین مصرف را داشتند؛ فقط مصرف درون بازه شمرده شده است.</p>'
-            f'<div class="shead"><span>عنوان و پروژه</span><span>از سقف هفتگی</span><span>بازهٔ فعالیت</span><span>پاسخ‌ها</span><span>زیرعامل</span><span>شناسه</span></div>{rows}</section>')
+            f'<div class="shead"><span>عنوان و پروژه</span><span>از ظرفیت {CW()}</span><span>بازهٔ فعالیت</span><span>پاسخ‌ها</span><span>زیرعامل</span><span>شناسه</span></div>{rows}</section>')
 
 
 def _cur_window_html(D):
@@ -1740,7 +1833,7 @@ def _funds_html(D, ctx):
     now = [g for g in G if g["cost_usd"] > 0]
 
     def listing(gs):
-        parts = [f"{nm(g)} {share(g['share'])}" + (f" ({fmt(val(g))} از سقف هفتگی)" if pct else "") for g in gs[:5]]
+        parts = [f"{nm(g)} {share(g['share'])}" + (f" ({fmt(val(g))} از ظرفیت {CW()})" if pct else "") for g in gs[:5]]
         if len(gs) > 5:
             parts.append(f"{fa(len(gs) - 5)} پروژهٔ دیگر روی هم {share(sum(g['share'] for g in gs[5:]))}")
         return parts[0] if len(parts) == 1 else "، ".join(parts[:-1]) + " و " + parts[-1]
@@ -1749,7 +1842,7 @@ def _funds_html(D, ctx):
     H = D.get("hidden") or {}
     if H.get("cost_usd"):
         lines.append("مصرف پروژه‌های کنارگذاشته در هیچ سهمی شمرده نشده است.")
-    lines.append("سهم‌ها از ارزش معادل API حساب شده‌اند، و درصد سقف هر پاسخ با ضریب تبدیل هفتهٔ خود همان پاسخ.")
+    lines.append(f"سهم‌ها از ارزش معادل API حساب شده‌اند، و درصدها از ظرفیت {CW()}، هر پاسخ با ضریب تبدیل هفتهٔ خود همان پاسخ.")
 
     def items(key):
         its, rest = [], 0.0
@@ -1777,7 +1870,7 @@ def _funds_html(D, ctx):
         trs += (f'<tr><td><span class="dot {slots[g["key"]]}"></span>{nm(g)}</td><td>{sy}</td><td class="n">{fmt(val(g))}</td><td class="n">{share(g["share"])}</td>'
                 + (f'<td class="n">{fmt(pval(g))}</td>' if has_prev else "")
                 + f'<td class="n">{fa(g["sessions"])}</td></tr>')
-    table = (f'<div class="inner"><table><thead><tr><th>پروژه</th><th>سیستم‌ها</th><th>{"از سقف هفتگی" if pct else "ارزش معادل API"}</th><th>سهم از مصرف</th>'
+    table = (f'<div class="inner"><table><thead><tr><th>پروژه</th><th>سیستم‌ها</th><th>{"از ظرفیت " + CW() if pct else "ارزش معادل API"}</th><th>سهم از مصرف</th>'
              + (f"<th>{esc(prev_l)}</th>" if has_prev else "") + f'<th>نشست‌ها</th></tr></thead><tbody>{trs}</tbody></table></div>')
     can = (D.get("central") or {}).get("can_name")
     note = ('<p class="note">هر پروژه با نامی آمده است که در صفحهٔ «نام‌گذاری پروژه‌ها» به آن داده شده، و پروژهٔ بی‌نام با نام مستعارش، مانند «PC1 · پروژهٔ ۳». '
@@ -1808,7 +1901,7 @@ def _funds_html(D, ctx):
             tt = ("≈" if wpct and w.get("calibration") == "borrowed" else "") + (P(t, 0) if wpct else usd(t))
             wk += f'<div class="shrow wk"><div class="shl">{esc(lab)}</div><div class="shw">{lim}{bar}</div><div class="sht">{tt}</div></div>'
         out += (f'<section id="fweeks"><!--keep--><h2>پروژه‌ها در {fa(len(W))} پنجرهٔ هفتگی اخیر</h2><p class="lede">هر نوار یک پنجرهٔ هفتگی Claude است، تازه‌ترین در بالا. '
-                + ("طول نوار مصرف کل آن هفته از سقف هفتگی است و عدد کنارش همان را می‌گوید؛ خط‌چین عمودی سقف ۱۰۰٪ است. " if wpct
+                + ("طول نوار مصرف کل آن هفته از ظرفیت همان هفته است و عدد کنارش همان را می‌گوید؛ خط‌چین عمودی ۱۰۰٪ ظرفیت است. " if wpct
                    else "طول نوار ارزش معادل API کل آن هفته است. ")
                 + "رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از مصرف همان هفته‌اند؛ رنگ هر پروژه همان رنگ بخش بالاست. "
                   "نامی که امروز به پروژه‌ای داده شود، هفته‌های گذشتهٔ آن را هم با همان نام نشان می‌دهد.</p>"
@@ -1860,7 +1953,7 @@ def _lost_html(D, pc, pct, ctx):
         val_txt = (fa(t, 1) if wpct else fa(t, 0)) if t > 0 else "۰"
         cols += (f'<div class="wc {cls.strip()}" data-tip="{esc(ttip)}"><div class="ws" style="height:{h:.2f}%">{seg_html}</div>'
                  f'<div class="wt" style="bottom:{h:.2f}%">{val_txt}</div><div class="wl">{lab}</div></div>')
-    lines = [("هر ستون یک پنجرهٔ هفتگی Claude است و بلندی‌اش نشان می‌دهد چند واحد درصد از سقف آن هفته" if wpct
+    lines = [("هر ستون یک پنجرهٔ هفتگی Claude است و بلندی‌اش نشان می‌دهد چند واحد درصد از ظرفیت آن هفته" if wpct
               else "هر ستون یک پنجرهٔ هفتگی Claude است و بلندی‌اش نشان می‌دهد چند دلار ارزش معادل API")
              + " صرف ماندن روی مدل قدیمی شد: پاسخ‌هایی که پس از آمدن مدل تازه‌تر همان خانواده هنوز با مدل قدیمی داده شدند، منهای هزینهٔ همان پاسخ‌ها روی مدل تازه. "
                "رنگ‌ها پروژه‌ها هستند و هر پنجره با ضریب تبدیل خودش سنجیده شده است."]
@@ -1951,7 +2044,7 @@ def _share_html(D, pc, pct, ctx, a, upto, pend):
             lines.append(f'بیشترین افزایش سهم را <bdi class="lat">{esc(moves[0][1])}</bdi> داشته است ({fa(moves[0][0] * 100, 0)} واحد درصد).')
     window = D.get("kind") not in ("period", "monthly")  # the Claude-window page: its period is the top week of the chart
     if not window:
-        lines.append("طول هر نوار کل مصرف آن بازه است و عدد کنارش همان را می‌گوید" + (" (درصد از سقف هفتگی)" if pct and all(p.get("est_pct_points") is not None for p in D.get("projects") or []) else " (ارزش معادل API)")
+        lines.append("طول هر نوار کل مصرف آن بازه است و عدد کنارش همان را می‌گوید" + (" (درصد از ظرفیت همان بازه)" if pct and all(p.get("est_pct_points") is not None for p in D.get("projects") or []) else " (ارزش معادل API)")
                      + "؛ رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از همان مصرف‌اند.")
     lines.append("سهم‌ها از ارزش معادل API حساب شده‌اند.")
 
@@ -1990,11 +2083,11 @@ def _share_html(D, pc, pct, ctx, a, upto, pend):
         done = [t for w, t in zip(W, tots) if not w.get("partial")]
         wk = (f'<h3>سهم هر پروژه در {fa(len(W))} پنجرهٔ هفتگی اخیر</h3>'
               + f'<p class="note">هر نوار یک پنجرهٔ هفتگی Claude است، تازه‌ترین در بالا. '
-              + ("طول نوار مصرف کل آن هفته از سقف هفتگی است و عدد کنارش همان را می‌گوید؛ خط‌چین عمودی سقف ۱۰۰٪ است. " if wpct
+              + ("طول نوار مصرف کل آن هفته از ظرفیت همان هفته است و عدد کنارش همان را می‌گوید؛ خط‌چین عمودی ۱۰۰٪ ظرفیت است. " if wpct
                  else "طول نوار ارزش معادل API کل آن هفته است و عدد کنارش همان را می‌گوید. ")
               + "رنگ‌ها و درصدهای زیر نوار سهم هر پروژه از مصرف همان هفته‌اند." + ("" if window else " هفته‌هایی که با همین بازه هم‌پوشانی دارند، برچسب پررنگ دارند.")
               + (f" میانگین {fa(len(done))} پنجرهٔ کامل {P(sum(done) / len(done), 0) if wpct else usd(sum(done) / len(done))} است." if done else "")
-              + (" «بازنشانی» کنار تاریخ یعنی در آن هفته یک بازنشانی رایگان سقف هفتگی به کار رفته است و مصرف پیش و پس از آن هر دو شمرده شده است." if any(w.get("resets") for w in W) else "")
+              + (" «بازنشانی» کنار تاریخ یعنی در آن هفته یک بازنشانی رایگان سقف هفتگی به کار رفته است؛ ظرفیت آن هفته یک سقف بیشتر است و مصرف پیش و پس از بازنشانی هر دو از همین ظرفیت شمرده شده است." if any(w.get("resets") for w in W) else "")
               + "</p>"
               + wk)
 
@@ -2002,11 +2095,11 @@ def _share_html(D, pc, pct, ctx, a, upto, pend):
     # alone, its whole usage as the full width, above the weeks
     pts = {p["name"]: p.get("est_pct_points") for p in D.get("projects") or []}
     det = "".join(f'<span class="nm"><span class="dot {k}"></span><bdi class="lat">{esc(n)}</bdi> <b>{share(v / tc)}</b> '
-                     + (f'({P(pts[n], 1)} از سقف، {usd(v)})' if upct and pts.get(n) is not None else f'({usd(v)})') + '</span>'
+                     + (f'({P(pts[n], 1)} از ظرفیت، {usd(v)})' if upct and pts.get(n) is not None else f'({usd(v)})') + '</span>'
                      for k, n, v in ci if v > 0)
     focus = (f'<h3>سهم هر پروژه در {esc(cur_lt)}</h3><p class="note">طول کامل نوار همهٔ مصرف {esc(cur_lt)} است'
-             + (f' ({fmt_t(tot_c)} از سقف هفتگی)' if upct else f' ({fmt_t(tot_c)} ارزش معادل API)')
-             + '، و هر رنگ سهم یک پروژه از آن. نمودار پایین همین هفته را در کنار هفته‌های پیش و با مقیاس سقف هفتگی نشان می‌دهد.</p>'
+             + (f' ({fmt_t(tot_c)} از ظرفیت این هفته)' if upct else f' ({fmt_t(tot_c)} ارزش معادل API)')
+             + '، و هر رنگ سهم یک پروژه از آن. نمودار پایین همین هفته را در کنار هفته‌های پیش نشان می‌دهد، هر کدام با مقیاس ظرفیت همان هفته.</p>'
              + f'<div class="shfocus">{row(cur_lt, ci, tot_c, 1.0, f'<p class="shdet">{det}</p>')}</div>')
     full = (f'<section id="pshare"><h2>سهم هر پروژه از کل مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{focus if window and wk else pair}{wk}</section>')
     short_ = (f'<section id="sshare"><h2>سهم پروژه‌ها از مصرف {esc(cur_l)}</h2><p class="lede">{first}</p>{row(cur_lt, ci, tot_c, 1.0)}'
@@ -2140,7 +2233,7 @@ def _cum_html(D, C, pc, pctc, F, a, upto, pend):
         tip = f"تا {jfull(t1)}، ساعت {hm(t1)}: " + "، ".join(f"{n} {F(x)}" for x, n in vals)
         hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" data-tip="{esc(tip)}"></div>'
     lg = legend_html([(c, f'<bdi class="lat">{esc(n)}</bdi>') for n, c, _ in lines])
-    lede = (("درصد سقف هفتگی" if pctc else "ارزش معادل API (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
+    lede = ((f"درصد از ظرفیت {CW()}" if pctc else "ارزش معادل API (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
             "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود.")
     return (f'<section id="pcum"><h2>مسیر مصرف پروژه‌ها در این بازه</h2><p class="lede">{esc(lede)}</p>{lg}'
             f'<div class="lc"><div class="pl">{grid}{xs}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">{paths}</svg>'
@@ -2194,7 +2287,7 @@ def _style_html(D, C, pc, pctc, F):
             "ساعت کار یعنی زمانی که فاصلهٔ پاسخ‌های پیاپی کمتر از ۵ دقیقه بوده است.")
     if per_h.get(best["name"]) and len(rows) > 1:
         lede += f" پرشدت‌ترین پروژه در هر ساعت کار: {best['name']}."
-    head = ("<tr><th>پروژه</th><th>" + ("از سقف" if pctc else "ارزش API") + "</th><th>ساعت کار</th><th>در هر ساعت کار</th><th>هر نشست (شمار)</th>"
+    head = ("<tr><th>پروژه</th><th>" + ("از ظرفیت" if pctc else "ارزش API") + "</th><th>ساعت کار</th><th>در هر ساعت کار</th><th>هر نشست (شمار)</th>"
             "<th>هر پاسخ (دلار)</th><th>ترکیب مدل‌ها</th><th>زیرعامل</th><th>خواندن از حافظهٔ نهان</th><th>خطای ابزار</th><th>سطرهای تغییر</th><th>روزهای فعال</th></tr>")
     return (f'<section id="pstyle"><h2>شیوهٔ کار هر پروژه</h2><p class="lede">{esc(lede)}</p>{lg}'
             f'<div class="inner"><table class="cst"><thead>{head}</thead><tbody>{trs}</tbody></table></div></section>')
@@ -2342,7 +2435,8 @@ def render_monthly_html(D):
         return f'<div class="tile"><div class="tl">{label}</div><div class="tv">{value}</div><div class="ts">{sub}</div></div>'
     tiles = ""
     if g["weeks_eq"] is not None:
-        tiles += tile(f"مصرف {g['plabel']}", f"{fa(g['weeks_eq'], 2)} هفته", f"{fa(tot['pct_points'], 1)}٪ سقف هفتگی، از ظرفیت {fa(g['cap'] / 100, 2)} هفته")
+        tiles += tile(f"مصرف {g['plabel']}", P(tot["pct_points"], 1) if tot.get("pct_points") is not None else "—",
+                      f"از ظرفیت {fa(g['cap'] / 100, 2)} هفته؛ معادل {fa(g['weeks_eq'], 2)} هفتهٔ پر")
     PP = g["PP"]
     if PP and PP.get("pct_points") is not None and tot.get("pct_points") is not None:
         ch = tot["pct_points"] - PP["pct_points"]
@@ -2351,11 +2445,12 @@ def render_monthly_html(D):
         tiles += tile("هزینهٔ واقعی", usd2(SB["period_cost_usd"]), g["plan_txt"])
         if SB.get("unused_usd") is not None:
             tiles += tile("مانده از ظرفیت" if g["partial"] else "مصرف‌نشده", usd2(SB["unused_usd"]),
-                          f"{fa(SB['unused_pct'] / 100, 2)} هفته" + ("، تا پایان بازه" if g["partial"] else ""))
+                          f"{fa(SB['unused_pct'], 1)}٪ ظرفیت ({fa(SB['unused_pct'] * g['cap'] / 10000, 2)} هفته)" + ("، تا پایان بازه" if g["partial"] else ""))
     tiles += tile("ارزش معادل API", usd(tot["cost_usd"]), f"{fa(tot['responses'])} پاسخ، {fa(tot['sessions'])} نشست")
     wrows = "".join("<tr>" + "".join(f'<td{" class=n" if i in (1, 2, 3) else ""}>{c}</td>' for i, c in enumerate(r)) + "</tr>" for r in _mweeks_rows(D))
-    weeks = (f'<section id="weeks"><h2>هفته‌های این بازه</h2><p class="lede">هفته‌ها همان پنجره‌های سقف هفتگی Claude‌اند؛ هفتهٔ اول و آخر ممکن است فقط بخشی در این بازه باشند.</p>'
-             f'<div class="inner"><table><thead><tr><th>هفته</th><th>از سقف هفتگی</th><th>ارزش معادل API</th><th>ضریب (هر ۱٪)</th><th>منبع ضریب</th><th>بازنشانی رایگان میانهٔ هفته</th></tr></thead>'
+    weeks = (f'<section id="weeks"><h2>هفته‌های این بازه</h2><p class="lede">هفته‌ها همان پنجره‌های سقف هفتگی Claude‌اند؛ هفتهٔ اول و آخر ممکن است فقط بخشی در این بازه باشند. '
+             f'درصد هر هفته از ظرفیت همان هفته است: یک سقف هفتگی، و یک سقف دیگر برای هر بازنشانی رایگانی که در آن به کار رفته است.</p>'
+             f'<div class="inner"><table><thead><tr><th>هفته</th><th>از ظرفیت آن هفته</th><th>ارزش معادل API</th><th>ضریب (هر ۱٪ سقف هفتگی)</th><th>منبع ضریب</th><th>بازنشانی رایگان میانهٔ هفته</th></tr></thead>'
              f'<tbody>{wrows}</tbody></table></div></section>')
     unit_pct = g["weeks_eq"] is not None
     proj = ""
@@ -2378,7 +2473,7 @@ def render_monthly_html(D):
                      f'<td class="n">{"۰٪" if unit_pct else "—"}</td><td class="n">—</td><td class="n">۰ دلار</td><td class="n">۰٪</td><td class="n">—</td>'
                      + (f'<td class="n">{prevc}</td>' if PP else "") + "</tr>")
         proj = (f'<section id="projects"><h2>سهم پروژه‌ها</h2>' + (f'<p class="lede">{esc(g["prev_txt"])}</p>' if g["prev_txt"] else "")
-                + f'<div class="inner"><table><thead><tr><th>پروژه</th><th>از سقف هفتگی (جمع هفته‌ها)</th>'
+                + f'<div class="inner"><table><thead><tr><th>پروژه</th><th>از ظرفیت {CW()}</th>'
                 f'<th>هزینهٔ واقعی</th><th>ارزش معادل API</th><th>سهم از مصرف</th><th>سهم زیرعامل</th>'
                 + (f'<th>{esc(g["plabel"])} قبل ← این بازه</th>' if PP else "") + f'</tr></thead><tbody>{prow}</tbody></table></div></section>')
     mrows, mnote = models_by_project_html(models, projects, pc, None, g["SYSV"])
@@ -2422,7 +2517,7 @@ def render_monthly_html(D):
 <header><h1>{esc(g["TITLE"])}</h1><p class="sub">{g["head_sub"]}</p>{xlinks_html(D, "report")}</header>
 {g["wbar"]}
 <div class="verdict ok" role="status">{ICON}<div><p class="vl">{esc(g["plabel"])}</p><h2>{esc(g["VT"])}</h2><p>{esc(" ".join(g["vb"]))}</p></div></div>
-{hidden_html(D)}
+{capacity_html(D)}{hidden_html(D)}
 <section id="status"><h2>خلاصه</h2><div class="tiles">{tiles}</div>{notes}</section>
 {problems_box_html(D, None)}
 {weeks}{proj}{msec}{pmsec}{toks}{dsec}{hsec}{ssec}{ev}
@@ -2474,9 +2569,9 @@ def L(x):
 
 
 def amt(pct, usd_):
-    """'۴۵٫۹ درصد سقف هفتگی (۱٬۰۸۸ دلار ارزش API)', or only the dollars when there is no weight."""
+    """'۴۵٫۹ درصد از ظرفیت هفته (۱٬۰۸۸ دلار ارزش API)', or only the dollars when there is no weight."""
     if pct is not None:
-        return f"{fa(pct, 1)} درصد سقف هفتگی ({usd(usd_)} ارزش API)"
+        return f"{fa(pct, 1)} درصد از ظرفیت {CW()} ({usd(usd_)} ارزش API)"
     return f"{usd(usd_)} ارزش API"
 
 
@@ -2593,7 +2688,7 @@ def hidden_html(D):
             who.append(f"پروژه‌های غیرمرتبط سیستم «{p['system']}»")
         else:
             who.append(f"پروژهٔ «{p['name']}»")
-    amount = (f"{fa(H['pct_points'], 1)} درصد از سقف هفتگی، با ارزش معادل API {usd(H['cost_usd'])}" if H.get("pct_points") is not None
+    amount = (f"{fa(H['pct_points'], 1)} درصد از ظرفیت این {CW()}، با ارزش معادل API {usd(H['cost_usd'])}" if H.get("pct_points") is not None
               else f"ارزش معادل API {usd(H['cost_usd'])}")
     body = (f"مصرف {'، '.join(who)} در این گزارش شمرده نشده است: {amount}، یعنی {fa(H['share_of_cost'] * 100, 1)}٪ از کل مصرف این "
             f"{'پنجره' if weekly else 'بازه'}. ")
@@ -2609,7 +2704,7 @@ def hidden_html(D):
 def only_html(D, H, only, weekly):
     """The central report limited to one system (suggestion 5, 2026-10-07): what the page shows and what stays the account's."""
     others = [p for p in H.get("projects") or [] if not p.get("unrelated")]
-    amount = (f"{fa(H['pct_points'], 1)} درصد از سقف هفتگی، با ارزش معادل API {usd(H['cost_usd'])}" if H.get("pct_points") is not None
+    amount = (f"{fa(H['pct_points'], 1)} درصد از ظرفیت این {CW()}، با ارزش معادل API {usd(H['cost_usd'])}" if H.get("pct_points") is not None
               else f"ارزش معادل API {usd(H['cost_usd'])}")
     names = [f"«{p['system']}»" for p in others]
     who = ("سیستم " if len(names) == 1 else "سیستم‌های ") + (" و ".join(names) if len(names) < 3 else "، ".join(names[:-1]) + " و " + names[-1]) if names else ""
@@ -2717,7 +2812,7 @@ def _eff_secs(D):
     tiles += _tile(f"زمینهٔ بیش از {ktok(C.get('long_threshold') or 300000)} توکن", PR(C.get("long_share") or 0), "سهم این پاسخ‌ها از کل مصرف")
     tiles += _tile("ساخت دوبارهٔ حافظهٔ نهان", PR(CR.get("share") or 0), f"{fa(CR.get('count') or 0)} بار پس از مکثی بیش از ۵ دقیقه")
     tiles += _tile("ساعت کار فعال", f"{fa(AC.get('active_hours') or 0, 1)} ساعت",
-                   (f"در هر ساعت {fa(AC['pct_per_hour'], 2)}٪ سقف ({usd(AC['usd_per_hour'])})" if AC.get("pct_per_hour") is not None
+                   (f"در هر ساعت {fa(AC['pct_per_hour'], 2)}٪ ظرفیت ({usd(AC['usd_per_hour'])})" if AC.get("pct_per_hour") is not None
                     else f"در هر ساعت {usd(AC.get('usd_per_hour') or 0)} ارزش API"))
     tiles += _tile("خطای ابزارها", PR(TL.get("error_rate") or 0, 1), f"{fa(TL.get('errors') or 0)} از {fa(TL.get('calls') or 0)} فراخوانی")
     tiles += _tile("فشرده‌سازی زمینه", f"{fa(CM.get('count') or 0)} بار", f"{fa(CM.get('manual') or 0)} دستی، {fa(CM.get('auto') or 0)} خودکار")
@@ -2891,7 +2986,7 @@ def _eff_secs(D):
 
     # ---- active time and output
     if AC:
-        per = (f"{fa(AC['pct_per_hour'], 2)} درصد سقف هفتگی ({usd(AC['usd_per_hour'])} ارزش API)" if AC.get("pct_per_hour") is not None
+        per = (f"{fa(AC['pct_per_hour'], 2)} درصد از ظرفیت {CW()} ({usd(AC['usd_per_hour'])} ارزش API)" if AC.get("pct_per_hour") is not None
                else f"{usd(AC.get('usd_per_hour') or 0)} ارزش API")
         lede = (f"زمان فعال جمع فاصله‌های کمتر از ۵ دقیقه میان پاسخ‌هاست، چه در نشست اصلی و چه در زیرعامل‌ها: {fa(AC.get('active_hours') or 0, 1)} ساعت. "
                 f"در هر ساعت فعال {per} مصرف شد. در فایل‌ها {fa(AC.get('lines_added') or 0)} خط افزوده و {fa(AC.get('lines_removed') or 0)} خط حذف شد"
@@ -2906,7 +3001,7 @@ def _eff_secs(D):
     # ---- method
     cheap = (A.get("inherited_expensive") or {}).get("cheap_model") or th.get("cheap_agent_model")
     M = [
-        ("ارزش معادل API و درصد سقف", "همان روش گزارش مصرف: هر پاسخ با قیمت API به دلار تبدیل می‌شود و با ضریب تبدیل هفتهٔ خودش به درصد سقف هفتگی."),
+        ("ارزش معادل API و درصد ظرفیت", f"همان روش گزارش مصرف: هر پاسخ با قیمت API به دلار تبدیل می‌شود، با ضریب تبدیل هفتهٔ خودش به سقف هفتگی، و سپس به درصد از ظرفیت این {CW()}."),
         ("اجرای زیرعامل", "هر فایل لاگ زیرعامل یک اجراست. نوع، کار و مدل خواسته‌شده از فایل meta.json کنار آن می‌آید؛ اگر مدلی خواسته نشده باشد، زیرعامل مدل نشست اصلی را به ارث برده است. "
                            "مدت از نخستین تا آخرین پاسخ همان اجراست."),
         ("زمینه", "زمینهٔ هر پاسخ جمع ورودی، نوشتن در حافظهٔ نهان و خواندن از آن است، یعنی همهٔ متنی که مدل در آن نوبت خوانده است."),
@@ -3392,7 +3487,7 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 @@IF_days@@<section id="days">
 <h2>مصرف روزانه</h2>
 <p class="lede">@@DAYLEDE@@</p>
-<div class="chartbox" id="c-days" role="img" aria-label="مصرف هر روز از پنجره، به درصد سقف و به تفکیک پروژه"></div>
+<div class="chartbox" id="c-days" role="img" aria-label="مصرف هر روز از پنجره، به درصد ظرفیت هفته و به تفکیک پروژه"></div>
 <div class="legend" id="lg-proj"></div>
 <details><summary>جدول روزها</summary><div class="inner"><table><thead><tr><th>روز</th><th>@@COLU@@</th><th>انباشته</th><th>ارزش معادل API</th><th>پرمصرف‌ترین پروژه</th></tr></thead><tbody>@@DAYROWS@@</tbody></table></div></details>
 </section>@@/IF@@
