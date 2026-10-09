@@ -5,7 +5,8 @@ manages everything on /access, «دسترسی‌ها»: the viewers (each with a
 may see: every system or one), the systems that send (each one's key inside a ready command), his own password, and the old
 links with keys (/?k=), which keep working until he revokes them there.
 
-  DIR/users.json     {"users": {name: {role: owner|viewer, scope: SYSTEM|null, hash, created, seen}}}
+  DIR/users.json     {"users": {name: {role: owner|viewer, scope: SYSTEM|null, own: SYSTEM|null, hash, created, seen}}}
+                     (own, 2026-10-09: for a viewer of every system, the one system whose projects they name on /projects)
   DIR/sessions.json  {sha256(token): {u, exp, c}}
 
 Passwords are stored as PBKDF2-SHA256 hashes, never as such. Five wrong passwords from one address, or twenty for one name,
@@ -92,13 +93,15 @@ def new_password():
     return "-".join("".join(secrets.choice(ALPHA) for _ in range(4)) for _ in range(3))
 
 
-def set_user(name, role, scope=None, pw=None):
-    """Make a user or give it a new password (and end its sessions); returns the password."""
+def set_user(name, role, scope=None, pw=None, own=None):
+    """Make a user or give it a new password (and end its sessions); returns the password. `own`: see users.json above; a new
+    password keeps the one the user had."""
     pw = pw or new_password()
     with LOCK:
         u = users()
         old = u.get(name) or {}
-        u[name] = {"role": role, "scope": scope if role == "viewer" else None, "hash": hash_pw(pw),
+        own = (own or old.get("own")) if role == "viewer" and not scope else None
+        u[name] = {"role": role, "scope": scope if role == "viewer" else None, "own": own, "hash": hash_pw(pw),
                    "created": old.get("created") or _now(), "seen": old.get("seen")}
         save_users(u)
     end_user(name)
@@ -363,9 +366,15 @@ def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None, who="
             cur = u.get("scope") or ""
             so = "".join(f'<option value="{esc(v)}"{" selected" if v == cur else ""}>{t}</option>'
                          for v, t in [("", "همهٔ سیستم‌ها")] + [(s, f"فقط {esc(s)}") for s in sysnames + ([cur] if cur and cur not in sysnames else [])])
+            # a viewer of every system may still name one system's projects (2026-10-09); a viewer of one system names that one's
+            own = u.get("own") or ""
+            oo = "".join(f'<option value="{esc(v)}"{" selected" if v == own else ""}>{t}</option>'
+                         for v, t in [("", "هیچ سیستمی")] + [(s, esc(s)) for s in sysnames + ([own] if own and own not in sysnames else [])])
             sees = (f'<form class="inl scf" method="post" action="/access"><input type="hidden" name="do" value="vscope">'
                     f'<input type="hidden" name="name" value="{esc(name)}"><select name="scope" aria-label="چه ببیند">{so}</select>'
-                    f'<button class="b" type="submit">ذخیره</button></form>')
+                    + (f'<label class="own">نام‌گذاری پروژه‌های <select name="own" aria-label="پروژه‌های کدام سیستم را نام دهد">{oo}</select></label>'
+                       if not cur else "")
+                    + f'<button class="b" type="submit">ذخیره</button></form>')
         vrows += (f'<tr><td data-label="نام کاربری"><span class="v"><bdi class="lat"><b>{esc(name)}</b></bdi></span></td>'
                   f'<td data-label="چه می‌بیند"><span class="v">{sees}</span></td>'
                   f'<td data-label="آخرین بازدید"><span class="v">{when(u.get("seen"))}</span></td>'
@@ -378,12 +387,16 @@ def access_page(css, nav, me, via, systems, old_keys, base, ago, msg=None, who="
     vtable = (f'<table><thead><tr><th>نام کاربری</th><th>چه می‌بیند</th><th>آخرین بازدید</th><th></th></tr></thead><tbody>{vrows}</tbody></table>'
               if vrows else '<p class="hint">هنوز بیننده‌ای نساخته‌اید.</p>')
     opts = '<option value="">همهٔ سیستم‌ها</option>' + "".join(f'<option value="{esc(s)}">فقط {esc(s)}</option>' for s in sysnames)
-    what = (f'<label>چه ببیند <select name="scope">{opts}</select></label>' if who == "owner" else
+    oopts = '<option value="">هیچ سیستمی</option>' + "".join(f'<option value="{esc(s)}">{esc(s)}</option>' for s in sysnames)
+    what = (f'<label>چه ببیند <select name="scope">{opts}</select></label>'
+            f'<label>نام‌گذاری پروژه‌های <select name="own">{oopts}</select></label>' if who == "owner" else
             f'<input type="hidden" name="scope" value="{esc(scope or "")}"><span>فقط سیستم <bdi class="lat">{esc(scope or "")}</bdi></span>')
     intro_v = ('<p class="hint">هر بیننده با نام کاربری و گذرواژهٔ خودش وارد می‌شود. بیننده‌ای که فقط یک سیستم را می‌بیند، '
              'روزها، مدل‌ها، نشست‌ها و ابزارهای همان سیستم را می‌بیند و فهرست سیستم‌ها، صفحهٔ وضعیت سیستم‌ها و نام سیستم‌های دیگر را نمی‌بیند؛ '
              'سقف هفتگی و پیش‌بینی را مثل همه برای کل حساب می‌بیند. در همین صفحه گذرواژه‌اش را عوض می‌کند، بیننده‌های همان سیستم را می‌سازد و برمی‌دارد، '
-             'و دستور اتصال و کلید تازهٔ همان سیستم را می‌گیرد؛ در صفحهٔ «نام‌گذاری پروژه‌ها» هم پروژه‌های همان سیستم را نام می‌دهد یا کنار می‌گذارد. زبانهٔ «پروژه‌ها»ی گزارش را همهٔ بیننده‌ها می‌بینند؛ شمردن دوبارهٔ پروژه‌های کنارگذاشته فقط کار شماست. '
+             'و دستور اتصال و کلید تازهٔ همان سیستم را می‌گیرد؛ در صفحهٔ «نام‌گذاری پروژه‌ها» هم پروژه‌های همان سیستم را نام می‌دهد یا کنار می‌گذارد. '
+             'بیننده‌ای که همهٔ سیستم‌ها را می‌بیند، پروژه‌های سیستمی را نام می‌دهد که در «نام‌گذاری پروژه‌های» برایش برگزیده‌اید، و اگر «هیچ سیستمی» باشد، هیچ پروژه‌ای را. '
+             'زبانهٔ «پروژه‌ها»ی گزارش را همهٔ بیننده‌ها می‌بینند؛ شمردن دوبارهٔ پروژه‌های کنارگذاشته فقط کار شماست. '
              'برای عوض کردن دسترسی یک بیننده، در ستون «چه می‌بیند» گزینهٔ تازه را بردارید و «ذخیره» را بزنید؛ لازم نیست دوباره وارد شود.</p>')
     if who == "scoped":
         intro_v = (f'<p class="hint">بیننده‌های دیگر سیستم <bdi class="lat">{esc(scope)}</bdi>. هر کدام با نام کاربری و گذرواژهٔ خودش وارد می‌شود و، مثل شما، '
@@ -498,10 +511,11 @@ def apply(form, me, via, keys_load, keys_save, sysnames, base, who="owner", scop
             return "err", "نام کاربری باید با حرف کوچک لاتین یا رقم شروع شود و ۲ تا ۳۲ نویسه از حروف کوچک لاتین، رقم، نقطه یا خط تیره باشد."
         if name in users():
             return "err", f"نام کاربری {esc(name)} پیش‌تر ساخته شده است."
-        if scope and scope not in sysnames:
+        own = None if scope else (form.get("own") or "").strip() or None
+        if (scope and scope not in sysnames) or (own and own not in sysnames):
             return "err", "این سیستم شناخته نیست."
-        pw = set_user(name, "viewer", scope)
-        what = "همهٔ سیستم‌ها" if not scope else f"فقط سیستم {esc(scope)}"
+        pw = set_user(name, "viewer", scope, own=own)
+        what = ("همهٔ سیستم‌ها" if not scope else f"فقط سیستم {esc(scope)}") + (f"، و نام‌گذاری پروژه‌های {esc(own)}" if own else "")
         return "ok", (f'<p>بیننده ساخته شد ({what}). این را برایش بفرستید؛ گذرواژه فقط همین یک بار نشان داده می‌شود:</p>'
                       f'<div class="cmd"><code class="cred">نشانی: {esc(base)}\nنام کاربری: {esc(name)}\nگذرواژه: {esc(pw)}</code><button type="button" class="cp">کپی</button></div>')
     if do == "vreset":
@@ -516,17 +530,22 @@ def apply(form, me, via, keys_load, keys_save, sysnames, base, who="owner", scop
         if not u or u.get("role") != "viewer":
             return "err", "این بیننده پیدا نشد."
         new = (form.get("scope") or "").strip() or None
-        if new and new not in sysnames:
+        # the second select is on the form only while the viewer sees every system; without it the choice stays as it was
+        own = None if new else ((form.get("own") or "").strip() or None) if "own" in form else u.get("own")
+        if (new and new not in sysnames) or (own and own not in sysnames):
             return "err", "این سیستم شناخته نیست."
-        if new == u.get("scope"):
+        if new == u.get("scope") and own == u.get("own"):
             return "ok", f"<p>دسترسی {esc(name)} همان بود و تغییری نکرد.</p>"
         with LOCK:
             uu = users()
             uu[name]["scope"] = new
+            uu[name]["own"] = own
             save_users(uu)
         what = "همهٔ سیستم‌ها" if not new else f'فقط سیستم <bdi class="lat">{esc(new)}</bdi>'
-        return "ok", (f"<p>{esc(name)} از این پس {what} را می‌بیند. اگر وارد است، لازم نیست دوباره وارد شود؛ "
-                      "با بارگذاری دوبارهٔ صفحه، گزارش تازه را می‌بیند.</p>")
+        names = (f'پروژه‌های <bdi class="lat">{esc(new)}</bdi>' if new else f'پروژه‌های <bdi class="lat">{esc(own)}</bdi>' if own
+                 else "هیچ پروژه‌ای")
+        return "ok", (f"<p>{esc(name)} از این پس {what} را می‌بیند و در صفحهٔ «نام‌گذاری پروژه‌ها» {names} را نام می‌دهد. "
+                      "اگر وارد است، لازم نیست دوباره وارد شود؛ با بارگذاری دوبارهٔ صفحه، دسترسی تازه را دارد.</p>")
     if do == "vdel":
         u = users().get(name)
         if not u or u.get("role") != "viewer":

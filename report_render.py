@@ -1706,7 +1706,7 @@ def compare_html(D, pc, pct, ctx):
 
 def _funds_html(D, ctx):
     """The tab «پروژه‌ها» of the central report (2026-10-08; until then «منابع مالی», split by funding source): each project's
-    share of the period and its % of the weekly limit, under the name given on the page /funds or its alias, and the recent
+    share of the period and its % of the weekly limit, under the name given on the page /projects or its alias, and the recent
     Claude windows split by project. Every viewer sees it, each over the systems their page shows. The data is `funds`, the
     engine's funds_block with one group per project. The server swaps «پروژه» for «سیستم» on its pages; here a project is a
     project, so the text is kept as written."""
@@ -1782,7 +1782,7 @@ def _funds_html(D, ctx):
     can = (D.get("central") or {}).get("can_name")
     note = ('<p class="note">هر پروژه با نامی آمده است که در صفحهٔ «نام‌گذاری پروژه‌ها» به آن داده شده، و پروژهٔ بی‌نام با نام مستعارش، مانند «PC1 · پروژهٔ ۳». '
             'پروژه‌ای که روی دو سیستم یک نام گرفته، یک‌جا شمرده می‌شود.'
-            + (' <a href="/funds">نام دادن و کنار گذاشتن پروژه‌ها ←</a>' if can else "") + '</p>')
+            + (' <a href="/projects">نام دادن و کنار گذاشتن پروژه‌ها ←</a>' if can else "") + '</p>')
     out = (f'<section id="funds"><!--keep--><h2>سهم هر پروژه از مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{bars}{table}{note}<!--/keep--></section>')
 
     if len(W) >= 2 and any(w.get("by_group") for w in W):

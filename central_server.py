@@ -40,7 +40,7 @@ show (the engine's hide_projects) but not out of the limit, the estimate and the
 An owner can count them in again with ?x=all (the link in the picker); a share key always sees them left out.
 
 Projects (central_funds.py): each system sends a salted hash of every session's project, shown as «پروژهٔ n» of that system.
-On the page /funds, «نام‌گذاری پروژه‌ها», the owner names or leaves out any system's projects, and a viewer of one system only
+On the page /projects (/funds until 2026-10-09), «نام‌گذاری پروژه‌ها», the owner names or leaves out any system's projects, and a viewer of one system only
 that system's (2026-10-08); the report's tab «پروژه‌ها», which every viewer sees, gives each project's share of the usage and
 its % of the weekly limit. The funding sources that sat above the projects until 2026-10-08 were dropped at the owner's word.
 """
@@ -95,6 +95,19 @@ MARK = " · کنارگذاشته"  # suffix of the ledger «project» that holds
 EXCL = {}               # system -> set of hashed sessions it leaves out (loaded from the ledger on first use)
 ROLE = threading.local()  # v: owner|share, scope: the one system a viewer sees, user, via: session|key
 
+
+def names_of(role, scope, user):
+    """Whose projects this person names on /projects: None for the owner (every system's), else one system's name, or None
+    when they may name none: a viewer of one system that system, a viewer of every system the one chosen for them on /access
+    (`own`, 2026-10-09)."""
+    if role == "owner":
+        return None
+    return scope or (user or {}).get("own") or None
+
+
+def may_name(role, scope, user):
+    return role == "owner" or bool(names_of(role, scope, user))
+
 # The pages say «پروژه» where the central ledger has a system, and «همین رایانه» where it has every system that reports.
 WORDS = [("پروژه‌ای", "سیستمی"), ("پروژهٔ", "سیستم"), ("پروژه", "سیستم"),
          ("همین رایانه", "سیستم‌های متصل به مرکز"), ("این رایانه", "سیستم‌های متصل به مرکز"), ("همین سیستم", "سیستم‌های متصل به مرکز")]
@@ -142,7 +155,7 @@ def client_excl(conn, system):
 
 
 def excl_set(conn, system):
-    """Every session of `system` filed as left out: the system's own list and the projects left out in the panel /funds."""
+    """Every session of `system` filed as left out: the system's own list and the projects left out in the panel /projects."""
     if system not in EXCL:
         EXCL[system] = client_excl(conn, system) | cf.panel_sessions(conn, cf.load(), system)
     return EXCL[system]
@@ -250,7 +263,7 @@ def central_settings_for(var):
     """The left-out projects are hidden unless counted in; with one system chosen, every other system is hidden too. The
     limit, the official number, the estimate and the forecast stay the account's: the engine hides rows only from what a page
     shows. Once systems have sent their projects, every build says which project each response belongs to, by the name given
-    on /funds or the alias (`group_of`, the engine's funds_block: the tab «پروژه‌ها»)."""
+    on /projects or the alias (`group_of`, the engine's funds_block: the tab «پروژه‌ها»)."""
     x, sy, m, a = vparts(var)
     s = eng.load_settings()
     if m == "new":
@@ -287,7 +300,7 @@ def central_page_data(params, now):
     sy = systems()
     x, only, _, _ = vparts(key[4])
     data["central"] = {"systems": sy, "excluded_counted": x == "all", "only": only,
-                       "can_name": getattr(ROLE, "v", None) == "owner" or bool(getattr(ROLE, "scope", None))}  # may open /funds
+                       "can_name": may_name(getattr(ROLE, "v", None), getattr(ROLE, "scope", None), getattr(ROLE, "user", None))}  # may open /projects
     if isinstance(data.get("validity"), dict):
         data["validity"] = dict(data["validity"], systems_included=sy)
     scope = getattr(ROLE, "scope", None)
@@ -339,9 +352,11 @@ def central_nav_html(params, key, now, fname, error=None):
                 f'{"☑" if on else "☐"} کنار گذاشتن نتایج پروژه‌های غیرمرتبط</a><!--/keep-->')
         out = out.replace("<!--r2-->", link, 1)
     # the other pages and «خروج» on a row of their own (2026-10-08: on the first row they pushed it onto a second line)
-    funds = ('<!--keep--><a class="tog sys" href="/funds" title="'
-             + ("نام دادن به پروژه‌های هر سیستم و کنار گذاشتن پروژه‌های غیرمرتبط" if owner else "نام دادن به پروژه‌های این سیستم و کنار گذاشتن پروژه‌های غیرمرتبط")
-             + '">نام‌گذاری پروژه‌ها</a><!--/keep-->' if owner or scope else "")
+    mine = names_of(getattr(ROLE, "v", None), scope, getattr(ROLE, "user", None))
+    funds = ('<!--keep--><a class="tog sys" href="/projects" title="'
+             + ("نام دادن به پروژه‌های هر سیستم و کنار گذاشتن پروژه‌های غیرمرتبط" if owner else
+                f"نام دادن به پروژه‌های {html.escape(mine or '')} و کنار گذاشتن پروژه‌های غیرمرتبط")
+             + '">نام‌گذاری پروژه‌ها</a><!--/keep-->' if owner or mine else "")
     via = getattr(ROLE, "via", None)
     tip = ("بیننده‌ها، کلید سیستم‌ها و گذرواژهٔ شما" if owner else "گذرواژهٔ شما، بیننده‌ها و کلید این سیستم" if scope else "گذرواژهٔ شما")
     access = f'<a class="tog sys" href="/access" title="{tip}">دسترسی‌ها</a>' if owner or via == "session" else ""
@@ -465,8 +480,8 @@ def store_excluded(system, rows, nproj, nbytes=0, client=None):
 
 
 def store_projects(system, rows, nbytes=0, client=None):
-    """A system's sessions with the hash of their project (2026-10-07): which sessions are one project, for the page /funds and
-    the tab «پروژه‌ها». A session of a project left out on /funds is filed as left out at once."""
+    """A system's sessions with the hash of their project (2026-10-07): which sessions are one project, for the page /projects and
+    the tab «پروژه‌ها». A session of a project left out on /projects is filed as left out at once."""
     with rs.LOCK:
         conn = eng.open_ledger(rs.LEDGER[0])
         try:
@@ -502,7 +517,7 @@ def store_projects(system, rows, nbytes=0, client=None):
 
 
 def save_funds(form, scope=None):
-    """The page /funds was posted: save it, file the projects left out there, and build every page again. A viewer of one
+    """The page /projects was posted: save it, file the projects left out there, and build every page again. A viewer of one
     system (`scope`) changes only that system's projects."""
     sy = [scope] if scope else systems()
     new = cf.apply_form(form, sy)
@@ -933,12 +948,13 @@ def systems_page(now_utc=None):
             f'{verdict}<div class="tiles">{tiles}</div>{table}{notes}</div>{SYS_JS}</body></html>')
 
 
-def funds_page(params, scope=None):
-    """«نام‌گذاری پروژه‌ها»: every system's projects for the owner, one system's for a viewer of that system (2026-10-08)."""
+def funds_page(params, scope=None, all_systems=True):
+    """«نام‌گذاری پروژه‌ها» (/projects; /funds until 2026-10-09): every system's projects for the owner, one system's for a
+    viewer who may name it (2026-10-08). `all_systems`: the person sees every system, so the page links to /systems."""
     msg = "saved" if params.get("saved") else None
     nav = (f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><a href="/#tab-funds">زبانهٔ «پروژه‌ها»</a>'
            '<span class="sp"></span><a class="tog" href="/access">دسترسی‌ها</a>'
-           + ("" if scope else '<a class="tog" href="/systems">وضعیت سیستم‌ها</a>') + '</nav>')
+           + ('<a class="tog" href="/systems">وضعیت سیستم‌ها</a>' if all_systems else "") + '</nav>')
     conn = eng.open_ledger(rs.LEDGER[0])
     try:
         return cf.panel_page(conn, ([scope] if scope in systems() else []) if scope else systems(), datetime.now(), SYS_CSS, nav, msg, scope)
@@ -957,16 +973,15 @@ def access_who(role, scope):
 
 def access_page(params, user, via, base, role="owner", scope=None):
     who = access_who(role, scope)
+    named = '<a class="tog" href="/projects">نام‌گذاری پروژه‌ها</a>' if names_of(role, scope, user) else ""
     k = load_keys()
     pushes = push_status()
     by = {n: x for x, n in k["systems"].items()}
     names = all_system_names() if who == "owner" else [scope] if who == "scoped" else []
     S = [{"name": n, "key": by.get(n), "last": _utc((pushes.get(n) or {}).get("last_push_utc"))} for n in names]
     nav = (f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span>'
-           '<a class="tog" href="/funds">نام‌گذاری پروژه‌ها</a><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>' if who == "owner" else
-           f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span>'
-           '<a class="tog" href="/funds">نام‌گذاری پروژه‌ها</a></nav>' if who == "scoped" else
-           f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a></nav>')
+           '<a class="tog" href="/projects">نام‌گذاری پروژه‌ها</a><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>' if who == "owner" else
+           f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span>{named}</nav>')
     return ca.access_page(SYS_CSS, nav, user, via, S, len(k["owner"]) + len(k["share"]), base, ago, ca.take_flash(params.get("m")),
                           who=who, scope=scope)
 
@@ -979,7 +994,7 @@ def safe_next(n):
     return n
 
 
-PAGES = ("/", "/index.html", "/download", "/status", "/systems", "/funds", "/access")
+PAGES = ("/", "/index.html", "/download", "/status", "/systems", "/projects", "/funds", "/access")
 
 
 SYSPOP_CSS = """<style>
@@ -1123,9 +1138,16 @@ class Handler(rs.Handler):
             if role != "owner" and via != "session":
                 return self._send(403, locked_page())
             return self._send(200, access_page(params, user, via, self._base(), role, scope))
+        if u.path == "/funds":  # the page's address until 2026-10-09
+            return self._send(301, "", headers={"Location": "/projects" + ("?" + u.query if u.query else "")})
+        if u.path == "/projects":  # «نام‌گذاری پروژه‌ها»: the owner every system's projects, a viewer the one system they may name
+            if role == "owner":
+                return self._send(200, funds_page(params))
+            mine = names_of(role, scope, user)
+            if not mine:
+                return self._send(403, locked_page())
+            return self._send(200, funds_page(params, mine, all_systems=not scope))
         if scope:  # a viewer of one system: every page is that system's, and the pages about all systems are closed
-            if u.path == "/funds":  # that system's projects only (2026-10-08)
-                return self._send(200, funds_page(params, scope))
             if u.path in ("/status", "/systems"):
                 return self._send(403, locked_page())
             if scope not in systems():
@@ -1147,17 +1169,13 @@ class Handler(rs.Handler):
             with rs.LOCK:
                 page = systems_page()
             return self._send(200, page)
-        if u.path == "/funds":
-            if role != "owner":
-                return self._send(403, locked_page())
-            return self._send(200, funds_page(params))
         if u.path in ("/", "/index.html", "/download") and not systems():
             return self._send(200, empty_page())
         return super().do_GET()
 
     def do_POST(self):
         u = urllib.parse.urlsplit(self.path)
-        if u.path == "/funds":
+        if u.path in ("/projects", "/funds"):
             return self.post_funds()
         if u.path == "/login":
             return self.post_login()
@@ -1221,21 +1239,22 @@ class Handler(rs.Handler):
         return self._send(303, "", headers={"Location": "/access?m=" + ca.flash(kind, body)})
 
     def post_funds(self):
-        """The form of /funds: the owner, or a viewer of one system for that system's projects. The cookies are SameSite=Lax,
-        so another site cannot post it, and a browser's Origin, when sent, must be this host."""
-        role, scope = self._auth()[:2]
-        if not (role == "owner" or scope) or not self._same_origin():
+        """The form of /projects: the owner, or a viewer for the one system they may name. The cookies are SameSite=Lax, so
+        another site cannot post it, and a browser's Origin, when sent, must be this host."""
+        role, scope, user = self._auth()[:3]
+        mine = names_of(role, scope, user)
+        if not (role == "owner" or mine) or not self._same_origin():
             return self._send(403, locked_page())
         n = int(self.headers.get("Content-Length") or 0)
         if n <= 0 or n > 2 * 1024 * 1024:
             return self._send(400, "")
         form = {k: v[-1] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True).items()}
         try:
-            save_funds(form, None if role == "owner" else scope)
+            save_funds(form, None if role == "owner" else mine)
         except Exception:
             eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} central funds save FAILED\n{traceback.format_exc()}")
             return self._send(500, locked_page())
-        return self._send(303, "", headers={"Location": "/funds?saved=1"})
+        return self._send(303, "", headers={"Location": "/projects?saved=1"})
 
 
 def setup(data_dir):

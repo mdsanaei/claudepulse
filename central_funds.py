@@ -2,7 +2,7 @@
 
 The server never learns a project's name. Each system sends, for every session, a salted hash of its project
 (central_sync.session_projects), so the server knows which sessions are one project and shows it under an alias, «پروژهٔ n»
-of that system, numbered in order of first use. On the page /funds, «نام‌گذاری پروژه‌ها», a project can be given a name,
+of that system, numbered in order of first use. On the page /projects (/funds until 2026-10-09), «نام‌گذاری پروژه‌ها», a project can be given a name,
 which is kept on the server only, or be left out of the central report («کنار گذاشته شود»), as central_sync.py --exclude
 does on a system. A project given the same name on two systems is counted as one. The owner sees and sets every system's
 projects there; a viewer of one system (central_access, `scope`) sees and sets only that system's.
@@ -403,7 +403,7 @@ def _days_spark(TL, sy, pid):
 
 
 def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
-    """The page /funds, «نام‌گذاری پروژه‌ها»: every project of `systems` (the owner: all of them; a viewer of one system: that
+    """The page /projects, «نام‌گذاری پروژه‌ها»: every project of `systems` (the owner: all of them; a viewer of one system: that
     one), with its chart, name and «کنار گذاشته شود»."""
     c = load()
     esc, fa = rr.esc, rr.fa
@@ -465,7 +465,7 @@ def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
              'پروژهٔ کنارگذاشته در هیچ سهمی شمرده نمی‌شود، ولی در سقف هفتگی و پیش‌بینی، که برای کل حساب است، می‌ماند.</p>')
     if scope:
         intro += f'<p class="fp-intro">این صفحه فقط پروژه‌های سیستم <bdi class="lat">{esc(scope)}</bdi> را نشان می‌دهد و فقط همان‌ها را تغییر می‌دهد.</p>'
-    form = (f'<form method="post" action="/funds">{psecs}'
+    form = (f'<form method="post" action="/projects">{psecs}'
             '<div class="fp-save"><button type="submit">ذخیره</button><span>همهٔ تغییرهای این صفحه با هم ذخیره می‌شوند.</span></div></form>')
     title = f"پروژه‌های {scope}" if scope else "نام‌گذاری پروژه‌ها"
     return ("<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"

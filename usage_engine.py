@@ -1794,7 +1794,7 @@ def shown_rows(settings, recs, af):
 
 def funds_block(rows, prev_rows, settings, names, wfun, weeks):
     """Usage by group: `settings["group_of"]`, set by the central server, says which group a record belongs to; since
-    2026-10-08 a group is a project, by the name given on the server's page /funds or its alias (the tab «پروژه‌ها»; until
+    2026-10-08 a group is a project, by the name given on the server's page /projects or its alias (the tab «پروژه‌ها»; until
     then a funding source). Optional: `group_names` names and orders the groups, `sub_of` splits each into named parts. In % of the weekly limit when every record has a rate (each its own window's on a period page), else
     API-equivalent dollars; shares are of API-equivalent dollars, as everywhere else."""
     g_of, sub_of = settings["group_of"], settings.get("sub_of") or (lambda r: None)
