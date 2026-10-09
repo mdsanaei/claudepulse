@@ -2954,7 +2954,7 @@ def render_efficiency_html(D):
 # ================================================================= topic tabs (2026-10-06, private/report-pages-split-design.md)
 TABS = [
     ("summary", "خلاصه", ["verdict", "callout", "scngap", "sshare", "status", "pbox", "limits", "cost"]),
-    ("projects", "پروژه‌ها", ["pshare", "pcum", "projects", "pcompare", "pstyle", "phours"]),
+    ("projects", "پروژه‌ها", ["pcum", "pshare", "projects", "pcompare", "pstyle", "phours"]),
     ("funds", "پروژه‌ها", ["funds", "fweeks"]),  # the central report's projects (2026-10-08; «منابع مالی» until then); the projects tab there reads «سیستم‌ها»
     ("models", "مدل‌ها", ["models", "mlost", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
