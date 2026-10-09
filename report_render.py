@@ -1627,7 +1627,7 @@ table.cst td{white-space:nowrap}table.cst th{white-space:normal;min-width:4.5em}
 .shlim{position:absolute;top:-4px;height:38px;border-inline-start:1.5px dashed var(--ink2);z-index:1;pointer-events:none}
 .shrow .shl{font-size:.82rem;color:var(--ink2);padding-top:5px}
 .shfocus{margin:0 0 14px}.shfocus .shb .sbar{height:44px}.shfocus .shb .slab{font-size:.9rem;margin-top:5px}
-.shdet{display:flex;flex-wrap:wrap;gap:2px 22px;margin:4px 0 0;font-size:.86rem;color:var(--ink2);line-height:1.9}.shdet .nm{white-space:nowrap}.shdet b{color:var(--ink)}.shdet .dot{margin-inline-end:5px}
+.shdet{display:flex;flex-wrap:wrap;gap:2px 22px;margin:4px 0 0;font-size:.86rem;color:var(--ink2);line-height:1.9}.shdet .nm{white-space:nowrap}@media (max-width:560px){.shdet .nm{white-space:normal}}.shdet b{color:var(--ink)}.shdet .dot{margin-inline-end:5px}
 .shrow.wk{padding:4px 0}.shrow.wk .sht{font-weight:600}.shrow.wk.inr .shl,.shrow.wk.inr .sht{color:var(--ink);font-weight:700}
 .shb{min-width:0}
 tr.fgh th{padding-top:14px;font-size:.95rem;color:var(--ink);text-align:start}
@@ -1636,7 +1636,7 @@ tr.fgh th{padding-top:14px;font-size:.95rem;color:var(--ink);text-align:start}
 .shb .sbar i:first-child{border-radius:0 6px 6px 0}.shb .sbar i:last-child{border-radius:6px 0 0 6px}.shb .sbar i:only-child{border-radius:6px}
 .shb .slab{display:flex;gap:2px;margin-top:3px;font-size:.8rem;line-height:1.35;font-variant-numeric:tabular-nums}
 .shb .slab span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center}
-.shb .slab span.sall{flex:none;overflow:visible;text-align:start}
+.sall{margin-top:3px;font-size:.8rem;line-height:1.5;font-variant-numeric:tabular-nums}.sall>span{white-space:nowrap}
 .shb.sm .sbar{height:14px}.shb.sm .sbar i:first-child{border-radius:0 3px 3px 0}.shb.sm .sbar i:last-child{border-radius:3px 0 0 3px}.shb.sm .sbar i:only-child{border-radius:3px}
 .shb.sm .slab{font-size:.7rem;margin-top:1px;color:var(--ink2)}
 @media (max-width:560px){.shrow{grid-template-columns:minmax(0,1fr) auto}.shrow .shl{padding-top:0;grid-column:1/-1}.shrow .sht{padding-top:0}table.cst .usdc{display:none}}
@@ -1903,10 +1903,12 @@ def _sbar(items, small=False, frac=1.0, latin=True):
         lab = (f'{bd(n)} <b>{share(r)}</b>' if w >= 0.14 and not small
                else f"<b>{share(r)}</b>" if w >= (0.06 if small else 0.05) else "")
         labs += f'<span style="flex:{r:.5f} 1 0">{lab}</span>'
-    if not small and frac < 0.5:  # too short to write under each segment: one line of every share instead
-        labs = '<span class="sall">' + " · ".join(f'{bd(n)} <b>{share(v / tot)}</b>' for k, n, v in items if v > 0) + "</span>"
+    sall = ""
+    if not small and frac < 0.5:  # too short to write under each segment: every share on a line of the whole column instead
+        sall = '<div class="sall">' + " · ".join(f'<span>{bd(n)} <b>{share(v / tot)}</b></span>' for k, n, v in items if v > 0) + "</div>"
+        labs = ""
     return (f'<div class="shb{" sm" if small else ""}" style="width:{max(frac, 0.004) * 100:.2f}%">'
-            f'<div class="sbar">{segs}</div><div class="slab">{labs}</div></div>')
+            f'<div class="sbar">{segs}</div>' + (f'<div class="slab">{labs}</div>' if labs else "") + f'</div>{sall}')
 
 
 def _share_html(D, pc, pct, ctx, a, upto, pend):
