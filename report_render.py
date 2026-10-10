@@ -137,6 +137,9 @@ WBAR_CSS = """<style>
 .wb-use+.wb-cd{border-inline-start:1px solid var(--grid);padding-inline-start:18px}
 .wb-cd .wb-big{color:var(--h5)}.wbar.done .wb-cd .wb-big{color:var(--ink2)}
 .wb-cd bdi{direction:ltr;unicode-bidi:isolate}
+.wb-cd .wb-meter i{background:var(--h3)}
+.wb-tp b{font-weight:800;font-size:1rem;color:var(--h5);font-variant-numeric:tabular-nums}
+.wbar:not(.live) .wb-tl,.wbar:not(.live) .wb-tp{display:none}
 .wb-row{display:grid;grid-template-columns:auto minmax(120px,1fr) auto;grid-template-areas:"a m b";gap:10px 22px;align-items:center}
 .wb-a{grid-area:a}.wb-b{grid-area:b}.wb-m{grid-area:m}
 .wb-pt{display:flex;flex-direction:column;line-height:1.45;white-space:nowrap}
@@ -169,6 +172,7 @@ function fa(n){return String(n).replace(/\d/g,function(d){return F[d]})}
 function P(s){var m=s.match(/(\d+)-(\d+)-(\d+)T(\d+):(\d+)(?::(\d+))?/);return new Date(+m[1],m[2]-1,+m[3],+m[4],+m[5],+(m[6]||0))}
 function dhm(x){x=Math.max(0,Math.floor(x));var d=Math.floor(x/1440),h=Math.floor(x%1440/60),m=x%60,p=[];if(d)p.push(fa(d)+" روز");if(h)p.push(fa(h)+" ساعت");if(m)p.push(fa(m)+" دقیقه");return p.length?p.join(" و "):"کمتر از ۱ دقیقه"}
 function cd(x){return dhm(x/6e4)}
+function f1(x){return fa(x.toFixed(1)).replace(".","٫")}
 var a=P(b.getAttribute("data-s")),e=P(b.getAttribute("data-e")),tot=(e-a)/6e4,q=function(c){return b.querySelector(c)};
 function up(){var now=new Date(),el=Math.min(Math.max((now-a)/6e4,0),tot),f=tot?el/tot:1,pc=(f*100).toFixed(2)+"%";
 q(".wb-fill").style.width=pc;q(".wb-now").style.insetInlineStart=pc;
@@ -176,7 +180,7 @@ if(now>=e){b.classList.remove("live","wait");b.classList.add("done");q(".wb-cd .
  q(".wb-cap").textContent=dhm(tot)+"، کامل گذشته است";clearInterval(t);return}
 if(now<a){q(".wb-cd .wb-big").textContent=cd(a-now);return}
 if(b.classList.contains("wait")){b.classList.remove("wait");b.classList.add("live");q(".wb-cd .wb-k").textContent=b.getAttribute("data-until")}
-q(".wb-cd .wb-big").textContent=cd(e-now);q(".wb-cap").textContent=dhm(el)+" از "+dhm(tot)+" گذشته ("+fa(Math.floor(f*100))+"٪)"}
+q(".wb-cd .wb-big").textContent=cd(e-now);q(".wb-tl i").style.width=pc;q(".wb-tp b").textContent=f1(f*100)+"٪";q(".wb-cap").textContent=dhm(el)+" از "+dhm(tot)+" گذشته ("+f1(f*100)+"٪)"}
 var t=setInterval(up,1000);up()})();</script>"""
 
 
@@ -307,8 +311,12 @@ def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None, usage=None
         state, key, val, cap = "wait", "مانده تا آغاز", cd_text((a - gen).total_seconds()), f"{dur_dhm(total)}، هنوز آغاز نشده است"
     else:
         state, key, val = "live", until, cd_text((be - gen).total_seconds())
-        cap = f"{dur_dhm(el)} از {dur_dhm(total)} گذشته ({fa(int(frac * 100))}٪)"
+        cap = f"{dur_dhm(el)} از {dur_dhm(total)} گذشته ({fa(frac * 100, 1)}٪)"
     pc = f"{frac * 100:.2f}%"
+    # the share of the span gone by, a meter beside the usage meter so the two read against each other (2026-10-10, the
+    # owner's request); shown only while the span runs, and kept current by WBAR_JS
+    tl = f'<span class="wb-meter wb-tl"><i style="width:{pc}"></i></span>'
+    tp = f'<span class="wb-tp"><b>{fa(frac * 100, 1)}٪</b> از زمان {esc(word)} گذشته · </span>'
     rs, rc = "", ""
     if reset and a < reset < b:
         rp = f"{(reset - a).total_seconds() / 60 / total * 100:.2f}%"
@@ -325,8 +333,8 @@ def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None, usage=None
                + (f'<span class="wb-sub">{esc(usage["sub"])}</span>' if usage.get("sub") else "") + '</div>')
     return (f'{WBAR_CSS}<div class="wbar {state}" data-s="{a:%Y-%m-%dT%H:%M:%S}" data-e="{be:%Y-%m-%dT%H:%M:%S}" data-until="{esc(until)}" '
             f'role="group" aria-label="مصرف و زمان مانده">'
-            f'<div class="wb-hero">{use}<div class="wb-cd"><span class="wb-k">{key}</span><span class="wb-big">{val}</span>'
-            f'<span class="wb-sub">{esc(tz)}</span></div></div>'
+            f'<div class="wb-hero">{use}<div class="wb-cd"><span class="wb-k">{key}</span><span class="wb-big">{val}</span>{tl}'
+            f'<span class="wb-sub">{tp}{esc(tz)}</span></div></div>'
             f'<div class="wb-row">'
             f'<div class="wb-pt wb-a"><span class="wb-k">آغاز {word}</span><span class="wb-d">{jfullyear(a)}</span><span class="wb-t">ساعت <b>{hm(a)}</b></span></div>'
             f'<div class="wb-m"><div class="wb-track"><i class="wb-fill" style="width:{pc}"></i>{rs}<b class="wb-now" style="inset-inline-start:{pc}"></b></div>'
@@ -844,17 +852,6 @@ def _make(D):
     else:
         val_items.append(("پوشش", f"این گزارش فقط ثبت‌های سیستم {'، '.join(syss)} را دارد، ولی عدد رسمی مصرف همهٔ سیستم‌ها را با هم می‌شمارد. "
                           "تا وقتی گزارش مرکزی آغاز به کار نکرده است، سهم این سیستم بیش از واقع دیده می‌شود."))
-    evs = D.get("limit_events") or []
-    if evs:
-        kinds = {"weekly": "سقف هفتگی", "session": "سقف ۵ ساعته (session)", "scoped": "سقف یک مدل", "other": "محدودیت دیگر"}
-        parts = []
-        for k, lab_ in kinds.items():
-            ks = [e for e in evs if e["kind"] == k]
-            if ks:
-                a0, a1 = T(ks[0]["at"]), T(ks[-1]["at"])
-                span_ = (f" تا {hm(a1)}" if a1.date() == a0.date() else f" تا {jfull(a1)}، {hm(a1)}") if a1 != a0 else ""
-                parts.append(f"{lab_} {fa(len(ks))} بار ({jfull(a0)}، {hm(a0)}{span_})")
-        val_items.append(("پیام‌های رسیدن به سقف", "Claude Code درخواست‌های ردشده را در لاگ ثبت می‌کند. در این پنجره: " + "؛ ".join(parts) + "."))
     if VA.get("prices_source"):
         val_items.append(("قیمت‌ها", f"قیمت‌های API از «{VA['prices_source']}» آمده است. اگر Anthropic قیمتی را تغییر دهد، با به‌روز کردن prices.json همهٔ تاریخچه دوباره وزن‌دهی می‌شود."))
 
@@ -936,6 +933,9 @@ def _render_html(D, font_url):
     scn = scenario_html(D)
     if scn:  # placed right under the header; tabify keeps the banner above the tabs and moves the gap section to the summary
         page = page.replace("</header>", "</header>" + scn, 1)
+    pace = _pace_html(D)
+    if pace:  # tabify moves it to the summary tab
+        page = page.replace("</header>", "</header>" + pace, 1)
     out = tabify(page, D).replace("</head>", (SCN_CSS if scn else "") + font_css(font_url) + "</head>", 1)
     if (D.get("scenario") or {}).get("mode") == "new":
         out = out.replace("<title>", "<title>فرضی · ", 1)
@@ -2254,6 +2254,33 @@ def _cum_html(D, C, pc, pctc, F, a, upto, pend):
     return _path_chart("pcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", lede, lines, a, upto, pend, C["step_hours"], C["n"], pctc, F)
 
 
+def _xticks(a, pend, X):
+    """The x axis of a path chart over [a, pend): a tick every 3 or 6 hours on a day or two (the date at midnight), else a
+    date every 1, 5 or more days. `X(t)` = the fraction of the width."""
+    days = (pend - a).total_seconds() / 86400
+    xs, j = "", 0
+    if days <= 2.01:  # a day or two (the day period): a tick every 3 or 6 hours, the date at midnight
+        hstep = 3 if days <= 1.01 else 6
+        t = a.replace(minute=0, second=0, microsecond=0)
+        while t < a or t.hour % hstep:
+            t += dt.timedelta(hours=1)
+        while t < pend:
+            x = X(t) * 100
+            xs += (f'<div class="xt" style="left:{x:.2f}%"></div><span class="xl{" alt" if j % 2 else ""}" dir="rtl" '
+                   f'style="left:{x:.2f}%">{jdm(t) if t.hour == 0 else hm(t)}</span>')
+            t += dt.timedelta(hours=hstep)
+            j += 1
+    else:
+        every = 1 if days <= 8.5 else 5 if days <= 40 else max(7, round(days / 6))
+        t = dt.datetime(a.year, a.month, a.day) + (dt.timedelta(days=1) if (a.hour or a.minute) else dt.timedelta())
+        while t < pend:
+            x = X(t) * 100
+            xs += f'<div class="xt" style="left:{x:.2f}%"></div><span class="xl{" alt" if j % 2 else ""}" dir="rtl" style="left:{x:.2f}%">{jdm(t)}</span>'
+            t += dt.timedelta(days=every)
+            j += 1
+    return xs
+
+
 def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=True, keep=False):
     """A section with cumulative lines (name, colour slot, running totals at the end of each bucket of `step_h` hours from
     `a`), drawn as an SVG with non-scaling strokes inside an HTML frame, with end labels pushed apart, a «اکنون» line and
@@ -2275,27 +2302,7 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
         y = i * ys
         grid += (f'<div class="gl{" z" if i == 0 else ""}" style="bottom:{y / ymax * 100:.2f}%"></div>'
                  f'<span class="yl" style="bottom:{y / ymax * 100:.2f}%">{fa(y, 1 if ys < 1 else 0)}{"٪" if pctc else ""}</span>')
-    days = span / 86400
-    xs, j = "", 0
-    if days <= 2.01:  # a day or two (the day period): a tick every 3 or 6 hours, the date at midnight
-        hstep = 3 if days <= 1.01 else 6
-        t = a.replace(minute=0, second=0, microsecond=0)
-        while t < a or t.hour % hstep:
-            t += dt.timedelta(hours=1)
-        while t < pend:
-            x = X(t) * 100
-            xs += (f'<div class="xt" style="left:{x:.2f}%"></div><span class="xl{" alt" if j % 2 else ""}" dir="rtl" '
-                   f'style="left:{x:.2f}%">{jdm(t) if t.hour == 0 else hm(t)}</span>')
-            t += dt.timedelta(hours=hstep)
-            j += 1
-    else:
-        every = 1 if days <= 8.5 else 5 if days <= 40 else max(7, round(days / 6))
-        t = dt.datetime(a.year, a.month, a.day) + (dt.timedelta(days=1) if (a.hour or a.minute) else dt.timedelta())
-        while t < pend:
-            x = X(t) * 100
-            xs += f'<div class="xt" style="left:{x:.2f}%"></div><span class="xl{" alt" if j % 2 else ""}" dir="rtl" style="left:{x:.2f}%">{jdm(t)}</span>'
-            t += dt.timedelta(days=every)
-            j += 1
+    xs = _xticks(a, pend, X)
     paths, labels = "", []
     for nm, c, v in lines:
         d = "M0 1000" + "".join(f"L{X(tt) * 1000:.1f} {1000 - vv / ymax * 1000:.1f}" for tt, vv in zip(times, v))
@@ -2329,6 +2336,132 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
     return (f'<section id="{sid}">{k0}<h2>{esc(title)}</h2><p class="lede">{esc(lede)}</p>{lg}'
             f'<div class="lc"><div class="pl">{grid}{xs}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">{paths}</svg>'
             f'{now}{ends}{hz}</div></div>{k1}</section>')
+
+
+PACE_CSS = """<style>
+.lc svg path.pu{stroke:var(--h4);stroke-width:2.5}.lc svg path.pt{stroke:var(--ink2);stroke-width:1.5;stroke-dasharray:5 4}
+.lc svg path.pt.f{opacity:.45}
+.lc svg path.ahead{fill:var(--crit);fill-opacity:.17;stroke:none}.lc svg path.behind{fill:var(--s3);fill-opacity:.17;stroke:none}
+.lc .ep.pu{background:var(--h4)}.lc .ep.pt{background:var(--ink2)}
+.pace-lg .dot.pu{background:var(--h4)}.pace-lg .dot.pt{background:repeating-linear-gradient(90deg,var(--ink2) 0 4px,transparent 4px 7px);height:3px;border-radius:0}
+.pace-lg .dot.ahead{background:var(--crit);opacity:.35}.pace-lg .dot.behind{background:var(--s3);opacity:.35}
+.pace-gap{font-weight:700}.pace-gap.ahead{color:var(--crit)}.pace-gap.behind{color:var(--s3)}
+</style>"""
+
+
+def _pace_html(D):
+    """«مصرف در برابر گذشت زمان» (2026-10-10, the owner's request): the page's usage, cumulative in % of the span's capacity
+    (`pace` from the engine), against a straight line from 0 at the start to 100 at the end, which is the share of the span's
+    time gone by. Where usage runs above the line it is ahead of time (shaded red), where below behind it (shaded green).
+    Nothing without rates or before the span has begun."""
+    PC = D.get("pace") or {}
+    v = PC.get("pct")
+    if not v or PC.get("n", 0) < 2:
+        return ""
+    a, upto = T(PC["start"]), T(PC["end"])
+    pend = T(D["period"]["end"]) if D.get("kind") in ("period", "monthly") else T(D["window"]["end"])
+    if upto <= a or pend <= a:
+        return ""
+    span = (pend - a).total_seconds()
+    step = dt.timedelta(hours=PC["step_hours"])
+    n = PC["n"]
+    times = [min(a + step * (i + 1), upto) for i in range(n)]
+
+    def X(t):
+        return max(0.0, min(1.0, (t - a).total_seconds() / span))
+    tl = [X(t) * 100 for t in times]  # the time line: % of the span gone by at each point
+    top = max(max(v), 100)
+    ys = _nice(top)
+    ymax = math.ceil(top / ys - 1e-9) * ys
+
+    def py(y):
+        return f"{1000 - y / ymax * 1000:.1f}"
+    grid = ""
+    for i in range(int(round(ymax / ys)) + 1):
+        y = i * ys
+        grid += (f'<div class="gl{" z" if i == 0 else ""}" style="bottom:{y / ymax * 100:.2f}%"></div>'
+                 f'<span class="yl" style="bottom:{y / ymax * 100:.2f}%">{fa(y)}٪</span>')
+    xs = _xticks(a, pend, X)
+    # the shading between the two lines: one polygon per run on the same side, split where they cross
+    pts = [(0.0, 0.0, 0.0)] + [(X(t) * 1000, u, w) for t, u, w in zip(times, v, tl)]
+
+    def close(run, side):
+        if len(run) < 2 or side is None:
+            return ""
+        d = ("M" + "L".join(f"{x:.1f} {py(u)}" for x, u, _ in run) + "L"
+             + "L".join(f"{x:.1f} {py(w)}" for x, _, w in reversed(run)) + "Z")
+        return f'<path class="{side}" d="{d}"/>'
+    fills, run, side = "", [], None
+    for x, u, w in pts:
+        s_ = "ahead" if u > w + 1e-9 else "behind" if u < w - 1e-9 else side
+        if run and side is not None and s_ != side:
+            x0, u0, w0 = run[-1]
+            d0, d1 = u0 - w0, u - w
+            f = d0 / (d0 - d1) if d0 != d1 else 0
+            cx, cy = x0 + (x - x0) * f, u0 + (u - u0) * f
+            run.append((cx, cy, cy))
+            fills += close(run, side)
+            run = [(cx, cy, cy)]
+        run.append((x, u, w))
+        side = s_
+    fills += close(run, side)
+    use_d = "M0 1000" + "".join(f"L{X(t) * 1000:.1f} {py(u)}" for t, u in zip(times, v))
+    xe = X(upto) * 1000
+    time_d = f'<path class="pt" d="M0 1000L{xe:.1f} {py(xe / 10)}"/>'
+    if upto < pend:
+        time_d += f'<path class="pt f" d="M{xe:.1f} {py(xe / 10)}L1000 {py(100)}"/>'
+    u_now, t_now = v[-1], tl[-1]
+    gap = u_now - t_now
+    labs = sorted([[u_now / ymax, f"مصرف {P(u_now, 1)}"], [t_now / ymax, f"زمان {P(t_now, 1)}"]], key=lambda r: r[0])
+    if labs[1][0] - labs[0][0] < 0.09:
+        labs[1][0] = labs[0][0] + 0.09
+    if labs[1][0] > 1:
+        labs[0][0] -= labs[1][0] - 1
+        labs[1][0] = 1
+    xp = xe / 10
+    ends = (f'<span class="ep pu" style="left:{xp:.2f}%;bottom:{u_now / ymax * 100:.2f}%"></span>'
+            f'<span class="ep pt" style="left:{xp:.2f}%;bottom:{t_now / ymax * 100:.2f}%"></span>'
+            + "".join(f'<span class="el" style="left:{xp:.2f}%;bottom:{y * 100:.2f}%"><b dir="rtl">{esc(t)}</b></span>' for y, t in labs))
+    running = upto < pend
+    now = (f'<div class="now{" r" if xp < 12 else ""}" style="left:{xp:.2f}%"><span dir="rtl">اکنون</span></div>' if running else "")
+    cw = CW()
+
+    def when(t):  # the end of a day bucket is the next midnight: say «24:00» of the day it ends
+        return f"{jfull(t - dt.timedelta(days=1))} ساعت ۲۴:۰۰" if (t.hour, t.minute) == (0, 0) else f"{jfull(t)} ساعت {hm(t)}"
+
+    def gap_txt(g):
+        return (f"{fa(abs(g), 1)} واحد جلوتر از زمان" if g >= 0.05 else f"{fa(abs(g), 1)} واحد عقب‌تر از زمان" if g <= -0.05 else "هم‌پای زمان")
+    nb = min(n, 84)
+    per = math.ceil(n / nb)
+    hz = ""
+    for b0 in range(0, n, per):
+        e = min(b0 + per, n) - 1
+        t0, t1 = a + step * b0, times[e]
+        tip = f"تا {when(t1)}: مصرف {P(v[e], 1)} از ظرفیت {cw}، زمان {P(tl[e], 1)} گذشته؛ مصرف {gap_txt(v[e] - tl[e])}"
+        hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" data-tip="{esc(tip)}"></div>'
+    # the lede: where things stand, then the widest lead and lag so far
+    cls = "ahead" if gap >= 0.05 else "behind" if gap <= -0.05 else ""
+    head = (f"{'تا اکنون' if running else 'در پایان'} {P(u_now, 1)} از ظرفیت این {cw} مصرف {'شده' if running else 'شد'} و "
+            f"{P(t_now, 1)} از زمانش {'گذشته است' if running else 'گذشت'}؛ مصرف "
+            f'<span class="pace-gap {cls}">{gap_txt(gap)}</span> {"است" if running else "بود"}.')
+    diffs = [u - w for u, w in zip(v, tl)]
+    imax, imin = max(range(n), key=lambda i: diffs[i]), min(range(n), key=lambda i: diffs[i])
+    more = []
+    if diffs[imax] >= 0.5 and imax < n - 1:  # the last point is the gap already given
+        more.append(f"بیشترین جلو افتادن {fa(diffs[imax], 1)} واحد بود، {when(times[imax])}.")
+    if diffs[imin] <= -0.5 and imin < n - 1:
+        more.append(f"بیشترین عقب ماندن {fa(-diffs[imin], 1)} واحد بود، {when(times[imin])}.")
+    expl = ("خط‌چین خاکستری گذشت زمان است: از صفر در آغاز تا ۱۰۰٪ در پایان، با شیب یکنواخت. خط آبی مصرف انباشته است. "
+            "جایی که خط آبی بالای خط‌چین است (سایهٔ سرخ) مصرف از زمان جلو زده است و اگر همین‌طور بماند، ظرفیت پیش از پایان تمام می‌شود؛ "
+            "جایی که پایین آن است (سایهٔ سبز) مصرف از زمان عقب است. «واحد» یعنی واحد درصد.")
+    if D.get("kind") not in ("period", "monthly"):
+        expl += " مصرف این نمودار از ثبت‌های همین گزارش است، پس ممکن است کمی با برآورد بالای صفحه، که از عدد رسمی Claude می‌آید، فرق کند."
+    lg = ('<div class="legend sw pace-lg"><span><span class="dot pu"></span>مصرف انباشته</span><span><span class="dot pt"></span>گذشت زمان</span>'
+          '<span><span class="dot ahead"></span>مصرف جلوتر از زمان</span><span><span class="dot behind"></span>مصرف عقب‌تر از زمان</span></div>')
+    return (f'{CMP_CSS}{PACE_CSS}<section id="pace"><h2>مصرف در برابر گذشت زمان در {esc(span_title(D))}</h2>'
+            f'<p class="lede">{head} {esc(" ".join(more))}</p>{lg}'
+            f'<div class="lc"><div class="pl">{grid}{xs}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">'
+            f'{fills}{time_d}<path class="pu" d="{use_d}"/></svg>{now}{ends}{hz}</div></div><p class="note">{esc(expl)}</p></section>')
 
 
 def _style_html(D, C, pc, pctc, F):
@@ -2577,12 +2710,6 @@ def render_monthly_html(D):
     dsec = _days_html(D, g, unit_pct)
     hsec = _hours_html(D, g, unit_pct)
     ssec = _sessions_html(D, g, unit_pct)
-    evs = D.get("limit_events") or []
-    ev = ""
-    if evs:
-        kinds = {"weekly": "سقف هفتگی", "session": "سقف ۵ ساعته (session)", "scoped": "سقف یک مدل", "other": "محدودیت دیگر"}
-        lis = "".join(f"<li>{jfull(T(e['at']))}، {hm(T(e['at']))}: {kinds.get(e['kind'], e['kind'])}</li>" for e in evs)
-        ev = f'<section id="limits"><h2>پیام‌های رسیدن به سقف</h2><ul class="method">{lis}</ul></section>'
     method = "".join(f"<li><b>{esc(k)}.</b> {esc(v)}</li>" for k, v in g["METHOD"])
     files = "".join(f'<tr><td><a class="lat" dir="ltr" href="{esc(quote(n))}">{esc(n)}</a></td></tr>' for n in (D.get("files") or []))
     fsec = "" if D.get("served") or not files else f'<section id="files"><h2>فایل‌های تولیدشده</h2><table><tbody>{files}</tbody></table></section>'
@@ -2611,7 +2738,7 @@ def render_monthly_html(D):
 {capacity_html(D)}{hidden_html(D)}
 <section id="status"><h2>خلاصه</h2><div class="tiles">{tiles}</div>{notes}</section>
 {problems_box_html(D, None)}
-{weeks}{proj}{msec}{pmsec}{toks}{dsec}{hsec}{ssec}{ev}
+{weeks}{proj}{msec}{pmsec}{toks}{dsec}{hsec}{ssec}
 <section id="method"><h2>این عددها چگونه ساخته می‌شوند</h2><ul class="method">{method}</ul></section>
 {fsec}
 </div><div id="tip"></div>
@@ -3178,7 +3305,7 @@ def render_efficiency_html(D):
 
 # ================================================================= topic tabs (2026-10-06, private/report-pages-split-design.md)
 TABS = [
-    ("summary", "خلاصه", ["verdict", "callout", "scngap", "sshare", "status", "pbox", "limits", "cost"]),
+    ("summary", "خلاصه", ["verdict", "callout", "scngap", "sshare", "status", "pace", "pbox", "cost"]),
     ("projects", "پروژه‌ها", ["pcum", "pshare", "projects", "pcompare", "pstyle", "phours"]),
     ("funds", "پروژه‌ها", ["fcum", "funds", "fweeks"]),  # the central report's projects (2026-10-08; «منابع مالی» until then); the projects tab there reads «سیستم‌ها»
     ("models", "مدل‌ها", ["models", "mlost", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections

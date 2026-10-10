@@ -1247,6 +1247,16 @@ def funds_path(rows, a, b, now, g_of, wfun):
     return {"start": a.strftime(FMT), "end": upto.strftime(FMT), "step_hours": step, "n": n, "has_pct": have, "series": series}
 
 
+def pace_line(C):
+    """The usage the page shows, summed over its projects, as % of the span's capacity at the end of each bucket of
+    compare_data's grid: the chart «مصرف در برابر گذشت زمان», which sets it against a straight line from 0 at the start to
+    100 at the end (2026-10-10, the owner's request). Kept in the system view, which drops `compare`. None without rates."""
+    if not C or not C.get("has_pct") or not C.get("series"):
+        return None
+    tot = [round(sum(s["pct"][i] for s in C["series"].values()), 3) for i in range(C["n"])]
+    return {"start": C["start"], "end": C["end"], "step_hours": C["step_hours"], "n": C["n"], "pct": tot}
+
+
 def compare_data(cur, a, b, now, names, wfun, prev=None, pa=None, pend=None, pwfun=None):
     """Per-project detail for the comparison charts of the «پروژه‌ها» tab (2026-10-07): the cumulative usage of each
     project through the span, its usage by hour of day, and how it works (cost per response and per session, model families,
@@ -1826,6 +1836,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         pr["prev_pct_points"] = pv(pr["prev_week_cost_usd"])
     data["compare"] = compare_data(cur, start, end, now, names, lambda r: weight(r, ucap), prev, prev_start, start,
                                    (lambda r: 1 / uprev) if uprev else None)
+    data["pace"] = pace_line(data["compare"])
     data["project_colors"] = project_colors(conn, names)
     data["account"] = account_block(conn, af, settings)
     if settings.get("group_of"):
@@ -2347,7 +2358,8 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
               "ledger_first": local(first).strftime(FMT) if first else None,
               "days_total": round(period_days, 2), "days_elapsed": round(max(0, (upto - ps).total_seconds()) / 86400, 2)}
     period.update(extra or {})
-    extras = {"compare": compare_data(cur, ps, pe, now, names, lambda r: r.get("w"), before if prev else None, pps, ppe, lambda r: r.get("w")),
+    cmp_ = compare_data(cur, ps, pe, now, names, lambda r: r.get("w"), before if prev else None, pps, ppe, lambda r: r.get("w"))
+    extras = {"compare": cmp_, "pace": pace_line(cmp_),
               "trend_weeks": trend_weeks(conn, now, live, settings, pricer, recs, snaps, pe, showr, names, af=af,
                                          group=settings.get("group_of")),
               "project_colors": project_colors(conn, names), "account": account_block(conn, af, settings)}
