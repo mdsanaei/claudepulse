@@ -36,7 +36,7 @@ import usage_engine as eng  # noqa: E402
 
 LOCK = threading.RLock()  # the cache and the ledger refresh; builds run outside it (2026-10-07), so a page never waits for another one's build
 LEDGER = [eng.LEDGER]
-TYPES = [("claude_week", "پنجرهٔ هفتگی اشتراک"), ("billing", "پنجرهٔ ماهیانهٔ اشتراک"), ("day", "روز"), ("shamsi_week", "هفتهٔ شمسی"),
+TYPES = [("claude_week", "پنجرهٔ هفتگی اشتراک"), ("billing", "پنجرهٔ ماهیانهٔ اشتراک"), ("day", "روزانه"), ("shamsi_week", "هفتهٔ شمسی"),
          ("shamsi_month", "ماه شمسی"), ("custom", "بازهٔ زمانی دلخواه")]
 
 CACHE = {}           # key -> {"data", "end", "current", "anchor", "built", "used", "dirty"}

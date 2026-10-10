@@ -34,6 +34,14 @@ accounts count as the default account's.
   python central_server.py --data DIR --accounts                  (every account: id, name, plan, systems)
   python central_server.py --data DIR --name-account ID "NAME"    (ID or its first characters; "" gives back «حساب n»)
 
+A system's rows from before Claude Code recorded the account (about 2026-10-01) all went to the account it knew then. When
+the owner knows a system worked on another account for a while, a rule moves that system's responses and limit refusals of
+that span to an account of its own (2026-10-10; kept in DIR/account-rules.json and applied again to every push, since a
+resent row would bring the old account back). The account's id is made from NAME, so two rules with one name are one account.
+
+  python central_server.py --data DIR --move-account SYSTEM "YYYY-MM-DD HH:MM" "YYYY-MM-DD HH:MM" NAME   (local times, end excluded)
+  python central_server.py --data DIR --drop-account-rule N       (N from --accounts; the rows go back to the default account)
+
 Projects a system leaves out (central_sync.py --exclude) arrive as a hashed list of their sessions; every row of those
 sessions is filed under «<system> · کنارگذاشته» instead of the system. The pages leave those rows out of everything they
 show (the engine's hide_projects) but not out of the limit, the estimate and the forecast, and say how much was left out.
@@ -45,6 +53,7 @@ that system's (2026-10-08); the report's tab «پروژه‌ها», which every 
 its % of the weekly limit. The funding sources that sat above the projects until 2026-10-08 were dropped at the owner's word.
 """
 import argparse
+import hashlib
 import hmac
 import html
 import json
@@ -91,6 +100,8 @@ TABLES = {
     "tool_calls": ("id, ts, session, is_subagent, source, name, response_key, is_error, lines_add, lines_rm", "OR REPLACE", True),
 }
 TS_COL = {"limit_events": 1, "session_events": 1, "responses": 1, "tool_calls": 1}
+RULES_FILE = [None]     # DIR/account-rules.json: spans of a system that belong to another account (2026-10-10)
+RULE_TABLES = ("responses", "limit_events")  # the account tables with a system and a time; snapshots and plans carry neither
 MARK = " · کنارگذاشته"  # suffix of the ledger «project» that holds a system's left-out rows
 EXCL = {}               # system -> set of hashed sessions it leaves out (loaded from the ledger on first use)
 ROLE = threading.local()  # v: owner|share, scope: the one system a viewer sees, user, via: session|key
@@ -549,6 +560,33 @@ def save_funds(form, scope=None):
     rs.WAKE.set()
 
 
+def save_json(path, obj):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+
+
+def account_rules():
+    return (eng.load_json(RULES_FILE[0], {}) or {}).get("rules") or []
+
+
+def rule_span(r):
+    """A rule's [from, to) as the ledger writes times (UTC, microseconds)."""
+    return tuple(eng.to_utc_str(datetime.strptime(r[k], "%Y-%m-%d %H:%M:%S")) for k in ("from", "to"))
+
+
+def apply_account_rules(conn, system=None, tables=RULE_TABLES, rules=None):
+    """Give the rows of each rule's system and span the rule's account (a system's left-out rows too). Returns the rows changed."""
+    n = 0
+    for r in account_rules() if rules is None else rules:
+        if system is not None and r["system"] != system:
+            continue
+        a, b = rule_span(r)
+        for t in tables:
+            n += conn.execute(f"UPDATE {t} SET account=? WHERE (project=? OR project=?) AND ts>=? AND ts<? AND account IS NOT ?",
+                              (r["account"], r["system"], r["system"] + MARK, a, b, r["account"])).rowcount
+    return n
+
+
 def store(system, table, rows, nbytes=0, client=None):
     cols, conflict, has_project = TABLES[table]
     names = [c.strip() for c in cols.split(",")]
@@ -581,6 +619,8 @@ def store(system, table, rows, nbytes=0, client=None):
                 data = [tuple(r) + ((proj(r),) if has_project else ()) for r in rows]
             conn.execute("BEGIN IMMEDIATE")
             conn.executemany(sql, data)
+            if table in RULE_TABLES:  # a resent row brings back the account the system knew; the owner's rule wins
+                apply_account_rules(conn, system, (table,))
             st = json.loads((conn.execute("SELECT value FROM meta WHERE key=?", ("push:" + system,)).fetchone() or ["{}"])[0])
             st["last_push_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             st[table] = st.get(table, 0) + len(rows)
@@ -1269,6 +1309,7 @@ def setup(data_dir):
     ca.USERS[0] = os.path.join(data_dir, "users.json")
     ca.SESS[0] = os.path.join(data_dir, "sessions.json")
     eng.ACCOUNT_NAMES_FILE = os.path.join(data_dir, "account-names.json")
+    RULES_FILE[0] = os.path.join(data_dir, "account-rules.json")
     cf.FILE[0] = os.path.join(data_dir, "funds.json")
     cf.MARK[0] = MARK
     rs.settings_stamp = central_settings_stamp
@@ -1300,6 +1341,9 @@ def main(argv=None):
     ap.add_argument("--list-users", action="store_true")
     ap.add_argument("--accounts", action="store_true", help="list every account: id, name, plan, systems")
     ap.add_argument("--name-account", nargs=2, metavar=("ID", "NAME"), help='name an account; "" gives back its automatic name')
+    ap.add_argument("--move-account", nargs=4, metavar=("SYSTEM", "FROM", "TO", "NAME"),
+                    help="move a system's rows of [FROM, TO) (local 'YYYY-MM-DD HH:MM') to the account NAME")
+    ap.add_argument("--drop-account-rule", type=int, metavar="N", help="remove rule N (see --accounts)")
     ap.add_argument("--no-prewarm", action="store_true")
     a = ap.parse_args(argv)
     for st in (sys.stdout, sys.stderr):
@@ -1336,6 +1380,45 @@ def main(argv=None):
         for n, x in sorted(ca.users().items()):
             print(f"{n}  {x['role']}  {x.get('scope') or 'every system'}  seen {x.get('seen') or 'never'}")
         return 0
+    if a.move_account or a.drop_account_rule:
+        rules = account_rules()
+        conn = eng.open_ledger(rs.LEDGER[0])
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if a.move_account:
+                sy, fr, to, nm = a.move_account
+                fr, to = (datetime.strptime(x.strip() + (":00" if len(x.strip()) == 16 else ""), "%Y-%m-%d %H:%M:%S") for x in (fr, to))
+                if to <= fr:
+                    ap.error("TO must be after FROM")
+                if not nm.strip():
+                    ap.error("NAME is empty")
+                aid = hashlib.sha256(("claude-manual:" + nm.strip()).encode()).hexdigest()[:16]
+                rule = {"system": sy, "from": f"{fr:%Y-%m-%d %H:%M:%S}", "to": f"{to:%Y-%m-%d %H:%M:%S}", "account": aid, "name": nm.strip()}
+                if rule not in rules:
+                    rules.append(rule)
+                n = apply_account_rules(conn, rules=[rule])
+                own = eng.load_json(eng.ACCOUNT_NAMES_FILE, {}) or {}
+                own[aid] = nm.strip()
+                save_json(eng.ACCOUNT_NAMES_FILE, own)
+                print(f"{n:,} rows of {sy} from {rule['from']} to {rule['to']} now belong to {aid} «{nm.strip()}»")
+            else:
+                if not 1 <= a.drop_account_rule <= len(rules):
+                    ap.error(f"there are {len(rules)} rules")
+                rule = rules.pop(a.drop_account_rule - 1)
+                x, y = rule_span(rule)
+                n = sum(conn.execute(f"UPDATE {t} SET account=NULL WHERE (project=? OR project=?) AND ts>=? AND ts<? AND account=?",
+                                     (rule["system"], rule["system"] + MARK, x, y, rule["account"])).rowcount for t in RULE_TABLES)
+                n -= apply_account_rules(conn, rules=rules)  # rows another rule still covers keep its account
+                print(f"rule removed; {n:,} rows count as the default account's again")
+            save_json(RULES_FILE[0], {"rules": rules})
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        print("restart the server so the pages are built again")
+        return 0
     if a.accounts or a.name_account:
         conn = eng.open_ledger(rs.LEDGER[0])
         try:
@@ -1347,6 +1430,8 @@ def main(argv=None):
                              conn.execute("SELECT DISTINCT project FROM responses WHERE account=?", (x["id"],))})
                 print(f"{x['id']}  {x['name']}{'  (default)' if x['default'] else ''}  plan {x['plan'] or '?'}  "
                       f"since {x['sub_created'] or '?'}  {x['responses']:,} responses  systems: {', '.join(sy)}")
+            for i, r in enumerate(account_rules(), 1):
+                print(f"rule {i}: {r['system']} from {r['from']} to {r['to']} -> {r['account']} «{r.get('name', '')}»")
             n0 = conn.execute("SELECT COUNT(*) FROM responses WHERE account IS NULL").fetchone()[0]
             if n0:
                 print(f"{n0:,} responses without an account (older sync tools); they count as the default account's")
