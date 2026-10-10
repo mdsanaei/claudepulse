@@ -273,7 +273,12 @@ def period_usage(D, plabel, cap):
     CP = D.get("capacity") or {}
     extra = (f" ({fa(CP['standard_weeks'], 2)} هفتهٔ استاندارد و {fa(CP['extra_pct'] / 100, 2)} هفتهٔ افزوده از بازنشانی رایگان)"
              if (CP.get("extra_pct") or 0) >= 0.5 else "")
-    return {"label": f"مصرف «{only}» از ظرفیت این {plabel}" if only else f"مصرف از ظرفیت این {plabel}", "value": f"{fa(pts, 1)}٪", "meter": pts,
+    op = D.get("only_projects")
+    if op:  # the viewers' «پروژه‌ها» picker (2026-10-10); kept from the central server's wording swap
+        label, keep = (f"مصرف «{op[0]}» از ظرفیت این {plabel}" if len(op) == 1 and op[0] else f"مصرف پروژه‌های انتخابی از ظرفیت این {plabel}"), True
+    else:
+        label, keep = (f"مصرف «{only}» از ظرفیت این {plabel}" if only else f"مصرف از ظرفیت این {plabel}"), False
+    return {"label": label, "keep": keep, "value": f"{fa(pts, 1)}٪", "meter": pts,
             "sub": f"معادل {fa(weeks or 0, 2)} هفتهٔ پر، از ظرفیت {fa(cap / 100, 2)} هفته{extra}"}
 
 
@@ -315,7 +320,7 @@ def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None, usage=None
         meter = ""
         if usage.get("meter") is not None:
             meter = f'<span class="wb-meter"><i style="width:{min(max(usage["meter"], 0), 100):.1f}%"></i></span>'
-        use = (f'<div class="wb-use {esc(usage.get("cls") or "")}"><span class="wb-k">{esc(usage["label"])}</span>'
+        use = (f'<div class="wb-use {esc(usage.get("cls") or "")}"><span class="wb-k">{"<!--keep-->" + esc(usage["label"]) + "<!--/keep-->" if usage.get("keep") else esc(usage["label"])}</span>'
                f'<span class="wb-big">{esc(usage["value"])}</span>{meter}'
                + (f'<span class="wb-sub">{esc(usage["sub"])}</span>' if usage.get("sub") else "") + '</div>')
     return (f'{WBAR_CSS}<div class="wbar {state}" data-s="{a:%Y-%m-%dT%H:%M:%S}" data-e="{be:%Y-%m-%dT%H:%M:%S}" data-until="{esc(until)}" '
@@ -1498,11 +1503,18 @@ def _mmake(D):
     pword = {"billing": "دوره", "day": "روز"}.get(ptype, "بازه")
     wbar = window_bar(ps, pe, gen, pword, f"مانده تا پایان {pword}",
                       TZ, day_end=ptype != "billing", usage=period_usage(D, plabel, cap))
-    if weeks_eq is not None and tot.get("pct_points") is not None:
+    op = D.get("only_projects")  # the viewers' «پروژه» picker (2026-10-10): the verdict says whose usage it is
+    one = bool(op) and len(op) == 1
+    who = (f"پروژهٔ «{op[0]}»" if one and op[0] else "پروژهٔ انتخابی" if one else "پروژه‌های انتخابی") if op else None
+    if weeks_eq is not None and tot.get("pct_points") is not None and who:
+        VT = (f"در این {plabel} {who} تا اکنون {fa(tot['pct_points'], 1)} درصد از ظرفیت آن را مصرف {'کرده است' if one else 'کرده‌اند'}، "
+              f"معادل {fa(weeks_eq, 2)} هفتهٔ پر" if partial else
+              f"در این {plabel} {who} {fa(tot['pct_points'], 1)} درصد از ظرفیت آن را مصرف {'کرد' if one else 'کردند'}، معادل {fa(weeks_eq, 2)} هفتهٔ پر")
+    elif weeks_eq is not None and tot.get("pct_points") is not None:
         VT = (f"در این {plabel} تا اکنون {fa(tot['pct_points'], 1)} درصد از ظرفیت آن مصرف شده است، معادل {fa(weeks_eq, 2)} هفتهٔ پر" if partial
               else f"در این {plabel} {fa(tot['pct_points'], 1)} درصد از ظرفیت آن مصرف شد، معادل {fa(weeks_eq, 2)} هفتهٔ پر")
     else:
-        VT = f"ارزش معادل API مصرف این {plabel} {usd(tot['cost_usd'])} است"
+        VT = f"ارزش معادل API مصرف {who + ' در' if who else ''} این {plabel} {usd(tot['cost_usd'])} است"
     if (CP.get("extra_pct") or 0) >= 0.5:
         vb = [f"ظرفیت کل این {cw} {fa(cap / 100, 2)} هفتهٔ پر است: {fa(CP['standard_weeks'], 2)} هفتهٔ استاندارد ({fa(Pd['days_total'])} روز ÷ ۷) "
               f"و {fa(CP['extra_pct'] / 100, 2)} هفتهٔ افزوده از بازنشانی رایگان سقف هفتگی."]
@@ -2595,7 +2607,7 @@ def render_monthly_html(D):
 <body><div class="wrap">
 <header><h1>{esc(g["TITLE"])}</h1><p class="sub">{g["head_sub"]}</p>{xlinks_html(D, "report")}</header>
 {g["wbar"]}
-<div class="verdict ok" role="status">{ICON}<div><p class="vl">{esc(g["plabel"])}</p><h2>{esc(g["VT"])}</h2><p>{esc(" ".join(g["vb"]))}</p></div></div>
+<div class="verdict ok" role="status">{ICON}<div><p class="vl">{esc(g["plabel"])}</p><h2>{"<!--keep-->" + esc(g["VT"]) + "<!--/keep-->" if g["who"] else esc(g["VT"])}</h2><p>{esc(" ".join(g["vb"]))}</p></div></div>
 {capacity_html(D)}{hidden_html(D)}
 <section id="status"><h2>خلاصه</h2><div class="tiles">{tiles}</div>{notes}</section>
 {problems_box_html(D, None)}
@@ -2755,9 +2767,11 @@ def hidden_html(D):
     projects a system marked as unrelated. The limit, the estimate and the forecast still count them: the limit is the
     account's. Its text is wrapped in <!--keep--> so the central server's wording swap (پروژه → سیستم) leaves it alone."""
     H = D.get("hidden")
+    weekly = D.get("kind") not in ("monthly", "period")
+    if D.get("only_projects"):
+        return projects_only_html(D, H, D["only_projects"], weekly)
     if not H:
         return ""
-    weekly = D.get("kind") not in ("monthly", "period")
     only = (D.get("central") or {}).get("only")
     if only:
         return only_html(D, H, only, weekly)
@@ -2778,6 +2792,41 @@ def hidden_html(D):
         body += "سهم‌ها، روزها و ساعت‌ها بی‌این مصرف حساب شده‌اند."
     return (f'<div class="callout hidden-note" role="note"><!--keep--><p class="vl">کنار گذاشته</p>'
             f'<h2>بخشی از مصرف کنار گذاشته شده است</h2><p>{esc(body)}</p><!--/keep--></div>')
+
+
+def and_list(xs):
+    return xs[0] if len(xs) == 1 else "، ".join(xs[:-1]) + " و " + xs[-1]
+
+
+def projects_only_html(D, H, op, weekly):
+    """The page limited to one or more chosen projects (the viewers' «پروژه‌ها» picker, 2026-10-10): what it shows and what
+    stays the account's. `op` are their names (None each in the system view, which names no project)."""
+    only = (D.get("central") or {}).get("only")
+    q = [f"«{n}»" for n in op if n]
+    one = len(op) == 1
+    if q and len(q) <= 3:
+        title = ("این گزارش فقط پروژهٔ " if one else "این گزارش فقط پروژه‌های ") + and_list(q)
+    else:
+        title = "این گزارش فقط یک پروژهٔ انتخابی" if one else f"این گزارش فقط {fa(len(op))} پروژهٔ انتخابی"
+    title += (f" از سیستم «{only}»" if only else "") + " است"
+    body = f"روزها، ساعت‌ها، مدل‌ها، نشست‌ها، ابزارها و سهم‌ها فقط مصرف {'این پروژه' if one else 'این پروژه‌ها'} را نشان می‌دهند. "
+    if len(q) > 3:
+        body += f"پروژه‌های انتخابی: {and_list(q)}. "
+    span = "پنجره" if weekly else "بازه"
+    if H and H.get("cost_usd"):
+        amount = (f"{fa(H['pct_points'], 1)} درصد از ظرفیت این {CW()}، با ارزش معادل API {usd(H['cost_usd'])}" if H.get("pct_points") is not None
+                  else f"ارزش معادل API {usd(H['cost_usd'])}")
+        body += (f"مصرف پروژه‌های دیگر در این صفحه شمرده نشده است: {amount}، یعنی {fa(H['share_of_cost'] * 100, 1)}٪ "
+                 f"از کل مصرف این {span}. ")
+    else:
+        body += f"در این {span} پروژهٔ دیگری مصرف نداشته است. "
+    if weekly:
+        body += "سقف هفتگی، عدد رسمی، برآورد کنونی و پیش‌بینی همچنان مال کل حساب‌اند، چون سقف برای همهٔ پروژه‌ها یکی است."
+    else:
+        body += (f"عدد بزرگ بالای صفحه سهم {'همین پروژه' if one else 'همین پروژه‌ها'} از ظرفیت کل حساب در این بازه است. "
+                 "درصدها از ضریب تبدیل هر پنجرهٔ هفتگی ساخته شده‌اند، که از مصرف همهٔ پروژه‌ها به دست می‌آید، چون سقف برای همه یکی است.")
+    return (f'<div class="callout hidden-note" role="note"><!--keep--><p class="vl">{"پروژهٔ انتخابی" if one else "پروژه‌های انتخابی"}</p>'
+            f'<h2>{esc(title)}</h2><p>{esc(body)}</p><!--/keep--></div>')
 
 
 def only_html(D, H, only, weekly):

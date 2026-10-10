@@ -1346,13 +1346,14 @@ def model_time(per, a, b, upto, names, wfun):
     return {"step_hours": step, "buckets": buckets, "projects": out}
 
 
-def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, names, count=8, af=None, group=None):
+def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, names, count=8, af=None, group=None):
     """The last `count` Claude windows up to the one holding `end_at`, each with every project's usage (2026-10-07): the trend
     chart of the comparison tab. Each window is calibrated on its own, as the period pages' «هفته‌های این بازه» are. Since
     2026-10-09 its % points are of that window's capacity: one weekly limit, plus one for each free reset used in it
     (`limit_pct_points` keeps them in weekly limits). `recs` (loaded by the caller, sorted) are extended backwards
     from the ledger when they do not reach the first window. With `group` (the central server's projects, funds_block) each
-    window also gets `by_group`, every group's usage, counted over every project not hidden."""
+    window also gets `by_group`, every group's usage, counted over every project not hidden. `show(r)` (shown_rows) says
+    which records the page shows."""
     ws0 = compute_window(now, 0, live, settings)[0]
     last = math.floor((min(end_at, now) - timedelta(seconds=1) - ws0) / timedelta(days=7))
     wins = [(ws0 + timedelta(days=7 * k), ws0 + timedelta(days=7 * (k + 1))) for k in range(last - count + 1, last + 1)]
@@ -1383,7 +1384,7 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, hide, na
     out = []
     for wa, wb in wins:
         lo, hi = bisect.bisect_left(tss, wa), bisect.bisect_left(tss, min(wb, now))
-        vis = [r for r in allr[lo:hi] if r["proj"] not in hide]
+        vis = [r for r in allr[lo:hi] if show(r)]
         if not vis and not out:
             continue  # before the ledger's first record
         cal = calibrate(wa, wb, now, snaps, events, allr, cost_range)
@@ -1528,9 +1529,8 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                      **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
     recs.sort(key=lambda r: r["ts"])
     settings, showr = shown_rows(settings, recs, af)
-    hide = hidden_projects(settings)
     cur_all = [r for r in recs if start <= r["ts"] < end and r["ts"] <= now]
-    vis = [r for r in cur_all if r["proj"] not in hide]  # for the funds block
+    vis = [r for r in cur_all if showr(r)]  # for the funds block
     cur = [r for r in cur_all if showr(r)]  # what the report shows; the limit, the rate and the forecast use cur_all
     prev = [r for r in recs if prev_start <= r["ts"] < start and showr(r)]
     for r in cur + prev:
@@ -1809,8 +1809,9 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     data["scenario"] = sc
     if scen:
         data["chart_line_real"] = meter_line(start, min(end, now), [d["to"] for d in days], cal["resets"], cost_range0, usd_per_pct)
-    data["hidden"] = hidden_block(cur_all, hide, names, (lambda r: 1 / ucap) if ucap else None)
-    data["trend_weeks"] = trend_weeks(conn, real_now, live, settings, pricer, recs, snaps, end, hide, names, af=af,
+    data["hidden"] = hidden_block(cur_all, showr, names, (lambda r: 1 / ucap) if ucap else None)
+    data["only_projects"] = settings.get("only_projects")
+    data["trend_weeks"] = trend_weeks(conn, real_now, live, settings, pricer, recs, snaps, end, showr, names, af=af,
                                       group=settings.get("group_of"))
     # the previous window in % of its own capacity, at its own rate (until 2026-10-09 it was weighted at this window's rate)
     pw = next((w for w in data["trend_weeks"] if w["start"] == prev_start.strftime(FMT)), None)
@@ -1828,7 +1829,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     data["project_colors"] = project_colors(conn, names)
     data["account"] = account_block(conn, af, settings)
     if settings.get("group_of"):
-        prev_vis = [r for r in recs if prev_start <= r["ts"] < start and r["proj"] not in hide]
+        prev_vis = [r for r in recs if prev_start <= r["ts"] < start and showr(r)]
         data["funds"] = funds_block(vis, prev_vis, settings, names,
                                     lambda r: weight(r, ucap if r["ts"] >= start else uprev), data["trend_weeks"])
         data["funds"]["path"] = funds_path(vis, start, end, now, settings["group_of"], lambda r: weight(r, ucap))
@@ -1841,13 +1842,17 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
 
 
 def shown_rows(settings, recs, af):
-    """(settings, shown): which loaded records a page shows: not those of a hidden project (hidden_projects). The efficiency
-    analysis reads tool calls, compactions and API errors by session, so with one account chosen `_sessions` gets that
-    account's sessions. The limit, the rate and the forecast never use this: they are the account's. (A `keep_row` hook for
-    one funding source's page, 2026-10-07, went with the sources on 2026-10-08.)"""
+    """(settings, shown): which loaded records a page shows: not those of a hidden project (hidden_projects), and with
+    `settings["keep_row"]` only those it keeps (the viewers' «پروژه‌ها» picker, 2026-10-10: one or more chosen projects; set
+    with `only_projects`, their names, for the page's note). The efficiency analysis reads tool calls, compactions and API
+    errors by session, so with one account chosen or rows kept `_sessions` gets the sessions shown (a session belongs to one
+    project). The limit, the rate and the forecast never use this: they are the account's."""
     hide = hidden_projects(settings)
-    if af.sel:
-        settings = dict(settings, _sessions={r["sess"] for r in recs})
+    keep = settings.get("keep_row")
+    if af.sel or keep:
+        settings = dict(settings, _sessions={r["sess"] for r in recs if keep is None or keep(r)})
+    if keep:
+        return settings, lambda r: r["proj"] not in hide and keep(r)
     return settings, lambda r: r["proj"] not in hide
 
 
@@ -1911,9 +1916,10 @@ def hidden_projects(settings):
     return set(settings.get("hide_projects") or ())
 
 
-def hidden_block(rows, hide, names, wfun):
-    """What the report left out (hidden_projects), so the page can say so: None when nothing in the span was left out."""
-    hs = [r for r in rows if r["proj"] in hide]
+def hidden_block(rows, show, names, wfun):
+    """What the report left out (hidden_projects, and what `keep_row` did not keep), so the page can say so: None when
+    nothing in the span was left out."""
+    hs = [r for r in rows if not show(r)]
     if not hs:
         return None
     by = collections.defaultdict(list)
@@ -2180,7 +2186,6 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         return cum[bisect.bisect_left(tss, b)] - cum[bisect.bisect_left(tss, a)]
 
     events = load_limit_events(conn, lo, max(pe, now) + timedelta(days=1), af)
-    hide = hidden_projects(settings)
     cur_all = [r for r in recs if ps <= r["ts"] < upto]
     cur = [r for r in cur_all if showr(r)]
     before = [r for r in recs if pps <= r["ts"] < min(ppe, now) and showr(r)]
@@ -2343,12 +2348,12 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
               "days_total": round(period_days, 2), "days_elapsed": round(max(0, (upto - ps).total_seconds()) / 86400, 2)}
     period.update(extra or {})
     extras = {"compare": compare_data(cur, ps, pe, now, names, lambda r: r.get("w"), before if prev else None, pps, ppe, lambda r: r.get("w")),
-              "trend_weeks": trend_weeks(conn, now, live, settings, pricer, recs, snaps, pe, hide, names, af=af,
+              "trend_weeks": trend_weeks(conn, now, live, settings, pricer, recs, snaps, pe, showr, names, af=af,
                                          group=settings.get("group_of")),
               "project_colors": project_colors(conn, names), "account": account_block(conn, af, settings)}
     if settings.get("group_of"):
-        fvis = [r for r in cur_all if r["proj"] not in hide]
-        extras["funds"] = funds_block(fvis, [r for r in recs if pps <= r["ts"] < min(ppe, now) and r["proj"] not in hide] if prev else [],
+        fvis = [r for r in cur_all if showr(r)]
+        extras["funds"] = funds_block(fvis, [r for r in recs if pps <= r["ts"] < min(ppe, now) and showr(r)] if prev else [],
                                       settings, names, lambda r: r.get("w"), extras["trend_weeks"])
         extras["funds"]["path"] = funds_path(fvis, ps, pe, now, settings["group_of"], lambda r: r.get("w"))
     return extras | {
@@ -2375,7 +2380,8 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         "prices": {"source": pricer.source, "provisional": dict(pricer.provisional)},
         "unknown_models": dict(collections.Counter(r["model"] for r in cur if not r["ok"] and r["model"] != "<synthetic>")),
         "files": [], "technical": {},
-        "hidden": hidden_block(cur_all, hide, names, lambda r: r.get("w")),
+        "hidden": hidden_block(cur_all, showr, names, lambda r: r.get("w")),
+        "only_projects": settings.get("only_projects"),
         "scenario": sc,
     }
 
@@ -2481,6 +2487,8 @@ def system_view(public):
         ef["activity"]["by_project"] = []
     v["projects"] = []
     v["idle_projects"] = []
+    if v.get("only_projects"):
+        v["only_projects"] = [None] * len(v["only_projects"])
     v["compare"] = None
     v["project_colors"] = {}
     for w in v.get("trend_weeks") or []:

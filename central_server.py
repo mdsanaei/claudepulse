@@ -51,6 +51,8 @@ Projects (central_funds.py): each system sends a salted hash of every session's 
 On the page /projects (/funds until 2026-10-09), «نام‌گذاری پروژه‌ها», the owner names or leaves out any system's projects, and a viewer of one system only
 that system's (2026-10-08); the report's tab «پروژه‌ها», which every viewer sees, gives each project's share of the usage and
 its % of the weekly limit. The funding sources that sat above the projects until 2026-10-08 were dropped at the owner's word.
+The picker «پروژه» (2026-10-10, report_server.project_pick) limits a page to one or more projects (?p=, ids of their names
+joined by "."): every figure is then theirs, while the limit, the estimate and the forecast stay the account's.
 """
 import argparse
 import hashlib
@@ -241,29 +243,91 @@ def systems():
     return sorted({p[:-len(MARK)] if p.endswith(MARK) else p for p in projects_all()})
 
 
+PLIST = {"stamp": None, "list": []}
+
+
+def project_list():
+    """Every project of the central ledger as the report names it (cf.Resolver.sub: the name given on /projects, else
+    «SYS · پروژهٔ n»; the same name on two systems is one project), newest use first, for the picker «پروژه» (2026-10-10):
+    {id, key, name, systems, shown (the systems where it is not left out), last}. Kept until the next push or naming."""
+    with PUSH_LOCK:
+        seq = PUSH["seq"]
+    st = (seq, cf.stamp())
+    if PLIST["stamp"] == st:
+        return PLIST["list"]
+    R = cf.resolver(lambda: eng.open_ledger(rs.LEDGER[0]), seq)
+    out = []
+    if R.smap:
+        conn = eng.open_ledger(rs.LEDGER[0])
+        try:
+            rows = conn.execute("SELECT project, session, MAX(ts) FROM responses GROUP BY project, session").fetchall()
+        finally:
+            conn.close()
+        by = {}
+        for proj, sess, ts in rows:
+            name = R.sub({"proj": proj, "sess": sess})
+            sy = R.base(proj)
+            e = by.setdefault(name, {"id": rs.pid(name), "key": name, "name": name, "systems": set(), "shown": set(), "last": ""})
+            e["systems"].add(sy)
+            if not proj.endswith(MARK):
+                e["shown"].add(sy)
+            e["last"] = max(e["last"], ts or "")
+        out = sorted(by.values(), key=lambda e: e["last"], reverse=True)
+    PLIST.update(stamp=st, list=out)
+    return out
+
+
+def allowed_projects(sy=None, x=None):
+    """The projects a page may offer: those of the one system it shows (a viewer's scope, or `?s=`), and only where they are
+    not left out unless the left-out projects are counted in. Each gets `sub`, its systems, when its name does not say them
+    (never for a viewer of one system, who is not told the other systems' names)."""
+    scope = getattr(ROLE, "scope", None)
+    want = scope or sy
+    out = []
+    for e in project_list():
+        where = e["systems"] if x == "all" else e["shown"]
+        if not where or (want and want not in where):
+            continue
+        say = not scope and not any(e["name"].startswith(w + " · ") for w in where)
+        out.append(dict(e, sub="، ".join(sorted(where)) if say else None))
+    return out
+
+
+def central_pick_items(key):
+    x, sy = vparts(key[4])[:2] if key else (None, None)
+    return allowed_projects(sy, x)
+
+
 def central_variant(params):
-    """(x, s, m, a): «all» when the left-out projects are counted in, the one system the page is limited to (`?s=`,
-    2026-10-07), «new» for the «what if» view (`?m=new`, the same day), and the account when it is not the default one (`?a=`,
-    the same day); None for the default page (every system, left-out projects left out, real models, the default account).
-    A fifth part, one funding source (`?f=`), was dropped with the sources on 2026-10-08."""
+    """(x, s, m, a, p): «all» when the left-out projects are counted in, the one system the page is limited to (`?s=`,
+    2026-10-07), «new» for the «what if» view (`?m=new`, the same day), the account when it is not the default one (`?a=`,
+    the same day), and the projects the page is limited to (`?p=`, ids joined by ".", 2026-10-10; only those the page may
+    offer); None for the default page (every system and project, left-out projects left out, real models, the default
+    account)."""
     x = "all" if params.get("x") == "all" else None
     sy = params.get("s")
     sy = sy if sy and sy in systems() else None
     m = "new" if params.get("m") == "new" else None
     a = rs.chosen_account(params)
-    return (x, sy, m, a) if x or sy or m or a else None
+    p = None
+    if params.get("p"):
+        ids = {e["id"] for e in allowed_projects(sy, x)}
+        p = tuple(sorted({i for i in params["p"].split(".") if i in ids})) or None
+    return (x, sy, m, a, p) if x or sy or m or a or p else None
 
 
 def vparts(var):
-    """A variant as (x, s, m, a); a key saved before the «what if» view or the accounts reads with None for what it lacks,
-    and one saved while the funding sources existed loses its fifth part."""
-    v = tuple(var or ())[:4]
-    return v + (None,) * (4 - len(v))
+    """A variant as (x, s, m, a, p); a key saved before the «what if» view, the accounts or the projects picker reads with None
+    for what it lacks, and one saved while the funding sources existed (a name as its fifth part) loses that part."""
+    v = tuple(var or ())[:5]
+    if len(v) == 5 and not isinstance(v[4], tuple):
+        v = v[:4]
+    return v + (None,) * (5 - len(v))
 
 
 def var_params(var):
-    x, sy, m, a = vparts(var)
-    return {"x": x, "s": sy, "m": m, "a": a}
+    x, sy, m, a, p = vparts(var)
+    return {"x": x, "s": sy, "m": m, "a": a, "p": ".".join(p) if p else None}
 
 
 def var_account(var):
@@ -275,7 +339,7 @@ def central_settings_for(var):
     limit, the official number, the estimate and the forecast stay the account's: the engine hides rows only from what a page
     shows. Once systems have sent their projects, every build says which project each response belongs to, by the name given
     on /projects or the alias (`group_of`, the engine's funds_block: the tab «پروژه‌ها»)."""
-    x, sy, m, a = vparts(var)
+    x, sy, m, a, chosen = vparts(var)
     s = eng.load_settings()
     if m == "new":
         s["scenario"] = "new"
@@ -292,6 +356,19 @@ def central_settings_for(var):
     R = cf.resolver(lambda: eng.open_ledger(rs.LEDGER[0]), seq)
     if R.smap:
         s["group_of"] = R.sub
+    if chosen:  # the picker «پروژه» (2026-10-10): only the chosen projects' records are shown
+        sel = [e for e in project_list() if e["id"] in chosen]
+        names = {e["name"] for e in sel}
+        memo = {}
+
+        def keep(r):
+            k = (r["proj"], r["sess"])
+            v = memo.get(k)
+            if v is None:
+                v = memo[k] = R.sub(r) in names
+            return v
+        s["keep_row"] = keep
+        s["only_projects"] = [e["name"] for e in sel]
     return s
 
 
@@ -309,7 +386,7 @@ _page_data = rs.page_data
 def central_page_data(params, now):
     data, key, error = _page_data(params, now)
     sy = systems()
-    x, only, _, _ = vparts(key[4])
+    x, only = vparts(key[4])[:2]
     data["central"] = {"systems": sy, "excluded_counted": x == "all", "only": only,
                        "can_name": may_name(getattr(ROLE, "v", None), getattr(ROLE, "scope", None), getattr(ROLE, "user", None))}  # may open /projects
     if isinstance(data.get("validity"), dict):
@@ -340,7 +417,7 @@ _nav_html = rs.nav_html
 def central_nav_html(params, key, now, fname, error=None):
     # no «خلاصهٔ سیستم» toggle: the central ledger has no project names to hide, and hiding systems would leave nothing
     out = re.sub(r'<a class="tog"[^>]*>.*?</a>', "", _nav_html(params, key, now, fname, error), count=1)
-    x, only, _, _ = vparts(key[4])
+    x, only = vparts(key[4])[:2]
     sy = systems()
     owner = getattr(ROLE, "v", None) == "owner"
     scope = getattr(ROLE, "scope", None)
@@ -1147,7 +1224,7 @@ class Handler(rs.Handler):
             return self._send(200, "ok", "text/plain; charset=utf-8")
         if u.path == rs.FONT_URL:
             return rs.send_font(self)
-        params = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query).items()}
+        params = rs.qparams(u.query)
         if u.path == "/login":
             nxt = safe_next(params.get("next"))
             if self._auth()[0]:
@@ -1323,6 +1400,9 @@ def setup(data_dir):
     rs.settings_for = central_settings_for
     rs.var_params = var_params
     rs.var_account = var_account
+    rs.var_projects = lambda var: vparts(var)[4]
+    rs.no_projects = lambda var: vparts(var)[:4] + (None,) if any(vparts(var)[:4]) else None
+    rs.pick_items = central_pick_items
     rs.file_name = central_file_name
 
 

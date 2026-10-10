@@ -7,7 +7,9 @@ Listens on 127.0.0.1 only (port `viewer_port` in report-settings.json, default 8
 reach it. Paths: / (the report, in topic tabs chosen by the #tab-… fragment), /download (the same page as a standalone file,
 without the picker), /status (what the cache holds, as JSON); /efficiency, the separate efficiency page until the topic tabs,
 now redirects to /. Query string: type = claude_week (default) | billing | day | shamsi_week | shamsi_month | custom; offset =
-periods back (0 = current); from / to = Jalali dates for custom; view = full | system. /font/vazirmatn.woff2 is the page font.
+periods back (0 = current); from / to = Jalali dates for custom; view = full | system; m = new (the «what if» view); a = an
+account; p = one or more projects, their ids joined by "." (the picker «پروژه», 2026-10-10: every figure of the page is
+then those projects' while the limit stays the account's). /font/vazirmatn.woff2 is the page font.
 
 Built periods are kept in memory (CACHE). A past period stays until prices.json or report-settings.json changes; a current
 one is rebuilt when new log lines reach it or the official number changes, and at least every few minutes so its clock
@@ -15,6 +17,7 @@ stays right. A background thread reads new log lines every minute while the view
 otherwise) and rebuilds the current and previous period of every type, so a page usually comes from memory.
 """
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -74,6 +77,28 @@ nav.pick a.off{opacity:.38;pointer-events:none}
 nav.pick a.tog{background:transparent}
 nav.pick a.scn.on{background:#f2b33d;color:#2b1d00;border-color:#f2b33d}
 nav.pick .sp{flex:1}
+nav.pick details.ppick{position:relative}
+nav.pick details.ppick>summary{list-style:none;cursor:pointer;display:inline-flex;gap:8px;align-items:center}
+nav.pick details.ppick>summary::-webkit-details-marker{display:none}
+nav.pick details.ppick>summary .lab{color:var(--nav-ink)}
+nav.pick details.ppick>summary b{display:inline-block;background:#fff;color:#0b0b0b;border-radius:9px;padding:7px 12px;line-height:1.4;font-size:.95rem;
+ max-width:15em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+nav.pick details.ppick>summary b::after{content:" ▾";font-weight:400}
+nav.pick details.ppick.on>summary b{background:#f2b33d;color:#2b1d00}
+nav.pick details.ppick[open]>summary b{box-shadow:0 0 0 2px #fff,0 0 0 4px rgba(255,255,255,.45)}
+nav.pick form.ppop{position:absolute;top:calc(100% + 8px);inset-inline-start:0;z-index:40;display:block;width:min(360px,86vw);background:#fff;
+ color:#0b0b0b;color-scheme:light;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.3);padding:10px;font-size:.95rem}
+nav.pick .ppl{max-height:min(55vh,420px);overflow:auto;display:flex;flex-direction:column;gap:2px;margin:6px 0}
+nav.pick label.ppi{display:flex;gap:10px;align-items:center;padding:6px 8px;border-radius:8px;cursor:pointer;white-space:normal;line-height:1.5}
+nav.pick label.ppi:hover{background:#eef3fb}
+nav.pick label.ppi[hidden]{display:none}
+nav.pick label.ppi input{flex:none;width:18px;height:18px;margin:0;padding:0;accent-color:#1d4f91}
+nav.pick label.ppi small{margin-inline-start:auto;color:#5a6577;font-size:.8rem;white-space:nowrap}
+nav.pick input.ppf{width:100%;box-sizing:border-box;direction:rtl;text-align:start;border:1px solid #c9d6ea;padding:6px 10px}
+nav.pick .ppa{display:flex;flex-wrap:wrap;gap:8px;align-items:center;border-top:1px solid #e3e8f0;padding-top:8px}
+nav.pick .ppa button{background:#1d4f91;color:#fff}
+nav.pick .ppa a{color:#1d4f91;background:#eef3fb;border-color:#c9d6ea}
+nav.pick .ppa span{color:#5a6577;font-size:.82rem}
 nav.pick .err{flex-basis:100%;background:#fbeaea;color:#8f1f1f;border-radius:8px;padding:6px 10px;font-size:.88rem}
 .dlmsg{position:relative;background:var(--surface,#fff);color:var(--ink,#000);border:1px solid var(--border,#ccc);border-inline-start:4px solid var(--nav-bg);border-radius:10px;
  padding:12px 16px;padding-inline-end:46px;margin:-6px 0 18px;line-height:1.9;font-size:.93rem}
@@ -83,7 +108,8 @@ nav.pick .err{flex-basis:100%;background:#fbeaea;color:#8f1f1f;border-radius:8px
 .dlmsg button.x{position:absolute;top:8px;inset-inline-end:8px;width:30px;height:30px;border:0;border-radius:8px;background:transparent;
  color:inherit;font-size:1.25rem;line-height:1;cursor:pointer}
 .dlmsg button.x:hover{background:rgba(127,127,127,.18)}
-@media (max-width:560px){nav.pick{padding:10px 12px;gap:8px}nav.pick .lab{display:none}nav.pick select{flex:1}}
+@media (max-width:560px){nav.pick{padding:10px 12px;gap:8px;position:relative}nav.pick .lab{display:none}nav.pick select{flex:1}
+ nav.pick details.ppick{position:static}nav.pick form.ppop{left:10px;right:10px;width:auto}}
 </style>"""
 
 DL_JS = """<script>
@@ -213,21 +239,62 @@ def set_account(s, a):
         s["account"] = a or v["default"]
 
 
+def qparams(query):
+    """A query string as a dict of its last values, except `p` (the projects picker's checkboxes), whose values are joined by "."."""
+    return {k: ".".join(v) if k == "p" else v[-1] for k, v in urllib.parse.parse_qs(query).items()}
+
+
+def pid(key):
+    """A project's id in the address (`?p=`): short, and free of the characters a name may hold."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+
+
+PROJS = {"t": 0.0, "v": None}  # project_list, kept a minute
+
+
+def project_list():
+    """Every project of the ledger for the picker «پروژه», newest use first: {id, key (the ledger's slug), name, sub, last}."""
+    if PROJS["v"] is None or time.time() - PROJS["t"] > 60:
+        conn = eng.open_ledger(LEDGER[0])
+        try:
+            names = eng.project_names(conn)
+            rows = conn.execute("SELECT project, MAX(ts) FROM responses GROUP BY project").fetchall()
+        finally:
+            conn.close()
+        PROJS["v"] = [{"id": pid(p), "key": p, "name": names.get(p, eng.short(p)), "sub": None, "last": t or ""}
+                      for p, t in sorted(rows, key=lambda x: x[1] or "", reverse=True)]
+        PROJS["t"] = time.time()
+    return PROJS["v"]
+
+
+def chosen_projects(params):
+    """The projects `?p=` names that exist, as a sorted tuple of ids (one cache entry for one choice in any order), or None."""
+    p = params.get("p")
+    if not p:
+        return None
+    ids = {x["id"] for x in pick_items(None)}
+    got = tuple(sorted({x for x in p.split(".") if x in ids}))
+    return got or None
+
+
 def lparts(var):
-    """This viewer's variant as (m, a): None, "new" (the «what if» view, as before accounts), or (m, account)."""
+    """This viewer's variant as (m, a, p): None, "new" (the «what if» view, as before accounts), (m, account) as before the
+    projects picker, or (m, account, projects)."""
     if isinstance(var, tuple):
-        return var
-    return var, None
+        return tuple(var) + (None,) * (3 - len(var))
+    return var, None, None
 
 
 def variant(params):
     """A second dimension of the cache key besides the period: "new" for the «what if» view (`?m=new`, 2026-10-07: every
     response repriced on the newest model of its family already out when it was sent), else None; with an account other
-    than the default chosen (`?a=`, the same day), (m, account). The central server's variant also says whether the projects
-    a system marked as unrelated are left out, and which system (central_server.py)."""
+    than the default chosen (`?a=`, the same day) or projects chosen (`?p=`, 2026-10-10), (m, account, projects). The
+    central server's variant also says whether the projects a system marked as unrelated are left out, and which system
+    (central_server.py)."""
     m = "new" if params.get("m") == "new" else None
     a = chosen_account(params)
-    return (m, a) if a else m
+    p = chosen_projects(params)
+    return (m, a, p) if a or p else m
 
 
 def var_account(var):
@@ -235,20 +302,80 @@ def var_account(var):
     return lparts(var)[1]
 
 
+def no_projects(var):
+    """The same variant without its projects: the current window's line on a period page is the account's whatever is chosen."""
+    m, a, _ = lparts(var)
+    return (m, a, None) if a else m
+
+
+def var_projects(var):
+    """The project ids a variant is limited to (None = every project)."""
+    return lparts(var)[2]
+
+
 def settings_for(var):
-    """The settings a build of this variant uses."""
-    m, a = lparts(var)
+    """The settings a build of this variant uses. Chosen projects: only their records are shown (`keep_row`), and the page
+    names them (`only_projects`)."""
+    m, a, p = lparts(var)
     s = eng.load_settings()
     if m == "new":
         s["scenario"] = "new"
     set_account(s, a)
+    if p:
+        sel = [x for x in project_list() if x["id"] in p]
+        keys = {x["key"] for x in sel}
+        s["keep_row"] = lambda r: r["proj"] in keys
+        s["only_projects"] = [x["name"] for x in sel]
     return s
 
 
 def var_params(var):
     """The query parameters that name a variant, for the picker's links and form (the central server's carry more)."""
-    m, a = lparts(var)
-    return {"m": m, "a": a}
+    m, a, p = lparts(var)
+    return {"m": m, "a": a, "p": ".".join(p) if p else None}
+
+
+def pick_items(key):
+    """The projects the picker offers for a page (the central server offers those of the systems the page may show)."""
+    return project_list()
+
+
+PICK_JS = """<script>
+(function(){var d=document.querySelector("details.ppick");if(!d)return;
+ document.addEventListener("click",function(e){if(d.open&&!d.contains(e.target))d.open=false});
+ document.addEventListener("keydown",function(e){if(e.key==="Escape"&&d.open){d.open=false;d.querySelector("summary").focus()}});
+ var f=d.querySelector("input.ppf");if(f)f.addEventListener("input",function(){var t=f.value.trim().toLowerCase();
+  d.querySelectorAll("label.ppi").forEach(function(l){l.hidden=t&&l.textContent.toLowerCase().indexOf(t)<0})});
+ d.addEventListener("toggle",function(){if(!d.open)return;var o=d.querySelector("form.ppop");o.style.left=o.style.right="";
+  if(window.innerWidth>560){var r=d.getBoundingClientRect();  /* open towards the side with room */
+   if(r.right-o.offsetWidth<8){o.style.left="0";o.style.right="auto"}else{o.style.right="0";o.style.left="auto"}}
+  if(f&&window.matchMedia("(hover:hover)").matches)f.focus({preventScroll:true})});
+})();
+</script>"""
+
+
+def project_pick(key, view):
+    """The picker «پروژه» (2026-10-10): a list of checkboxes under a button, sent as one form, so the page can be limited to
+    one or several projects. The form carries the period and the rest of the variant hidden, so they survive; its text is
+    kept from the central server's wording swap (پروژه → سیستم)."""
+    items = pick_items(key)
+    if len(items) < 2:
+        return ""
+    chosen = set(var_projects(key[4]) or ())
+    cur = same_period(key, view)
+    hidden = "".join(f'<input type="hidden" name="{k}" value="{html.escape(str(v))}">' for k, v in cur.items() if v not in (None, "") and k != "p")
+    names = [x["name"] for x in items if x["id"] in chosen]
+    label = "همه" if not chosen else names[0] if len(names) == 1 else f"{report_render.fa(len(chosen))} پروژه"
+    boxes = "".join(f'<label class="ppi"><input type="checkbox" name="p" value="{x["id"]}"{" checked" if x["id"] in chosen else ""}>'
+                    f'<span>{html.escape(x["name"])}</span>{"<small>" + html.escape(x["sub"]) + "</small>" if x.get("sub") else ""}</label>'
+                    for x in sorted(items, key=lambda x: x["id"] not in chosen))
+    find = '<input class="ppf" type="search" placeholder="جست‌وجوی نام پروژه" aria-label="جست‌وجوی نام پروژه">' if len(items) > 8 else ""
+    clear = (f'<a href="{html.escape(q(dict(cur, p=None), "/"))}">همهٔ پروژه‌ها</a>' if chosen
+             else '<span>بی‌تیک یعنی همهٔ پروژه‌ها</span>')
+    tip = "گزارش فقط برای پروژه‌هایی که تیک بزنید؛ سقف هفتگی و پیش‌بینی همچنان مال کل حساب است"
+    return (f'<!--keep--><details class="ppick{" on" if chosen else ""}"><summary title="{tip}"><span class="lab">پروژه</span><b>{html.escape(label)}</b></summary>'
+            f'<form class="ppop" method="get" action="/">{hidden}{find}<div class="ppl">{boxes}</div>'
+            f'<div class="ppa"><button type="submit">نمایش</button>{clear}</div></form></details>{PICK_JS}<!--/keep-->')
 
 
 def account_pick(key, view):
@@ -310,7 +437,9 @@ def file_name(data, key, view):
     stamp = lambda s: (s or "")[:16].replace(" ", "_").replace(":", "")
     name = f"claude-usage-{key[0]}-{stamp(w.get('start'))}_to_{stamp(w.get('end'))}"
     scen = (data.get("scenario") or {}).get("mode") == "new"  # a saved «what if» page must not pass for the real one
-    return name + ("-system" if view == "system" else "") + ("-scenario" if scen else "") + ".html"
+    pp = var_params(key[4]).get("p")
+    return (name + ("-system" if view == "system" else "") + ("-scenario" if scen else "")
+            + (f"-{len(pp.split('.'))}-projects" if pp else "") + ".html")
 
 
 def nav_html(params, key, now, fname, error=None):
@@ -359,7 +488,7 @@ def nav_html(params, key, now, fname, error=None):
     return (f'{NAV_CSS}<nav class="pick" aria-label="انتخاب بازه"><div class="pr">'
             f'<form method="get" action="{path}"><span class="lab">بازهٔ گزارش</span><select name="type" onchange="this.form.submit()" aria-label="نوع بازه">{opts}</select>{dates}{hidden}</form>'
             f'<a href="{html.escape(prev_l)}">→ قبلی</a><a class="{"" if nxt_ok else "off"}" href="{html.escape(next_l)}">بعدی ←</a>'
-            f'<a href="{html.escape(now_l)}">اکنون</a>{account_pick(key, view)}<span class="sp"></span><!--r1--></div>'
+            f'<a href="{html.escape(now_l)}">اکنون</a>{account_pick(key, view)}{project_pick(key, view)}<span class="sp"></span><!--r1--></div>'
             f'<div class="pr pr2"><span class="lab">نمایش</span>'
             f'<a class="tog" href="{html.escape(toggle)}">{"گزارش کامل" if view == "system" else "خلاصهٔ سیستم (بی‌نام پروژه‌ها)"}</a><!--r2-->{scn}'
             f'<span class="sp"></span>{save}</div><!--r3-->{err}</nav>'
@@ -540,7 +669,7 @@ def page_data(params, now):
         e = get(key, now)
     data = dict(e["data"])  # the renderer reads it; the few keys set below must not reach the cache
     if data.get("kind") == "period":
-        data["current_window"] = current_window_line(now, key[4])
+        data["current_window"] = current_window_line(now, no_projects(key[4]))
     return data, key, error
 
 
@@ -556,6 +685,12 @@ def render(params, download=False):
     if not download and data.get("current_window"):
         data["current_window"] = dict(data["current_window"], href="/")
     out = report_render.render_html(data, None if download else FONT_URL)
+    op = data.get("only_projects")
+    if op:  # the heading says it too, so a saved or printed page cannot be taken for every project
+        nm = [f"«{n}»" for n in op if n]
+        lab = (("فقط پروژهٔ " if len(op) == 1 else "فقط پروژه‌های ") + report_render.and_list(nm) if nm and len(nm) <= 3
+               else "فقط یک پروژهٔ انتخابی" if len(op) == 1 else f"فقط {report_render.fa(len(op))} پروژهٔ انتخابی")
+        out = out.replace("</h1>", f' <!--keep--><span class="only">· {html.escape(lab)}</span><!--/keep--></h1>', 1)
     # the «what if» switch beside the gap sentence and in the banner: a link here, nothing in a saved file
     out = (re.sub(r'<a class="scn-go"[^>]*>.*?</a>', "", out, flags=re.S) if download
            else out.replace('href="#scn"', f'href="{html.escape(scenario_href(key, view))}"'))
@@ -654,7 +789,7 @@ def send_font(handler):
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
-        params = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query).items()}
+        params = qparams(u.query)
         if u.path == FONT_URL:
             return send_font(self)
         if u.path == "/status":  # what is in memory, for checking the cache
