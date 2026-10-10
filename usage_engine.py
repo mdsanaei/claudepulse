@@ -1212,6 +1212,41 @@ def family(model):
     return "fable" if "fable" in m or "mythos" in m else "sonnet" if "sonnet" in m else "opus" if "opus" in m else "haiku" if "haiku" in m else "other"
 
 
+def cum_grid(a, b, now):
+    """(upto, step in hours, number of buckets) of a path chart over [a, b) seen at `now`: a quarter hour up to two days
+    elapsed (so a day's page has a smooth path; added with the day period on 2026-10-10), an hour up to 8 days, 6 hours up
+    to 35 days, a day beyond."""
+    upto = max(min(b, now), a)
+    span_h = max((upto - a).total_seconds() / 3600, 1e-9)
+    step = 0.25 if span_h <= 48 else 1 if span_h <= 8 * 24 else 6 if span_h <= 35 * 24 else 24
+    return upto, step, max(1, math.ceil(span_h / step))
+
+
+def funds_path(rows, a, b, now, g_of, wfun):
+    """The cumulative usage of each group (project) through the span, for the chart «مسیر مصرف پروژه‌ها» of the central
+    report's projects tab (2026-10-10): per group key, the running total at the end of each bucket of cum_grid, in
+    API-equivalent dollars and, when every record has a rate, in % of the span's capacity (`wfun(r)` = % per dollar)."""
+    upto, step, n = cum_grid(a, b, now)
+    have = bool(rows) and all(wfun(r) is not None for r in rows)
+    acc = {}
+    for r in rows:
+        i = min(n - 1, max(0, int((r["ts"] - a).total_seconds() / 3600 // step)))
+        bc, bp = acc.setdefault(g_of(r), ([0.0] * n, [0.0] * n))
+        bc[i] += r["cost"]
+        if have:
+            bp[i] += r["cost"] * wfun(r)
+    series = {}
+    for k, (bc, bp) in acc.items():
+        cc, cp, sc, sp = [], [], 0.0, 0.0
+        for i in range(n):
+            sc += bc[i]
+            sp += bp[i]
+            cc.append(round(sc, 3))
+            cp.append(round(sp, 4))
+        series[k] = {"usd": cc, "pct": cp if have else None}
+    return {"start": a.strftime(FMT), "end": upto.strftime(FMT), "step_hours": step, "n": n, "has_pct": have, "series": series}
+
+
 def compare_data(cur, a, b, now, names, wfun, prev=None, pa=None, pend=None, pwfun=None):
     """Per-project detail for the comparison charts of the «پروژه‌ها» tab (2026-10-07): the cumulative usage of each
     project through the span, its usage by hour of day, and how it works (cost per response and per session, model families,
@@ -1219,10 +1254,7 @@ def compare_data(cur, a, b, now, names, wfun, prev=None, pa=None, pend=None, pwf
     limit (`wfun(r)` = % per dollar for that record). `prev` (records of the previous period, which starts at `pa` and ends at
     `pend`) gives `same_point`: each project's usage in the previous period up to the same elapsed time, so a running period
     is compared with the same stretch of the one before rather than with the whole of it."""
-    upto = max(min(b, now), a)
-    span_h = max((upto - a).total_seconds() / 3600, 1e-9)
-    step = 1 if span_h <= 8 * 24 else 6 if span_h <= 35 * 24 else 24
-    n = max(1, math.ceil(span_h / step))
+    upto, step, n = cum_grid(a, b, now)
     have = bool(cur) and all(wfun(r) is not None for r in cur)
     per = collections.defaultdict(list)
     for r in cur:
@@ -1799,6 +1831,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         prev_vis = [r for r in recs if prev_start <= r["ts"] < start and r["proj"] not in hide]
         data["funds"] = funds_block(vis, prev_vis, settings, names,
                                     lambda r: weight(r, ucap if r["ts"] >= start else uprev), data["trend_weeks"])
+        data["funds"]["path"] = funds_path(vis, start, end, now, settings["group_of"], lambda r: weight(r, ucap))
         pw = next((w for w in data["trend_weeks"] if w["start"] == prev_start.strftime(FMT)), None)
         if pw and data["funds"]["unit"] == "pct":  # the previous window in its own window's % points, not this one's rate
             for g in data["funds"]["groups"]:
@@ -2070,8 +2103,12 @@ def build_monthly(conn, now, months_ago, live, settings, pricer):
 
 
 def period_bounds(ptype, now, offset=0, hist=None):
-    """[start, end) and the previous period of the same kind for the period types the viewer offers (not the Claude window)."""
+    """[start, end) and the previous period of the same kind for the period types the viewer offers (not the Claude window).
+    `day` (2026-10-10, the owner's request): one calendar day from 00:00 to 24:00 local time, `offset` days back."""
     import jalali
+    if ptype == "day":
+        a = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=offset)
+        return a, a + timedelta(days=1), (a - timedelta(days=1), a)
     if ptype == "billing":
         a, b, _ = billing_period(hist or [], now, offset)
         pa, _, _ = billing_period(hist or [], now, offset + 1)
@@ -2310,9 +2347,10 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
                                          group=settings.get("group_of")),
               "project_colors": project_colors(conn, names), "account": account_block(conn, af, settings)}
     if settings.get("group_of"):
-        extras["funds"] = funds_block([r for r in cur_all if r["proj"] not in hide],
-                                      [r for r in recs if pps <= r["ts"] < min(ppe, now) and r["proj"] not in hide] if prev else [],
+        fvis = [r for r in cur_all if r["proj"] not in hide]
+        extras["funds"] = funds_block(fvis, [r for r in recs if pps <= r["ts"] < min(ppe, now) and r["proj"] not in hide] if prev else [],
                                       settings, names, lambda r: r.get("w"), extras["trend_weeks"])
+        extras["funds"]["path"] = funds_path(fvis, ps, pe, now, settings["group_of"], lambda r: r.get("w"))
     return extras | {
         "kind": "period", "view": "full", "system": {"name": system_name(settings)},
         "generated_at": now.strftime(FMT),
@@ -2342,7 +2380,8 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     }
 
 
-PERIOD_DIRS = {"billing": ("monthly", "claude-monthly-summary"), "shamsi_week": ("custom", "claude-period-summary"),
+PERIOD_DIRS = {"billing": ("monthly", "claude-monthly-summary"), "day": ("custom", "claude-period-summary"),
+               "shamsi_week": ("custom", "claude-period-summary"),
                "shamsi_month": ("custom", "claude-period-summary"), "custom": ("custom", "claude-period-summary")}
 
 
@@ -2358,7 +2397,7 @@ def write_monthly(mdata, reports_dir, render=True):
 
 
 # ---------------------------------------------------------------- views for the report viewer and custom ranges
-VIEW_TYPES = ("claude_week", "billing", "shamsi_week", "shamsi_month", "custom")
+VIEW_TYPES = ("claude_week", "billing", "day", "shamsi_week", "shamsi_month", "custom")
 
 
 def refresh_ledger(conn, live):
@@ -2393,7 +2432,7 @@ def view_data(conn, ptype, now, live, settings, pricer, offset=0, from_j=None, t
         return data
     if ptype == "billing":
         return build_monthly(conn, now, offset, live, settings, pricer)
-    if ptype in ("shamsi_week", "shamsi_month"):
+    if ptype in ("day", "shamsi_week", "shamsi_month"):
         a, b, prev = period_bounds(ptype, now, offset)
         return build_period(conn, a, b, now, live, settings, pricer, ptype, prev=prev, extra={"offset": offset})
     if ptype == "custom":

@@ -194,7 +194,30 @@ def CW():
 def cap_word(D):
     if D.get("kind") not in ("period", "monthly"):
         return "هفته"
-    return {"billing": "ماه", "shamsi_week": "هفته", "shamsi_month": "ماه"}.get((D.get("period") or {}).get("type", "billing"), "بازه")
+    return {"billing": "ماه", "day": "روز", "shamsi_week": "هفته", "shamsi_month": "ماه"}.get((D.get("period") or {}).get("type", "billing"), "بازه")
+
+
+def span_title(D):
+    """The page's span as a chart heading names it (2026-10-10, the owner's request, in place of «در این بازه»): its kind as
+    the picker calls it, and its dates."""
+    def rng(x, y):  # «۱۴ تا ۲۱ مهر», or «۲۴ شهریور تا ۲۳ مهر» across a month
+        jx, jy = g2j(x.year, x.month, x.day), g2j(y.year, y.month, y.day)
+        return f"{fa(jx[2], 0, False)} تا {jdm(y)}" if jx[:2] == jy[:2] else f"{jdm(x)} تا {jdm(y)}"
+    if D.get("kind") in ("period", "monthly"):
+        Pd = D["period"]
+        t, a, b = Pd.get("type", "billing"), T(Pd["start"]), T(Pd["end"])
+        last = b - dt.timedelta(days=1)
+        if t == "day":
+            return f"روز {jfullyear(a)}"
+        if t == "shamsi_month":
+            return f"ماه شمسی {jmonth_name(a)}"
+        if t == "billing":
+            return f"پنجرهٔ ماهیانهٔ اشتراک ({rng(a, b)})"
+        if t == "shamsi_week":
+            return f"هفتهٔ شمسی ({rng(a, last)})"
+        return f"بازهٔ دلخواه ({rng(a, last)})"
+    W = D.get("window") or {}
+    return f"پنجرهٔ هفتگی اشتراک ({rng(T(W['start']), T(W['end']))})"
 
 
 def capacity_html(D):
@@ -1430,6 +1453,7 @@ def _mweeks_rows(D):
 
 
 PTYPE = {"billing": ("پنجرهٔ ماهیانهٔ اشتراک", "گزارش ماهانهٔ مصرف Claude Code"),
+         "day": ("روز", "گزارش روزانهٔ مصرف Claude Code"),
          "shamsi_week": ("هفتهٔ شمسی", "گزارش هفتهٔ شمسی مصرف Claude Code"),
          "shamsi_month": ("ماه شمسی", "گزارش ماه شمسی مصرف Claude Code"),
          "custom": ("بازهٔ زمانی دلخواه", "گزارش مصرف Claude Code در بازهٔ زمانی دلخواه")}
@@ -1450,6 +1474,8 @@ def _mmake(D):
     TITLE = (f"خلاصهٔ {plabel} مصرف Claude Code در سیستم {sysname}" if SYSV else ptitle)
     if ptype == "shamsi_month":
         TITLE += f": {jmonth_name(ps)}"
+    if ptype == "day":
+        TITLE += f": {jfullyear(ps)}"
     TZ = _tzlabel()
     partial = Pd.get("partial")
     weeks_eq = D.get("equivalent_full_weeks")
@@ -1469,7 +1495,8 @@ def _mmake(D):
     else:
         span = f"از {jfullyear(ps)} تا پایان {jfullyear(last_day)} ({TZ})"
     head_sub = (f'{esc(plabel)} | تهیه‌شده {jfull(gen)}، ساعت {hm(gen)}')
-    wbar = window_bar(ps, pe, gen, "دوره" if ptype == "billing" else "بازه", "مانده تا پایان دوره" if ptype == "billing" else "مانده تا پایان بازه",
+    pword = {"billing": "دوره", "day": "روز"}.get(ptype, "بازه")
+    wbar = window_bar(ps, pe, gen, pword, f"مانده تا پایان {pword}",
                       TZ, day_end=ptype != "billing", usage=period_usage(D, plabel, cap))
     if weeks_eq is not None and tot.get("pct_points") is not None:
         VT = (f"در این {plabel} تا اکنون {fa(tot['pct_points'], 1)} درصد از ظرفیت آن مصرف شده است، معادل {fa(weeks_eq, 2)} هفتهٔ پر" if partial
@@ -1513,6 +1540,8 @@ def _mmake(D):
         notes.append(f"بایگانی از {jfullyear(T(lf))} داده دارد؛ روزهای پیش از آن در این گزارش خالی‌اند.")
     first_kind = {
         "billing": ("دورهٔ اشتراک", "هر ماه از روز و ساعت آغاز اشتراک تا همان روز و ساعت ماه بعد شمرده می‌شود، چون مبلغ اشتراک برای همین دوره پرداخت می‌شود."),
+        "day": ("روز", f"از ساعت ۰۰:۰۰ تا پایان همان روز، {TZ}. ظرفیت یک روز یک‌هفتم سقف هفتگی است، پس روزی که بیش از میانگین هفته کار شده "
+                       "بیش از ۱۰۰٪ ظرفیت خود را نشان می‌دهد."),
         "shamsi_week": ("هفتهٔ شمسی", f"از شنبه ساعت ۰۰:۰۰ تا پایان جمعه، {TZ}."),
         "shamsi_month": ("ماه شمسی", f"از روز اول ماه ساعت ۰۰:۰۰ تا پایان روز آخر همان ماه، {TZ}."),
         "custom": ("بازهٔ زمانی دلخواه", f"از ساعت ۰۰:۰۰ روز اول تا پایان روز آخر، {TZ}."),
@@ -1675,7 +1704,7 @@ CMP_CSS = """<style>
 .cpv{line-height:1.35;font-variant-numeric:tabular-nums}.cpv b{font-size:1rem}.cpv span{display:block;font-size:.76rem;color:var(--muted)}
 .cprow.idle .cpn{color:var(--ink2);font-weight:400}
 @media (max-width:560px){.cprow{grid-template-columns:minmax(0,1fr) auto}.cprow .cpb{grid-column:1/-1;grid-row:2}}
-.lc{position:relative;direction:ltr;height:250px;margin:10px 0 4px;padding:12px 104px 30px 44px}
+.lc{position:relative;direction:ltr;height:250px;margin:10px 0 4px;padding:22px 104px 30px 44px}
 .lc .pl{position:relative;width:100%;height:100%}
 .lc .gl{position:absolute;left:0;right:0;border-top:1px solid var(--grid)}.lc .gl.z{border-top-color:var(--axis)}
 .lc .yl{position:absolute;right:100%;margin-right:6px;font-size:.7rem;color:var(--muted);transform:translateY(50%);white-space:nowrap}
@@ -1688,7 +1717,7 @@ CMP_CSS = """<style>
 .lc .el{position:absolute;margin-left:10px;transform:translateY(50%);font-size:.76rem;line-height:1.2;white-space:nowrap;pointer-events:none}
 .lc .el span{color:var(--muted)}
 .lc .now{position:absolute;top:0;bottom:0;border-left:1.5px dashed var(--axis);pointer-events:none}
-.lc .now span{position:absolute;top:-3px;left:5px;font-size:.7rem;color:var(--muted)}
+.lc .now span{position:absolute;top:-19px;right:4px;font-size:.7rem;color:var(--muted);white-space:nowrap}.lc .now.r span{right:auto;left:4px}
 .lc .hz{position:absolute;top:0;bottom:0;z-index:2}.lc .hz:hover{background:rgba(128,128,128,.12)}
 @media (max-width:560px){.lc{height:220px;padding-right:84px;padding-left:36px}.lc .xl.alt{display:none}.lc .el{font-size:.7rem}}
 .wkc{position:relative;display:flex;direction:ltr;gap:10px;height:210px;margin:30px 0 46px;border-bottom:1px solid var(--axis)}
@@ -1821,9 +1850,11 @@ def _funds_html(D, ctx):
     G = sorted([g for g in G if g["cost_usd"] > 0 or pval(g)], key=lambda g: (-g["cost_usd"], -pval(g), g["name"]))
     if not G:
         return ""
-    # colours for the four projects with the most usage on the tab, so one project wears one colour in every bar; the rest
-    # are one grey «سایر»
-    top = sorted(seen, key=lambda k: -seen[k])[:4]
+    # colours for four projects, so one project wears one colour in every bar and line of the tab; the rest are one grey
+    # «سایر». The four with the most usage in this period come first (2026-10-10: by usage over the whole tab, a day's page
+    # gave its colours to projects of the weeks below that did no work that day), then the most usage on the tab
+    curc = {g["key"]: g["cost_usd"] for g in G}
+    top = sorted(seen, key=lambda k: (-curc.get(k, 0), -seen[k]))[:4]
     slots = collections.defaultdict(lambda: "so", {k: f"s{i + 1}" for i, k in enumerate(top) if seen[k] > 0})
     names_of = {g["key"]: g["name"] for g in G}
     nm = lambda g: f"<bdi>{esc(g['name'])}</bdi>"
@@ -1876,7 +1907,29 @@ def _funds_html(D, ctx):
     note = ('<p class="note">هر پروژه با نامی آمده است که در صفحهٔ «نام‌گذاری پروژه‌ها» به آن داده شده، و پروژهٔ بی‌نام با نام مستعارش، مانند «PC1 · پروژهٔ ۳». '
             'پروژه‌ای که روی دو سیستم یک نام گرفته، یک‌جا شمرده می‌شود.'
             + (' <a href="/projects">نام دادن و کنار گذاشتن پروژه‌ها ←</a>' if can else "") + '</p>')
-    out = (f'<section id="funds"><!--keep--><h2>سهم هر پروژه از مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{bars}{table}{note}<!--/keep--></section>')
+    FP = F.get("path") or {}
+    fser = FP.get("series") or {}
+    if fser and FP.get("n", 0) >= 2:
+        fpct = pct and FP.get("has_pct")
+        k = "pct" if fpct else "usd"
+        flines, other, on = [], None, []
+        for key in [x for x in top if x in fser] + [x for x in fser if x not in top]:
+            v = fser[key][k] or fser[key]["usd"]
+            if slots[key] == "so":
+                other = v if other is None else [x + y for x, y in zip(other, v)]
+                on.append(key)
+            else:
+                flines.append((names_of.get(key, key), slots[key], v))
+        if other is not None:
+            flines.append(("سایر پروژه‌ها" if len(on) > 1 else names_of.get(on[0], on[0]), "so", other))
+        flede = ((f"درصد از ظرفیت {CW()}" if fpct else "ارزش معادل API (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
+                 "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود."
+                 + (f" چهار پروژهٔ پرمصرف‌تر رنگ خود را دارند و {fa(len(on))} پروژهٔ دیگر یک خط خاکستری «سایر پروژه‌ها»اند." if len(on) > 1 else ""))
+        fcum = _path_chart("fcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", flede, flines, T(FP["start"]), T(FP["end"]), ctx["pend"],
+                           FP["step_hours"], FP["n"], fpct, fmt if fpct else (lambda v: usd(v or 0)), lat=False, keep=True)
+    else:
+        fcum = ""
+    out = fcum + (f'<section id="funds"><!--keep--><h2>سهم هر پروژه از مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{bars}{table}{note}<!--/keep--></section>')
 
     if len(W) >= 2 and any(w.get("by_group") for w in W):
         wpct = all(w.get("pct_points") is not None for w in W)
@@ -2184,9 +2237,21 @@ def _cum_html(D, C, pc, pctc, F, a, upto, pend):
         lines.append((n, c, v))
     if other is not None:
         lines.append(("سایر پروژه‌ها" if on > 1 else [n for n in ser if _slot(n, pc, D) == "so"][0], "so", other))
+    lede = ((f"درصد از ظرفیت {CW()}" if pctc else "ارزش معادل API (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
+            "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود.")
+    return _path_chart("pcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", lede, lines, a, upto, pend, C["step_hours"], C["n"], pctc, F)
+
+
+def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=True, keep=False):
+    """A section with cumulative lines (name, colour slot, running totals at the end of each bucket of `step_h` hours from
+    `a`), drawn as an SVG with non-scaling strokes inside an HTML frame, with end labels pushed apart, a «اکنون» line and
+    hover bands. Used by «مسیر مصرف پروژه‌ها» (pcum) and, on the central report, its projects tab's own (fcum, 2026-10-10).
+    `keep`: the text is about projects, not systems, so the central server must not swap the word."""
+    if not lines or n < 2:
+        return ""
     span = (pend - a).total_seconds()
-    step = dt.timedelta(hours=C["step_hours"])
-    times = [min(a + step * (i + 1), upto) for i in range(C["n"])]
+    step = dt.timedelta(hours=step_h)
+    times = [min(a + step * (i + 1), upto) for i in range(n)]
 
     def X(t):
         return max(0.0, min(1.0, (t - a).total_seconds() / span))
@@ -2199,19 +2264,31 @@ def _cum_html(D, C, pc, pctc, F, a, upto, pend):
         grid += (f'<div class="gl{" z" if i == 0 else ""}" style="bottom:{y / ymax * 100:.2f}%"></div>'
                  f'<span class="yl" style="bottom:{y / ymax * 100:.2f}%">{fa(y, 1 if ys < 1 else 0)}{"٪" if pctc else ""}</span>')
     days = span / 86400
-    every = 1 if days <= 8.5 else 5 if days <= 40 else max(7, round(days / 6))
-    t = dt.datetime(a.year, a.month, a.day) + (dt.timedelta(days=1) if (a.hour or a.minute) else dt.timedelta())
     xs, j = "", 0
-    while t < pend:
-        x = X(t) * 100
-        xs += f'<div class="xt" style="left:{x:.2f}%"></div><span class="xl{" alt" if j % 2 else ""}" dir="rtl" style="left:{x:.2f}%">{jdm(t)}</span>'
-        t += dt.timedelta(days=every)
-        j += 1
+    if days <= 2.01:  # a day or two (the day period): a tick every 3 or 6 hours, the date at midnight
+        hstep = 3 if days <= 1.01 else 6
+        t = a.replace(minute=0, second=0, microsecond=0)
+        while t < a or t.hour % hstep:
+            t += dt.timedelta(hours=1)
+        while t < pend:
+            x = X(t) * 100
+            xs += (f'<div class="xt" style="left:{x:.2f}%"></div><span class="xl{" alt" if j % 2 else ""}" dir="rtl" '
+                   f'style="left:{x:.2f}%">{jdm(t) if t.hour == 0 else hm(t)}</span>')
+            t += dt.timedelta(hours=hstep)
+            j += 1
+    else:
+        every = 1 if days <= 8.5 else 5 if days <= 40 else max(7, round(days / 6))
+        t = dt.datetime(a.year, a.month, a.day) + (dt.timedelta(days=1) if (a.hour or a.minute) else dt.timedelta())
+        while t < pend:
+            x = X(t) * 100
+            xs += f'<div class="xt" style="left:{x:.2f}%"></div><span class="xl{" alt" if j % 2 else ""}" dir="rtl" style="left:{x:.2f}%">{jdm(t)}</span>'
+            t += dt.timedelta(days=every)
+            j += 1
     paths, labels = "", []
-    for n, c, v in lines:
+    for nm, c, v in lines:
         d = "M0 1000" + "".join(f"L{X(tt) * 1000:.1f} {1000 - vv / ymax * 1000:.1f}" for tt, vv in zip(times, v))
         paths += f'<path class="{c}" d="{d}"/>'
-        labels.append([v[-1] / ymax, n, c, v[-1]])
+        labels.append([v[-1] / ymax, nm, c, v[-1]])
     labels.sort(key=lambda r: r[0])
     for i in range(1, len(labels)):
         labels[i][0] = max(labels[i][0], labels[i - 1][0] + 0.09)
@@ -2219,25 +2296,27 @@ def _cum_html(D, C, pc, pctc, F, a, upto, pend):
     if over > 0:
         for r in labels:
             r[0] -= over
+    bd = '<bdi class="lat">' if lat else '<bdi dir="rtl">'
     xe = X(upto) * 100
-    ends = "".join(f'<span class="ep {c}" style="left:{xe:.2f}%;bottom:{v / ymax * 100:.2f}%"></span>' for n, c, v in [(r[1], r[2], r[3]) for r in labels])
-    ends += "".join(f'<span class="el" style="left:{xe:.2f}%;bottom:{y * 100:.2f}%"><bdi>{esc(n)}</bdi> <span dir="rtl">{F(v)}</span></span>' for y, n, c, v in labels)
-    now = f'<div class="now" style="left:{xe:.2f}%"><span dir="rtl">اکنون</span></div>' if upto < pend else ""
-    nb = min(C["n"], 84)
-    per = math.ceil(C["n"] / nb)
+    ends = "".join(f'<span class="ep {c}" style="left:{xe:.2f}%;bottom:{v / ymax * 100:.2f}%"></span>' for nm, c, v in [(r[1], r[2], r[3]) for r in labels])
+    ends += "".join(f'<span class="el" style="left:{xe:.2f}%;bottom:{y * 100:.2f}%">{bd}{esc(nm)}</bdi> <span dir="rtl">{F(v)}</span></span>' for y, nm, c, v in labels)
+    # «اکنون» above the plot, on the side of the line away from the end labels (2026-10-10: on top of the highest label it hid
+    # the name), and on the right only near the start, where the left would run into the axis
+    now = (f'<div class="now{" r" if xe < 12 else ""}" style="left:{xe:.2f}%"><span dir="rtl">اکنون</span></div>' if upto < pend else "")
+    nb = min(n, 84)
+    per = math.ceil(n / nb)
     hz = ""
-    for b0 in range(0, C["n"], per):
-        e = min(b0 + per, C["n"]) - 1
+    for b0 in range(0, n, per):
+        e = min(b0 + per, n) - 1
         t0, t1 = a + step * b0, times[e]
-        vals = sorted(((v[e], n) for n, _, v in lines), reverse=True)
-        tip = f"تا {jfull(t1)}، ساعت {hm(t1)}: " + "، ".join(f"{n} {F(x)}" for x, n in vals)
+        vals = sorted(((v[e], nm) for nm, _, v in lines), reverse=True)
+        tip = f"تا {jfull(t1)}، ساعت {hm(t1)}: " + "، ".join(f"{nm} {F(x)}" for x, nm in vals)
         hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" data-tip="{esc(tip)}"></div>'
-    lg = legend_html([(c, f'<bdi class="lat">{esc(n)}</bdi>') for n, c, _ in lines])
-    lede = ((f"درصد از ظرفیت {CW()}" if pctc else "ارزش معادل API (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
-            "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود.")
-    return (f'<section id="pcum"><h2>مسیر مصرف پروژه‌ها در این بازه</h2><p class="lede">{esc(lede)}</p>{lg}'
+    lg = legend_html([(c, f'{bd}{esc(nm)}</bdi>') for nm, c, _ in lines])
+    k0, k1 = ("<!--keep-->", "<!--/keep-->") if keep else ("", "")
+    return (f'<section id="{sid}">{k0}<h2>{esc(title)}</h2><p class="lede">{esc(lede)}</p>{lg}'
             f'<div class="lc"><div class="pl">{grid}{xs}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">{paths}</svg>'
-            f'{now}{ends}{hz}</div></div></section>')
+            f'{now}{ends}{hz}</div></div>{k1}</section>')
 
 
 def _style_html(D, C, pc, pctc, F):
@@ -2764,6 +2843,8 @@ def _eff_frame(D):
         title = f"تحلیل کارایی {g['plabel']} مصرف Claude Code در سیستم {g['sysname']}" if g["SYSV"] else base
         if g["ptype"] == "shamsi_month" and not g["SYSV"]:
             title += f": {jmonth_name(g['ps'])}"
+        if g["ptype"] == "day" and not g["SYSV"]:
+            title += f": {jfullyear(g['ps'])}"
         return title, g["head_sub"], g["wbar"], g["TZ"], None
     g = _make(D)
     title = (f"تحلیل کارایی هفتگی مصرف Claude Code در سیستم {g['sysname']}" if g["SYSV"] else "تحلیل کارایی هفتگی مصرف Claude Code")
@@ -3050,7 +3131,7 @@ def render_efficiency_html(D):
 TABS = [
     ("summary", "خلاصه", ["verdict", "callout", "scngap", "sshare", "status", "pbox", "limits", "cost"]),
     ("projects", "پروژه‌ها", ["pcum", "pshare", "projects", "pcompare", "pstyle", "phours"]),
-    ("funds", "پروژه‌ها", ["funds", "fweeks"]),  # the central report's projects (2026-10-08; «منابع مالی» until then); the projects tab there reads «سیستم‌ها»
+    ("funds", "پروژه‌ها", ["fcum", "funds", "fweeks"]),  # the central report's projects (2026-10-08; «منابع مالی» until then); the projects tab there reads «سیستم‌ها»
     ("models", "مدل‌ها", ["models", "mlost", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
     ("sessions", "نشست‌ها و زیرعامل‌ها", ["sessions", "agents"]),

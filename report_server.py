@@ -6,7 +6,7 @@
 Listens on 127.0.0.1 only (port `viewer_port` in report-settings.json, default 8765), so nothing outside this computer can
 reach it. Paths: / (the report, in topic tabs chosen by the #tab-… fragment), /download (the same page as a standalone file,
 without the picker), /status (what the cache holds, as JSON); /efficiency, the separate efficiency page until the topic tabs,
-now redirects to /. Query string: type = claude_week (default) | billing | shamsi_week | shamsi_month | custom; offset =
+now redirects to /. Query string: type = claude_week (default) | billing | day | shamsi_week | shamsi_month | custom; offset =
 periods back (0 = current); from / to = Jalali dates for custom; view = full | system. /font/vazirmatn.woff2 is the page font.
 
 Built periods are kept in memory (CACHE). A past period stays until prices.json or report-settings.json changes; a current
@@ -36,7 +36,7 @@ import usage_engine as eng  # noqa: E402
 
 LOCK = threading.RLock()  # the cache and the ledger refresh; builds run outside it (2026-10-07), so a page never waits for another one's build
 LEDGER = [eng.LEDGER]
-TYPES = [("claude_week", "پنجرهٔ هفتگی اشتراک"), ("billing", "پنجرهٔ ماهیانهٔ اشتراک"), ("shamsi_week", "هفتهٔ شمسی"),
+TYPES = [("claude_week", "پنجرهٔ هفتگی اشتراک"), ("billing", "پنجرهٔ ماهیانهٔ اشتراک"), ("day", "روز"), ("shamsi_week", "هفتهٔ شمسی"),
          ("shamsi_month", "ماه شمسی"), ("custom", "بازهٔ زمانی دلخواه")]
 
 CACHE = {}           # key -> {"data", "end", "current", "anchor", "built", "used", "dirty"}
@@ -568,7 +568,7 @@ def render(params, download=False):
 
 # ---------------------------------------------------------------- background refresh and prewarm
 def prewarm_keys(now):
-    keys = [(t, off, None, None, None) for t in ("claude_week", "billing", "shamsi_week", "shamsi_month") for off in (0, 1)]
+    keys = [(t, off, None, None, None) for t in ("claude_week", "billing", "day", "shamsi_week", "shamsi_month") for off in (0, 1)]
     keys.append(resolved({"type": "custom"}, now))
     return keys
 
