@@ -1775,6 +1775,10 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                  "burn_exact": burn, "hit100_exact": hit100, "at_reset_exact": at_reset},
     }
     data["chart_line"] = meter_line(start, min(end, now), [d["to"] for d in days], cal["resets"], cost_range, usd_per_pct)
+    # the same meter on a fine grid, for the forecast chart's line and its shading against elapsed time (2026-10-10)
+    _, fstep, fn = cum_grid(start, end, now)
+    data["chart_fine"] = meter_line(start, min(end, now), [d["to"] for d in days], cal["resets"], cost_range, usd_per_pct,
+                                    [start + timedelta(hours=fstep * (k + 1)) for k in range(fn)])
     done = [r for r in cal["resets"] if start < r["resumed_at"] <= min(end, now)]
     if done:
         # Q2 of private/report-additions-design.md: how much of the window came before the (last) mid-window reset
@@ -1950,12 +1954,14 @@ def hidden_block(rows, show, names, wfun):
     return out
 
 
-def meter_line(start, upto, day_ends, resets, cost_range, upp):
-    """The weekly meter as this system's records see it: % at each day boundary, back to 0 where the meter was reset."""
+def meter_line(start, upto, day_ends, resets, cost_range, upp, extra=()):
+    """The weekly meter as this system's records see it: % at each day boundary (and at each moment of `extra`), back to 0
+    where the meter was reset."""
     if not upp:
         return None
     rs = [r["resumed_at"] for r in resets if start < r["resumed_at"] <= upto]
-    pts = sorted({min(datetime.strptime(t, "%Y-%m-%d %H:%M"), upto) for t in day_ends} | set(rs) | {upto})
+    pts = sorted({min(datetime.strptime(t, "%Y-%m-%d %H:%M"), upto) for t in day_ends} | set(rs) | {upto}
+                 | {t for t in extra if start < t < upto})
     out = [[start.strftime(FMT), 0.0]]
     for t in pts:
         base = max([start] + [r for r in rs if r <= t])

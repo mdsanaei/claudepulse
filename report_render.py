@@ -933,7 +933,8 @@ def _render_html(D, font_url):
     scn = scenario_html(D)
     if scn:  # placed right under the header; tabify keeps the banner above the tabs and moves the gap section to the summary
         page = page.replace("</header>", "</header>" + scn, 1)
-    pace = _pace_html(D)
+    # a Claude window page has elapsed time inside its forecast chart instead (2026-10-10)
+    pace = _pace_html(D) if D.get("kind") in ("monthly", "period") else ""
     if pace:  # tabify moves it to the summary tab
         page = page.replace("</header>", "</header>" + pace, 1)
     out = tabify(page, D).replace("</head>", (SCN_CSS if scn else "") + font_css(font_url) + "</head>", 1)
@@ -1110,6 +1111,11 @@ def _report_page(D):
                       for r in g["heat"]],
              "heatMax": max([v for r in g["heat"] for v in r["v"] if v] or [0]),
              "resetAt": ms(g["RS_AT"]) if g["RS_AT"] else None, "resetLabel": f"{jdm(g['RS_AT'])}، {hm(g['RS_AT'])}" if g["RS_AT"] else ""}
+    # elapsed time against the meter (2026-10-10: the owner had the separate chart «مصرف در برابر گذشت زمان» merged into this one)
+    fine = [[T(tm), v] for tm, v in (D.get("chart_fine") or [])] if rate else []
+    if fine:
+        chart["fine"] = [[ms(t), v] for t, v in fine]
+    pace_note = meter_pace_html(fine, ws, we, gen, g["RS_AT"], now_pct, past)
 
     # ---- tiles
     def tile(label, value, sub, cls=""):
@@ -1248,7 +1254,7 @@ def _report_page(D):
         page = re.sub(rf"@@IF_{sid}@@(.*?)@@/IF@@", (lambda m: m.group(1)) if k else (lambda m: ""), page, flags=re.S)
     cj = json.dumps(chart, ensure_ascii=False).replace("</", "<\\/")
     rep = {"@@DATA@@": cj, "@@HEADSUB@@": head_sub, "@@ST@@": g["vclass"], "@@VICON@@": ICON, "@@VLABEL@@": g["vlabel"],
-           "@@VT@@": esc(g["VT"]), "@@VB@@": esc(g["VB"]), "@@TILES@@": tiles, "@@CALIB@@": esc(g["calib"]),
+           "@@VT@@": esc(g["VT"]), "@@VB@@": esc(g["VB"]), "@@TILES@@": tiles, "@@CALIB@@": esc(g["calib"]), "@@PACENOTE@@": pace_note,
            "@@PHEAD@@": phead, "@@PROJECTS@@": prows, "@@PTOT@@": ptot, "@@PREV@@": esc(g["prevline"]), "@@PBARS@@": esc(pbars), "@@MODELS@@": mrows,
            "@@MODELNOTE@@": mnote, "@@DAYROWS@@": drows, "@@HOURROWS@@": hrows, "@@SESS@@": srows, "@@SESSNOTE@@": esc(g["sess_label"]),
            "@@METHOD@@": method, "@@FILES@@": files, "@@TECH@@": techh, "@@PEAKTXT@@": esc(g["peak_txt"]),
@@ -1276,6 +1282,43 @@ def _report_page(D):
 
 
 # ---------------------------------------------------------------- HTML pieces shared by the weekly and the monthly page
+def meter_pace_html(fine, ws, we, gen, rs_at, now_pct, past):
+    """The sentence under the forecast chart on elapsed time (2026-10-10): the meter now against the share of the window gone
+    by (after a free reset, of the stretch from the reset to the end, since the meter then starts again from 0), and the widest
+    lead and lag so far. `fine`: [[moment, meter %]] on a fine grid."""
+    if not fine:
+        return ""
+    base = rs_at if rs_at and ws < rs_at < we else ws
+    span = (we - base).total_seconds()
+
+    def tp(t):
+        return max(0.0, min(100.0, (t - base).total_seconds() / span * 100))
+    pts = [(t, v, v - tp(t)) for t, v in fine if t > base]
+    if not pts:
+        return ""
+    upto = min(gen, we)
+    u = now_pct if now_pct is not None else pts[-1][1]
+    tn = tp(upto)
+    gap = u - tn
+
+    def gap_txt(x):
+        return (f"{fa(abs(x), 1)} واحد جلوتر از زمان" if x >= 0.05 else f"{fa(abs(x), 1)} واحد عقب‌تر از زمان" if x <= -0.05 else "هم‌پای زمان")
+    cls = "ahead" if gap >= 0.05 else "behind" if gap <= -0.05 else ""
+    of = "از زمان پنجره" if base == ws else "از زمان پس از بازنشانی تا پایان پنجره"
+    head = ((f"در پایان پنجره مصرف {P(u, 1)} از سقف بود" if past else f"مصرف اکنون {P(u, 1)} از سقف است و {P(tn, 1)} {of} گذشته است")
+            + f'؛ مصرف <span class="pace-gap {cls}">{gap_txt(gap)}</span> {"بود" if past else "است"}.')
+    hi = max(range(len(pts)), key=lambda i: pts[i][2])
+    lo = min(range(len(pts)), key=lambda i: pts[i][2])
+    more = []
+    if pts[hi][2] >= 0.5 and hi < len(pts) - 1:  # the last point is the gap already given
+        more.append(f"بیشترین جلو افتادن {fa(pts[hi][2], 1)} واحد بود، {jfull(pts[hi][0])} ساعت {hm(pts[hi][0])}.")
+    if pts[lo][2] <= -0.5 and lo < len(pts) - 1:
+        more.append(f"بیشترین عقب ماندن {fa(-pts[lo][2], 1)} واحد بود، {jfull(pts[lo][0])} ساعت {hm(pts[lo][0])}.")
+    expl = ("خط آبی نازک گذشت زمان است: مصرفی که با آهنگ یکنواخت درست در لحظهٔ بازنشانی به سقف برسد. "
+            "جایی که خط مصرف بالای آن است (سایهٔ سرخ) مصرف از زمان جلو زده و جایی که پایین آن است (سایهٔ سبز) عقب مانده است. «واحد» یعنی واحد درصد.")
+    return f'<p class="lede pace-note">{head} {esc(" ".join(more))} {esc(expl)}</p>'
+
+
 def oldbox_html(OLD, rate):
     if not OLD:
         return ""
@@ -3567,6 +3610,10 @@ svg .line.pre{stroke:var(--muted);stroke-dasharray:5 4}
 svg .ghost{stroke-opacity:.3}.legend i.ghost{opacity:.35}
 svg .preband{fill:var(--muted);opacity:.08}
 svg .rsl{stroke:var(--ink2);stroke-width:1.5;stroke-dasharray:3 3}
+svg .ttl{stroke:var(--h3);stroke-width:1.5;fill:none}svg .ttl.f{stroke-opacity:.4}svg .ttl.pre{stroke-opacity:.35}
+svg .gpa{fill:var(--crit);fill-opacity:.16;stroke:none}svg .gpb{fill:var(--s3);fill-opacity:.16;stroke:none}
+.legend i.ttl{border-top:1.5px solid var(--h3)}.legend b.gpa,.legend b.gpb{display:inline-block;width:14px;height:12px;margin-inline-end:6px;border-radius:2px;background:var(--crit);opacity:.3}.legend b.gpb{background:var(--s3)}
+.pace-gap{font-weight:700}.pace-gap.ahead{color:var(--crit)}.pace-gap.behind{color:var(--s3)}
 svg .mkp{fill:var(--muted);stroke:var(--surface);stroke-width:2}
 svg .dpre{opacity:.38}
 .legend i.pre{border-top-color:var(--muted)}
@@ -3715,7 +3762,8 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 <h2>وضعیت و پیش‌بینی</h2>
 <div class="tiles">@@TILES@@</div>
 <div class="chartbox" id="c-fc" role="img" aria-label="نمودار مصرف انباشتهٔ هفته و پیش‌بینی تا بازنشانی"></div>
-<div class="legend" id="lg-fc"><span><i></i>مصرف انباشته (ثبت‌های همین رایانه)</span><span id="lg-dash"><i class="dash crit"></i>پیش‌بینی با آهنگ ۲۴ ساعت گذشته</span><span><i class="crit"></i>سقف ۱۰۰٪</span><span id="lg-band"><b class="band"></b>پس از رسیدن به سقف تا بازنشانی</span><span id="lg-pre"><i class="dash pre"></i>پیش از بازنشانی رایگان؛ دیگر حساب نمی‌شود</span><span id="lg-real"><i class="ghost"></i>مصرف و پیش‌بینی واقعی (کم‌رنگ)</span></div>
+<div class="legend" id="lg-fc"><span><i></i>مصرف انباشته (ثبت‌های همین رایانه)</span><span id="lg-dash"><i class="dash crit"></i>پیش‌بینی با آهنگ ۲۴ ساعت گذشته</span><span><i class="crit"></i>سقف ۱۰۰٪</span><span id="lg-band"><b class="band"></b>پس از رسیدن به سقف تا بازنشانی</span><span id="lg-pre"><i class="dash pre"></i>پیش از بازنشانی رایگان؛ دیگر حساب نمی‌شود</span><span id="lg-real"><i class="ghost"></i>مصرف و پیش‌بینی واقعی (کم‌رنگ)</span><span id="lg-tl"><i class="ttl"></i>گذشت زمان (مصرف یکنواخت تا سقف)</span><span id="lg-pa"><b class="gpa"></b>مصرف جلوتر از زمان</span><span id="lg-pb"><b class="gpb"></b>مصرف عقب‌تر از زمان</span></div>
+@@PACENOTE@@
 <p class="note">@@CALIB@@</p>
 @@RESETNOTE@@
 </section>
@@ -3824,6 +3872,7 @@ function drawForecast(){
  if(D.state==="none"||!HAS){document.getElementById("c-fc").style.display="none";document.getElementById("lg-fc").style.display="none";return}
  document.getElementById("lg-band").style.display=(D.hit&&fcOn)?"":"none";document.getElementById("lg-dash").style.display=fcOn?"":"none";
  document.getElementById("lg-pre").style.display=D.resetAt?"":"none";document.getElementById("lg-real").style.display=D.lineReal?"":"none";
+ ["lg-tl","lg-pa","lg-pb"].forEach(function(i){document.getElementById(i).style.display=D.fine?"":"none"});
  var w=document.getElementById("c-fc").clientWidth||320,narrow=w<520,h=narrow?250:290;
  mount("c-fc",h,function(svg,w,h){
   if(D.state==="none"){return}
@@ -3840,7 +3889,18 @@ function drawForecast(){
   if(D.hit){svg.appendChild(el("rect",{x:X(D.hit),y:mt,width:X(D.end)-X(D.hit),height:h-mt-mb,class:"band"}))}
   svg.appendChild(el("line",{x1:ml,x2:w-mr,y1:Y(100),y2:Y(100),class:"lim"}));
   svg.appendChild(el("text",{x:ml+6,y:Y(100)-6,class:"t-ink"},"سقف ۱۰۰٪"));
-  var RA=D.resetAt,pre=[],post=[];D.line.forEach(function(p){(RA&&p[0]<RA?pre:post).push(p)});
+  var RA=D.resetAt,pre=[],post=[];(D.fine||D.line).forEach(function(p){(RA&&p[0]<RA?pre:post).push(p)});
+  var B=RA||D.start,TL=function(t){return Math.max(0,Math.min(100,(t-B)/(D.end-B)*100))},upto=Math.min(D.now,D.end);
+  (function(){var pts=post.filter(function(p){return p[0]>=B}),poly=[],side=null,i;
+   function close(){if(poly.length<2||!side)return;var d="M"+poly.map(function(q){return X(q[0]).toFixed(1)+" "+Y(q[1]).toFixed(1)}).join("L")+"L"+
+     poly.slice().reverse().map(function(q){return X(q[0]).toFixed(1)+" "+Y(q[2]).toFixed(1)}).join("L")+"Z";svg.appendChild(el("path",{d:d,class:side}))}
+   for(i=0;i<pts.length;i++){var t=pts[i][0],u=pts[i][1],w=TL(t),s=u>w+1e-9?"gpa":(u<w-1e-9?"gpb":side);
+    if(poly.length&&side&&s!==side){var q=poly[poly.length-1],d0=q[1]-q[2],d1=u-w,f=d0!==d1?d0/(d0-d1):0,ct=q[0]+(t-q[0])*f,cu=q[1]+(u-q[1])*f;
+     poly.push([ct,cu,cu]);close();poly=[[ct,cu,cu]]}
+    poly.push([t,u,w]);side=s}close()})();
+  if(RA)svg.appendChild(el("line",{x1:X(D.start),y1:Y(0),x2:X(RA),y2:Y((RA-D.start)/(D.end-D.start)*100),class:"ttl pre"}));
+  svg.appendChild(el("line",{x1:X(B),y1:Y(0),x2:X(upto),y2:Y(TL(upto)),class:"ttl"}));
+  if(upto<D.end)svg.appendChild(el("line",{x1:X(upto),y1:Y(TL(upto)),x2:X(D.end),y2:Y(100),class:"ttl f"}));
   function pth(a){var d="";a.forEach(function(p,i){d+=(i?"L":"M")+X(p[0]).toFixed(1)+" "+Y(p[1]).toFixed(1)});return d}
   if(RA){var rx=X(RA);svg.appendChild(el("rect",{x:X(D.start),y:mt,width:Math.max(rx-X(D.start),0),height:h-mt-mb,class:"preband"}));
    if(pre.length>1)svg.appendChild(el("path",{d:pth(pre),class:"line pre"}));
@@ -3850,7 +3910,7 @@ function drawForecast(){
    if(fcOn&&D.nowReal!=null&&D.atResetReal!=null){var lr=D.lineReal[D.lineReal.length-1];
     svg.appendChild(el("path",{d:"M"+X(lr[0]).toFixed(1)+" "+Y(lr[1]).toFixed(1)+"L"+X(D.now).toFixed(1)+" "+Y(D.nowReal).toFixed(1)+"L"+X(D.end).toFixed(1)+" "+Y(D.atResetReal).toFixed(1),class:"fc ghost"}))}}
   if(post.length>1)svg.appendChild(el("path",{d:pth(post),class:"line"}));
-  var last=D.line[D.line.length-1];
+  var last=(D.fine||D.line)[(D.fine||D.line).length-1];
   if(fcOn)svg.appendChild(el("path",{d:"M"+X(last[0]).toFixed(1)+" "+Y(last[1]).toFixed(1)+"L"+X(D.now).toFixed(1)+" "+Y(D.nowEst).toFixed(1)+"L"+X(D.end).toFixed(1)+" "+Y(D.atReset).toFixed(1),class:D.hit?"fc over":"fc"}));
   D.line.forEach(function(p,i){if(i===0||(RA&&p[0]===RA))return;var isPre=RA&&p[0]<RA;var c=el("circle",{cx:X(p[0]),cy:Y(p[1]),r:3.5,class:isPre?"mkp":"mk"});svg.appendChild(c);
     var hit=el("circle",{cx:X(p[0]),cy:Y(p[1]),r:14,class:"hit"});svg.appendChild(hit);bind(hit,(isPre?"پیش از بازنشانی، دیگر حساب نمی‌شود: ":"مصرف انباشته: ")+fa(p[1],1)+"٪")});
