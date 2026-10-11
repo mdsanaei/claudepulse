@@ -160,7 +160,11 @@ body.loading nav.pick{opacity:.7;pointer-events:none}
   if(a.id==="dl"||a.classList.contains("off")||a.hasAttribute("download")||e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
   var h=a.getAttribute("href")||"";if(!h||h.charAt(0)==="#")return;start();
   if(a.href.split("#")[0]===location.href.split("#")[0]){e.preventDefault();location.reload()}})});
- window.addEventListener("pageshow",function(e){if(e.persisted)stop()});
+ // the browser gives the picker back the values it had when the reader left the page, so after «بازگشت» the select could say
+ // «پنجرهٔ ماهیانهٔ اشتراک» over a weekly page (2026-10-11): put every field back to what the page was served with
+ window.addEventListener("pageshow",function(e){if(e.persisted)stop();
+  document.querySelectorAll("nav.pick select").forEach(function(x){for(var i=0;i<x.options.length;i++)x.options[i].selected=x.options[i].defaultSelected});
+  document.querySelectorAll("nav.pick input").forEach(function(x){if(x.type==="checkbox"||x.type==="radio")x.checked=x.defaultChecked;else x.value=x.defaultValue})});
 })();
 </script>"""
 
@@ -489,7 +493,7 @@ def nav_html(params, key, now, fname, error=None):
     # the second; the central server adds its system select after the form, its fund select at <!--r1-->, its left-out
     # projects switch at <!--r2-->, and a third row of its other pages and «خروج» at <!--r3--> (2026-10-08)
     return (f'{NAV_CSS}<nav class="pick" aria-label="انتخاب بازه"><div class="pr">'
-            f'<form method="get" action="{path}"><span class="lab">بازهٔ گزارش</span><select name="type" onchange="this.form.submit()" aria-label="نوع بازه">{opts}</select>{dates}{hidden}</form>'
+            f'<form method="get" action="{path}" autocomplete="off"><span class="lab">بازهٔ گزارش</span><select name="type" onchange="this.form.submit()" aria-label="نوع بازه">{opts}</select>{dates}{hidden}</form>'
             f'<a href="{html.escape(prev_l)}">→ قبلی</a><a class="{"" if nxt_ok else "off"}" href="{html.escape(next_l)}">بعدی ←</a>'
             f'<a href="{html.escape(now_l)}">اکنون</a>{account_pick(key, view)}{project_pick(key, view)}<span class="sp"></span><!--r1--></div>'
             f'<div class="pr pr2"><span class="lab">نمایش</span>'
