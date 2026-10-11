@@ -130,7 +130,9 @@ DL_JS = """<script>
 # fifteen), the page says so: a moving bar along the top, a pill with the seconds counting, the report dimmed and the picker
 # disabled. It starts on a change of the type, a submit of the dates and a click on any picker link except «ذخیرهٔ HTML»
 # (which downloads, the page stays) and clicks that open a new tab; it is cleared when the browser shows the page again
-# from its back-forward cache.
+# from its back-forward cache. A link to the page already shown («اکنون» on the current period) differs only by its
+# #tab-… fragment, which the browser treats as a jump within the page and never loads, so the pill spun for ever
+# (2026-10-11): such a click reloads the page instead.
 LOAD_JS = """<style>
 .ldbar{position:fixed;top:0;left:0;right:0;height:4px;z-index:50;overflow:hidden;display:none;background:rgba(29,79,145,.18)}
 .ldbar i{position:absolute;top:0;bottom:0;width:35%;background:#2a78d6;animation:ldmove 1.1s ease-in-out infinite}
@@ -156,7 +158,8 @@ body.loading nav.pick{opacity:.7;pointer-events:none}
  document.querySelectorAll("nav.pick form").forEach(function(f){f.addEventListener("submit",start)});
  document.querySelectorAll("nav.pick a,a.scn-go").forEach(function(a){a.addEventListener("click",function(e){
   if(a.id==="dl"||a.classList.contains("off")||a.hasAttribute("download")||e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
-  var h=a.getAttribute("href")||"";if(!h||h.charAt(0)==="#")return;start()})});
+  var h=a.getAttribute("href")||"";if(!h||h.charAt(0)==="#")return;start();
+  if(a.href.split("#")[0]===location.href.split("#")[0]){e.preventDefault();location.reload()}})});
  window.addEventListener("pageshow",function(e){if(e.persisted)stop()});
 })();
 </script>"""
