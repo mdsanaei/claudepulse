@@ -32,6 +32,8 @@ SETTINGS_FILE = os.path.join(ROOT, "report-settings.json")
 RUNLOG = os.path.join(ROOT, "data", "run-log.txt")
 # names given to accounts (account_names); the central server keeps its own beside its ledger. Never in git.
 ACCOUNT_NAMES_FILE = os.path.join(ROOT, "data", "account-names.json")
+# monthly prices given by hand to accounts whose plan has no price (account_price, 2026-10-11); the central server keeps its own
+ACCOUNT_PRICES_FILE = os.path.join(ROOT, "data", "account-prices.json")
 
 DEFAULT_SETTINGS = {
     "alerts_enabled": True,
@@ -156,6 +158,9 @@ def load_json(path, default):
 def load_settings():
     s = dict(DEFAULT_SETTINGS)
     s.update(load_json(SETTINGS_FILE, {}) or {})
+    given = load_json(ACCOUNT_PRICES_FILE, {}) or {}
+    if given:
+        s["account_prices"] = {**(s.get("account_prices") or {}), **given}
     return s
 
 
@@ -281,6 +286,28 @@ def what_if(pricer, model, t, v, speed, c, scen):
     shown = nx if (scen and nx) else model
     return {"model": norm_model(shown), "m0": norm_model(model), "mn": nx, "cost": cs if scen else c, "cost0": c, "cs": cs,
             "tc": pricer.type_costs(shown, tuple(v), speed)}
+
+
+def to_real(rs, f):
+    """Real dollars (2026-10-11, the owner's choice: «چرا محاسبات هزینه هر اکانت را مبتنی بر هزینه واقعی‌اش به من نمی‌دهی؟»).
+    Once a page knows each record's % of the span's capacity and what 1 % of it costs on the subscription, `f(r)` is that
+    record's real dollars per API-equivalent dollar; `cost`, `cost0`, `cs` and `tc` are multiplied by it, so every sum the page
+    makes afterwards is real dollars, and the API figures stay as `*_api` for whatever calibrates. `rf` keeps the factor, for
+    figures that reprice a record's tokens on another model."""
+    for r in rs:
+        k = f(r)
+        if k is None or "rf" in r:
+            continue
+        r["rf"] = k
+        for x in ("cost", "cost0", "cs"):
+            r[x + "_api"] = r[x]
+            r[x] *= k
+        r["tc"] = [v * k for v in r["tc"]]
+
+
+def api(r, k="cost"):
+    """A record's API-equivalent dollars, whether or not to_real has turned it into real ones."""
+    return r.get(k + "_api", r[k])
 
 
 # ---------------------------------------------------------------- ledger
@@ -806,11 +833,24 @@ def plan_info(h, settings):
     return None
 
 
-def plan_segments(hist, a, b, settings):
+def account_price(settings, af):
+    """The monthly price given by hand for the account a page is about (`settings["account_prices"]`, id → dollars; the
+    central server's `--price-account` writes ACCOUNT_PRICES_FILE, which load_settings merges in), or None (2026-10-11)."""
+    acct = (af.sel or af.default) if af is not None else None
+    v = (settings.get("account_prices") or {}).get(acct) if acct else None
+    return float(v) if isinstance(v, (int, float)) and v > 0 else None
+
+
+def plan_segments(hist, a, b, settings, price=None):
     """Plans active over [a, b): [{from, to, name, monthly_usd, tier, account}], and whether the plan before the first
-    observation was assumed (plan_history starts on 2026-10-05; earlier periods are taken to be on the first plan seen)."""
+    observation was assumed (plan_history starts on 2026-10-05; earlier periods are taken to be on the first plan seen).
+    `price` (account_price) is a monthly price given by hand: it wins over the plans' prices, and gives an account with no
+    plan rows (one made by moving a span, or an unknown plan) a price of its own."""
     if not hist:
-        return [], True
+        if price is None:
+            return [], True
+        return [{"from": a.strftime(FMT), "to": b.strftime(FMT), "name": "قیمت داده‌شده", "monthly_usd": price, "tier": None,
+                 "account": None, "_days": (b - a).total_seconds() / 86400}], False
     before = [h for h in hist if h["at"] <= a]
     active = before[-1] if before else hist[0]
     assumed = not before
@@ -825,7 +865,7 @@ def plan_segments(hist, a, b, settings):
     for s, e, h in segs:
         p = plan_info(h, settings) or {}
         out.append({"from": s.strftime(FMT), "to": e.strftime(FMT), "name": p.get("name") or (h["tier"] or "?"),
-                    "monthly_usd": p.get("monthly_usd"), "tier": h["tier"], "account": h["account"],
+                    "monthly_usd": price if price is not None else p.get("monthly_usd"), "tier": h["tier"], "account": h["account"],
                     "_days": (e - s).total_seconds() / 86400})
     return out, assumed
 
@@ -969,6 +1009,23 @@ def save_account_name(conn, prefix, name):
         own.pop(hit[0], None)
     os.makedirs(os.path.dirname(ACCOUNT_NAMES_FILE) or ".", exist_ok=True)
     with open(ACCOUNT_NAMES_FILE, "w", encoding="utf-8") as f:
+        json.dump(own, f, ensure_ascii=False, indent=1)
+    return hit[0]
+
+
+def save_account_price(conn, prefix, usd_):
+    """Give an account a monthly price in dollars (an id or its first characters); 0 removes it. Returns its id."""
+    ids = account_ids(conn)
+    hit = [a for a in ids if a.startswith(prefix.strip().lower())]
+    if len(hit) != 1:
+        raise ValueError(f"{len(hit)} accounts start with {prefix!r}; ids: {', '.join(ids)}")
+    own = load_json(ACCOUNT_PRICES_FILE, {}) or {}
+    if usd_ > 0:
+        own[hit[0]] = round(float(usd_), 2)
+    else:
+        own.pop(hit[0], None)
+    os.makedirs(os.path.dirname(ACCOUNT_PRICES_FILE) or ".", exist_ok=True)
+    with open(ACCOUNT_PRICES_FILE, "w", encoding="utf-8") as f:
         json.dump(own, f, ensure_ascii=False, indent=1)
     return hit[0]
 
@@ -1386,7 +1443,8 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, na
     tss = [r["ts"] for r in allr]
     cum = [0.0]
     for r in allr:
-        cum.append(cum[-1] + r["cost0"])
+        cum.append(cum[-1] + api(r, "cost0"))
+    hist, price = load_plan_history(conn, af), account_price(settings, af)
 
     def cost_range(x, y):
         return cum[bisect.bisect_left(tss, y)] - cum[bisect.bisect_left(tss, x)]
@@ -1404,11 +1462,16 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, na
         lost = collections.defaultdict(float)  # what the old models cost beyond the newer ones (chart «مدل قدیمی در هفته‌های اخیر»)
         for r in vis:
             n = names.get(r["proj"], short(r["proj"]))
-            bp[n] += r["cost"]
-            if r["cost0"] > r["cs"]:
-                lost[n] += r["cost0"] - r["cs"]
+            bp[n] += api(r)
+            if api(r, "cost0") > api(r, "cs"):
+                lost[n] += api(r, "cost0") - api(r, "cs")
         tot = sum(bp.values())
         lt = sum(lost.values())
+        # real dollars per API-equivalent dollar in this window (2026-10-11): 1 % of its capacity costs its share of the
+        # subscription ÷ 100, or ÷ what was used when more than the capacity was; the builder applies it (trend_real)
+        wcost = subscription_cost(plan_segments(hist, wa, wb, settings, price)[0])
+        used = sum(api(r) for r in allr[lo:hi]) / u if u else None
+        per_w = wcost / max(100.0, used) if (wcost is not None and used is not None) else None
         out.append({"start": wa.strftime(FMT), "end": wb.strftime(FMT), "partial": wb > now,
                     "usd_per_pct": round(cal["usd_per_pct"], 2) if u else None, "usd_per_capacity_pct": round(u, 4) if u else None,
                     "calibration": None if not u else {"official": "measured"}.get(cal["source"], cal["source"]),
@@ -1419,13 +1482,31 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, na
                                    for k, v in sorted(bp.items(), key=lambda kv: -kv[1])},
                     "lost_usd": round(lt, 2), "lost_pct_points": round(lt / u, 3) if u else None,
                     "lost_by_project": {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None}
-                                        for k, v in sorted(lost.items(), key=lambda kv: -kv[1])}})
+                                        for k, v in sorted(lost.items(), key=lambda kv: -kv[1])},
+                    "real_per_pct": round(per_w, 6) if per_w is not None else None,
+                    "real_per_api": per_w / u if per_w is not None else None})
         if group:
             bg = collections.defaultdict(float)
             for r in vis:
-                bg[group(r)] += r["cost"]
+                bg[group(r)] += api(r)
             out[-1]["by_group"] = {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None} for k, v in bg.items()}
     return out
+
+
+def trend_real(weeks):
+    """The windows of trend_weeks in real dollars, for a page whose money is real: each window's dollars at its own factor
+    (a window with no factor, for want of a rate or a price, keeps API-equivalent dollars, `real` False)."""
+    for w in weeks:
+        f = w.get("real_per_api")
+        w["real"] = f is not None
+        if f is None:
+            continue
+        w["cost_usd"] = round(w["cost_usd"] * f, 2)
+        w["lost_usd"] = round(w["lost_usd"] * f, 2)
+        for key in ("by_project", "lost_by_project", "by_group"):
+            for x in (w.get(key) or {}).values():
+                x["cost_usd"] = round(x["cost_usd"] * f, 2)
+    return weeks
 
 
 def scenario_rows(rows, names, wfun):
@@ -1481,7 +1562,7 @@ def scenario_limit(rows, events, start, end, now, upp, cost_range0, burn_new, ho
     for r in rows:
         if not start <= r["ts"] < upto:
             continue
-        acc += r["cs"]
+        acc += api(r, "cs")
         if m0 + acc / upp >= 100:
             out.update(new_at=r["ts"].strftime(FMT), new_kind="hit")
             return out
@@ -1595,6 +1676,25 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     new["burn"], new["at_reset"], new["hit100"] = outlook(new["now"], "cs")
     shown = new if scen else real
     now_pct, burn, at_reset, hit100, consumed = shown["now"], shown["burn"], shown["at_reset"], shown["hit100"], shown["consumed"]
+    api_total = sum(r["cost"] for r in cur)
+    # the subscription's share (Q1 of the plan) and, from it, real dollars for everything the page sums (2026-10-11): within one
+    # window every record has the same rate, so a real dollar is `per_pct_usd / ucap` API-equivalent ones; the previous window
+    # turns at its own rate (trend_weeks). The meter, burn and forecast above were worked out in API-equivalent dollars.
+    segs, assumed = plan_segments(load_plan_history(conn, af), start, end, settings, account_price(settings, af))
+    sub_cost = subscription_cost(segs)
+    subscription = subscription_block(segs, assumed, sub_cost, consumed / kcap if consumed is not None else None, 100.0, api_total,
+                                      api_total / ucap if ucap else 0)
+    tw = trend_weeks(conn, real_now, live, settings, pricer, recs, snaps, end, showr, names, af=af, group=settings.get("group_of"))
+    per_cap = subscription.get("per_pct_usd")
+    real_money = bool(per_cap and ucap)
+    pw = next((w for w in tw if w["start"] == prev_start.strftime(FMT)), None)
+    if real_money:
+        fac, fprev = per_cap / ucap, (pw or {}).get("real_per_api")
+        to_real([r for r in recs if start <= r["ts"] < end], lambda r: fac)
+        to_real([r for r in recs if prev_start <= r["ts"] < start], lambda r: fprev or fac)
+        ucap = per_cap  # 1 % of the capacity, now in real dollars
+        trend_real(tw)
+    upp_s = ucap / kcap if ucap else None  # 1 % of the weekly limit in the page's dollars
     total_cost = sum(r["cost"] for r in cur)
 
     latest = in_win[-1] if in_win else None
@@ -1700,7 +1800,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         pm = pricer.models.get(r["model"])
         if pm is None:
             continue
-        f = pricer.fast if r["speed"] == "fast" else 1.0
+        f = (pricer.fast if r["speed"] == "fast" else 1.0) * r.get("rf", 1.0)
         i_, o_, w5_, w1_, rd_ = r["v"]
         comp["input"] += i_ * pm["input"] * f / 1e6
         comp["output"] += o_ * pm["output"] * f / 1e6
@@ -1709,7 +1809,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         comp["cache_read"] += rd_ * pm["cache_read"] * f / 1e6
     local_tz = real_now.astimezone()
     elapsed_h = max((now - start).total_seconds() / 3600, 0.0)
-    burn_avg = (sum(r["cost"] for r in cur_all) / usd_per_pct) / (elapsed_h / 24) if (usd_per_pct and elapsed_h > 0) else None
+    burn_avg = (sum(api(r) for r in cur_all) / usd_per_pct) / (elapsed_h / 24) if (usd_per_pct and elapsed_h > 0) else None
     prev_has = conn.execute("SELECT 1 FROM responses WHERE ts<? LIMIT 1", (to_utc_str(prev_start),)).fetchone() is not None
 
     # ---- additions of 2026-10 (phase 1 of private/central-usage-and-budgets-plan.md)
@@ -1719,10 +1819,6 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         m["projects_cost_usd"] = dict(sorted(m["projects_cost_usd"].items(), key=lambda kv: -kv[1]))
     tokens_breakdown = token_breakdown(cur, names, ucap)
     old_models = old_model_rows(cur, names, pricer, settings, ucap, total_cost)
-    segs, assumed = plan_segments(load_plan_history(conn, af), start, end, settings)
-    sub_cost = subscription_cost(segs)
-    subscription = subscription_block(segs, assumed, sub_cost, consumed / kcap if consumed is not None else None, 100.0, total_cost,
-                                      sum(pr.get("est_pct_points") or 0 for pr in projects))
     if subscription.get("per_pct_usd") is not None:
         for pr in projects:
             pr["real_cost_usd"] = round((pr["est_pct_points"] or 0) * subscription["per_pct_usd"], 2) if pr.get("est_pct_points") is not None else None
@@ -1743,7 +1839,8 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                      "burn_pct_per_day_last_24h": round(burn, 1) if burn is not None else None,
                      "at_reset_pct": round(at_reset, 1) if at_reset is not None else None, "hits_100_at": hit100},
         "totals": {"tokens": tok(cur), "cost_usd": round(total_cost, 2), "responses": len(cur), "sessions": len(sess),
-                   "projects": len(projects)},
+                   "projects": len(projects), "api_usd": round(api_total, 2)},
+        "money": money_block(real_money, segs, subscription, ucap, upp_s),
         "previous_week": {"start": prev_start.strftime(FMT), "cost_usd": round(prev_cost, 2), "tokens": tok(prev),
                           "projects": {names.get(p, short(p)): round(v, 2) for p, v in sorted(prev_by.items(), key=lambda kv: -kv[1])}},
         "projects": projects, "idle_projects": idle, "models": models, "days": days, "hours_cost_usd": [round(h, 2) for h in hours],
@@ -1794,7 +1891,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                                "projects_before_usd": {k: round(v, 2) for k, v in sorted(bp.items(), key=lambda kv: -kv[1])}}
     import efficiency
     data["efficiency"], data["_agent_runs"] = efficiency.analyze(
-        conn, cur, names, titles, pricer, settings, start, min(end, now) if weeks_ago == 0 else end, lambda r: weight(r, ucap),
+        conn, cur, names, titles, pricer, dict(settings, _money="real" if real_money else "api"), start, min(end, now) if weeks_ago == 0 else end, lambda r: weight(r, ucap),
         old_models=old_models, span_label=f"{start:%Y-%m-%d %H:%M} to {min(end, now):%Y-%m-%d %H:%M}")
     data["calibration"]["resets"] = resets_public(cal["resets"])
     data["calibration"]["observations"] = cal["observations"]
@@ -1808,7 +1905,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     per_real = (subscription_block(segs, assumed, sub_cost, real["consumed"] / kcap if real["consumed"] is not None else None, 100.0, 0, 0)
                 if scen else subscription).get("per_pct_usd")
     per_real = per_real / kcap if per_real is not None else None  # per weekly-limit point, the unit of the gap below
-    sc = scenario_rows(cur, names, (lambda r: 1 / usd_per_pct) if usd_per_pct else None)
+    sc = scenario_rows(cur, names, (lambda r: 1 / upp_s) if upp_s else None)
     gap = saved(start) if usd_per_pct else None
     el_days = elapsed_h / 24
     avg_real = (cost_range0(start, upto_) / usd_per_pct) / el_days if (usd_per_pct and el_days > 0) else None
@@ -1825,11 +1922,10 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         data["chart_line_real"] = meter_line(start, min(end, now), [d["to"] for d in days], cal["resets"], cost_range0, usd_per_pct)
     data["hidden"] = hidden_block(cur_all, showr, names, (lambda r: 1 / ucap) if ucap else None)
     data["only_projects"] = settings.get("only_projects")
-    data["trend_weeks"] = trend_weeks(conn, real_now, live, settings, pricer, recs, snaps, end, showr, names, af=af,
-                                      group=settings.get("group_of"))
-    # the previous window in % of its own capacity, at its own rate (until 2026-10-09 it was weighted at this window's rate)
-    pw = next((w for w in data["trend_weeks"] if w["start"] == prev_start.strftime(FMT)), None)
-    uprev = pw["usd_per_capacity_pct"] if pw and pw.get("usd_per_capacity_pct") else ucap
+    data["trend_weeks"] = tw
+    # the previous window in % of its own capacity, at its own rate (until 2026-10-09 it was weighted at this window's rate);
+    # in real dollars, 1 % of its capacity is what it cost (trend_weeks' real_per_pct), or this window's when it has none
+    uprev = (pw or {}).get("real_per_pct" if real_money else "usd_per_capacity_pct") or ucap
     pv = lambda c: round(c / uprev, 2) if uprev else None
     data["previous_week"].update({"pct_points": pv(prev_cost), "usd_per_pct": round(uprev, 4) if uprev else None,
                                   "capacity_weeks": pw["capacity_weeks"] if pw else 1, "resets": pw["resets"] if pw else 0,
@@ -1854,6 +1950,16 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                 x = (pw.get("by_group") or {}).get(g["key"]) or {}
                 g["prev_pct_points"] = x.get("pct_points") if x else 0
     return data
+
+
+def money_block(real, segs, sub, per_cap, per_limit):
+    """What the page's dollars are (2026-10-11): `real`, the subscription's share (to_real), or `api`, API-equivalent value,
+    when the page has no price (`missing`: "price") or no rate to weigh the records by (`missing`: "rate")."""
+    priced = bool(segs) and all(s_.get("monthly_usd") is not None for s_ in segs)
+    return {"mode": "real" if real else "api", "missing": None if real else ("price" if not priced else "rate"),
+            "per_capacity_pct": round(per_cap, 6) if real and per_cap else None,
+            "per_limit_pct": round(per_limit, 6) if real and per_limit else None,
+            "period_cost_usd": sub.get("period_cost_usd")}
 
 
 def shown_rows(settings, recs, af):
@@ -2040,7 +2146,7 @@ def old_model_rows(cur, names, pricer, settings, upp, total_cost):
         a = acc.setdefault(k, {"responses": 0, "cost": 0.0, "re": 0.0, "succ": nxt})
         if (model_version(nxt)[1] or (0, 0)) > (model_version(a["succ"])[1] or (0, 0)):
             a["succ"] = nxt
-        re_ = pricer.cost(nxt, *r["v"], r["speed"])[0]
+        re_ = pricer.cost(nxt, *r["v"], r["speed"])[0] * r.get("rf", 1.0)  # in the page's dollars (to_real)
         w = weight(r, upp)
         a["responses"] += 1
         a["cost"] += r["cost"]
@@ -2256,6 +2362,35 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     def pts_b(rs):
         return sum(r["cost"] * r["w"] for r in rs) if have_wb else None
 
+    # the subscription's share and real dollars (2026-10-11): 1 % of the period's capacity costs its share of the subscription
+    # ÷ 100, so a record's real dollars are its % of the capacity times that; the previous period at its own price
+    api_total = sum(r["cost"] for r in cur)
+    pts0 = pts(cur)
+    price = account_price(settings, af)
+    segs, assumed = plan_segments(hist, ps, pe, settings, price)
+    period_days = (pe - ps).total_seconds() / 86400
+    sub_cost = subscription_cost(segs, period_days if ptype == "billing" else None)
+    sub = subscription_block(segs, assumed, sub_cost, pts0, 100.0, api_total, pts0 or 0)
+    per = sub.get("per_pct_usd")
+    real_money = bool(per) and have_w
+    if real_money:
+        pper = per
+        if prev:
+            pc_ = subscription_cost(plan_segments(hist, pps, ppe, settings, price)[0],
+                                    (ppe - pps).total_seconds() / 86400 if ptype == "billing" else None)
+            pp0 = pts_b(before)
+            pper = pc_ / max(100.0, pp0) if (pc_ is not None and pp0 is not None) else per
+        for r in recs:
+            if r.get("w") is None or "rf" in r:
+                continue
+            k_ = per if ps <= r["ts"] < pe else (pper if pps <= r["ts"] < ppe else None)
+            if k_:
+                to_real([r], lambda r_: r_["w"] * k_)
+                r["w"] = 1 / k_
+        for wk in weeks:  # «هفته‌های این بازه»: each window's part of the period, now in real dollars
+            a_, b_ = datetime.strptime(wk["start"], FMT), datetime.strptime(wk["end"], FMT)
+            wk["cost_usd"] = round(sum(r["cost"] for r in cur if a_ <= r["ts"] < b_), 2)
+
     total_cost = sum(r["cost"] for r in cur)
     total_pts = pts(cur)
     prev_by = collections.defaultdict(list)
@@ -2338,10 +2473,6 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
                              "cost_usd": round(c, 2), "responses": len(rs),
                              "subagent_cost_share": round(sum(r["cost"] for r in rs if r["sub"]) / c, 4) if c else 0,
                              "est_pct_points": round(sp, 2) if sp is not None else None})
-    segs, assumed = plan_segments(hist, ps, pe, settings)
-    period_days = (pe - ps).total_seconds() / 86400
-    sub_cost = subscription_cost(segs, period_days if ptype == "billing" else None)
-    sub = subscription_block(segs, assumed, sub_cost, total_pts, 100.0, total_cost, total_pts or 0)
     sc = scenario_rows(cur, names, lambda r: r.get("w"))
     per_real = (subscription_block(segs, assumed, sub_cost, sc["real_shown_pct"], 100.0, 0, 0) if scen else sub).get("per_pct_usd")
     gap = sc["gap_shown_pct"]
@@ -2357,7 +2488,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     prev_pts = pts_b(before)
     import efficiency
     old_rows_ = old_model_rows(cur, names, pricer, settings, None, total_cost)
-    eff, eff_runs = efficiency.analyze(conn, cur, names, titles, pricer, settings, ps, upto, lambda r: r.get("w"), old_models=old_rows_,
+    eff, eff_runs = efficiency.analyze(conn, cur, names, titles, pricer, dict(settings, _money="real" if real_money else "api"), ps, upto, lambda r: r.get("w"), old_models=old_rows_,
                                        span_label=f"{ps:%Y-%m-%d %H:%M} to {upto:%Y-%m-%d %H:%M}")
     first = conn.execute("SELECT min(ts) FROM responses").fetchone()[0]
     period = {"type": ptype, "start": ps.strftime(FMT), "end": pe.strftime(FMT), "partial": now < pe,
@@ -2365,9 +2496,8 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
               "days_total": round(period_days, 2), "days_elapsed": round(max(0, (upto - ps).total_seconds()) / 86400, 2)}
     period.update(extra or {})
     cmp_ = compare_data(cur, ps, pe, now, names, lambda r: r.get("w"), before if prev else None, pps, ppe, lambda r: r.get("w"))
-    extras = {"compare": cmp_, "pace": pace_line(cmp_),
-              "trend_weeks": trend_weeks(conn, now, live, settings, pricer, recs, snaps, pe, showr, names, af=af,
-                                         group=settings.get("group_of")),
+    tw = trend_weeks(conn, now, live, settings, pricer, recs, snaps, pe, showr, names, af=af, group=settings.get("group_of"))
+    extras = {"compare": cmp_, "pace": pace_line(cmp_), "trend_weeks": trend_real(tw) if real_money else tw,
               "project_colors": project_colors(conn, names), "account": account_block(conn, af, settings)}
     if settings.get("group_of"):
         fvis = [r for r in cur_all if showr(r)]
@@ -2386,7 +2516,8 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         "weeks": weeks,
         "totals": {"tokens": {TOKEN_TYPES[i]: sum(r["v"][i] for r in cur) for i in range(5)}, "cost_usd": round(total_cost, 2),
                    "pct_points": round(total_pts, 2) if total_pts is not None else None, "responses": len(cur),
-                   "sessions": len({(r["proj"], r["sess"]) for r in cur}), "projects": len(projects)},
+                   "sessions": len({(r["proj"], r["sess"]) for r in cur}), "projects": len(projects), "api_usd": round(api_total, 2)},
+        "money": money_block(real_money, segs, sub, per, None),
         "projects": projects, "idle_projects": idle, "models": models, "days": days,
         "hours_cost_usd": [round(h, 2) for h in hours], "hours_values": [round(h, 3) for h in hours_v],
         "day_hour_values": day_hours, "day_hour_unit": "pct_points" if have_w else "usd",
@@ -2557,11 +2688,12 @@ def write_outputs(data, reports_dir, render=True):
     os.makedirs(folder, exist_ok=True)
     written = []
     header = ["timestamp_local", "project", "short_name", "session", "is_subagent", "model", "input_tokens", "output_tokens",
-              "cache_write_5m_tokens", "cache_write_1h_tokens", "cache_read_tokens", "total_tokens", "cost_usd"]
+              "cache_write_5m_tokens", "cache_write_1h_tokens", "cache_read_tokens", "total_tokens", "cost_usd", "api_value_usd"]
 
+    # cost_usd: the page's dollars, the subscription's share when data["money"]["mode"] is "real" (2026-10-11)
     def row(r):
         return [r["ts"].strftime(FMT), r["proj"], names.get(r["proj"], short(r["proj"])), r["sess"], "yes" if r["sub"] else "no",
-                r["model"], *r["v"], sum(r["v"]), f'{r["cost"]:.6f}']
+                r["model"], *r["v"], sum(r["v"]), f'{r["cost"]:.6f}', f'{api(r):.6f}']
 
     rows_all = [row(r) for r in cur]
     write_csv(os.path.join(folder, "all-projects.csv"), header, rows_all)

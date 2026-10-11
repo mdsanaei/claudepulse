@@ -79,6 +79,7 @@ def active_minutes(times, gap):
 def analyze(conn, cur, names, titles, pricer, settings, a, b, wfun, old_models=None, span_label=None):
     """Everything for the efficiency page and the problems box, over the records `cur` of [a, b) (b = the end or now)."""
     S = settings_of(settings)
+    S["_real"] = settings.get("_money") == "real"  # the records' dollars are the subscription's share (2026-10-11)
     total = sum(r["cost"] for r in cur)
     have_w = bool(cur) and all(wfun(r) is not None for r in cur)
     nm = lambda p: names.get(p, p)
@@ -171,7 +172,7 @@ def analyze(conn, cur, names, titles, pricer, settings, a, b, wfun, old_models=N
         m = meta.get(src)
         model = collections.Counter(r["model"] for r in rs).most_common(1)[0][0]
         c = sum(r["cost"] for r in rs)
-        re_ = sum(pricer.cost(cheap, *r["v"], r["speed"])[0] for r in rs) if cheap else None
+        re_ = sum(pricer.cost(cheap, *r["v"], r["speed"])[0] * r.get("rf", 1.0) for r in rs) if cheap else None  # the page's dollars
         runs.append({
             "src": src, "project": nm(rs[0]["proj"]), "slug": rs[0]["proj"], "session_id": rs[0]["sess"], "title": titles.get(rs[0]["sess"]),
             "type": m[1] if m else None, "description": m[2] if m else None, "requested_model": m[3] if m else None,
@@ -181,7 +182,7 @@ def analyze(conn, cur, names, titles, pricer, settings, a, b, wfun, old_models=N
             "active_min": round(active_minutes([r["ts"] for r in rs], AGENT_ACTIVE_GAP_MIN), 1),
             "responses": len(rs), "cost_usd": round(c, 2), "pct_points": r2(pts(rs)),
             "ctx_start": rs[0]["_ctx"], "ctx_peak": max(r["_ctx"] for r in rs), "parent_ctx": parent.get(m[4]) if m and m[4] else None,
-            "_cost": c, "_re": re_, "_w": (sum((r["cost"] - pricer.cost(cheap, *r["v"], r["speed"])[0]) * wfun(r) for r in rs) if cheap and have_w else None),
+            "_cost": c, "_re": re_, "_w": (sum((r["cost"] - pricer.cost(cheap, *r["v"], r["speed"])[0] * r.get("rf", 1.0)) * wfun(r) for r in rs) if cheap and have_w else None),
         })
     runs.sort(key=lambda x: -x["_cost"])
     agg = collections.defaultdict(lambda: {"runs": 0, "cost": 0.0, "pts": 0.0, "spans": [], "peaks": [], "inherited": 0, "background": 0})
@@ -277,7 +278,7 @@ def analyze(conn, cur, names, titles, pricer, settings, a, b, wfun, old_models=N
     for r in cur:
         pm = pricer.models.get(r["model"])
         if pm and r.get("th"):
-            th_cost += r["th"] * pm["output"] * (pricer.fast if r["speed"] == "fast" else 1.0) / 1e6
+            th_cost += r["th"] * pm["output"] * (pricer.fast if r["speed"] == "fast" else 1.0) * r.get("rf", 1.0) / 1e6
     pe = collections.defaultdict(lambda: collections.defaultdict(float))
     for r in cur:
         pe[r["proj"]][r.get("eff")] += r["cost"]
@@ -367,9 +368,11 @@ def ignored(S, project, kind):
     return False
 
 
-def money(pct, usd):
-    return (f"about {pct:.1f} percentage points of the weekly limit (${usd:,.0f} API-equivalent)" if pct is not None
-            else f"about ${usd:,.0f} API-equivalent")
+def money(pct, usd, real=False):
+    """`real`: the dollars are the subscription's share (usage_engine.to_real, 2026-10-11), else API-equivalent value."""
+    unit = "of the subscription" if real else "API-equivalent"
+    return (f"about {pct:.1f} percentage points of the weekly limit (${usd:,.0f} {unit})" if pct is not None
+            else f"about ${usd:,.0f} {unit}")
 
 
 TAIL = ("Do not change settings outside this project; if one is needed, tell me what and why. "
@@ -415,7 +418,7 @@ def problems(conn, E, runs, cur, names, proj_cost, total, S, old_models, span, h
                 parts.append(f"{n} that asked for \"{m_}\" and still got {o['model']}")
             clause = ", including those of " + ", and ".join(parts)
         prompt = (f"In the project at {where(slug)}, Claude Code usage logs for {span} show that {o['responses']:,} responses ran on {o['model']}{clause}. "
-                  f"Its successor, {o['successor']}, would have done the same work for {money(p, o['saving_usd'])} less.\n\n"
+                  f"Its successor, {o['successor']}, would have done the same work for {money(p, o['saving_usd'], S.get('_real'))} less.\n\n"
                   "Find every place that selects a model for this project: .claude/settings.json and .claude/settings.local.json (\"model\"), "
                   "agent definitions in .claude/agents/*.md (\"model:\" in the front matter), skills and scripts that pass a model, and any instructions in CLAUDE.md. "
                   f"Switch them to {o['successor']}, and give agents that do routine work (search, review, simple edits) an explicit model so they stop inheriting "
@@ -441,8 +444,8 @@ def problems(conn, E, runs, cur, names, proj_cost, total, S, old_models, span, h
         models = sorted({x["model"] for x in xs})
         tlist = ", ".join(f"{t} ({n} runs)" for t, n in types.most_common(6))
         prompt = (f"In the project at {where(slug)}, Claude Code usage logs for {span} show {len(xs)} subagent runs that set no model and inherited "
-                  f"the main session's {' / '.join(models)}. They used {money(cp, c)}, {c / proj_cost[slug]:.0%} of the project's use. "
-                  + (f"Run on {cheap}, the same work would have used {money(savp, sav)} less, if the token counts stayed the same. " if cheap else "")
+                  f"the main session's {' / '.join(models)}. They used {money(cp, c, S.get('_real'))}, {c / proj_cost[slug]:.0%} of the project's use. "
+                  + (f"Run on {cheap}, the same work would have used {money(savp, sav, S.get('_real'))} less, if the token counts stayed the same. " if cheap else "")
                   + f"The agent types involved were: {tlist}.\n\n"
                   "Find where this project starts subagents: agent definitions in .claude/agents/*.md, skills and slash commands under .claude/, and instructions "
                   "in CLAUDE.md that tell the main session to delegate. For each agent type above, decide whether its work needs the main session's model. "
@@ -471,7 +474,7 @@ def problems(conn, E, runs, cur, names, proj_cost, total, S, old_models, span, h
         lp = sum(r["cost"] * wfun(r) for r in lc) if have_w else None
         slist = "; ".join(f"\"{s['title'] or s['session_id']}\" (median context {s['median_context']:,} tokens, {s['responses']} responses)" for s in ss) or "none in particular"
         prompt = (f"In the project at {where(slug)}, Claude Code usage logs for {span} show that {lcost / mc:.0%} of the main sessions' use "
-                  f"({money(lp, lcost)}) came from responses whose context was above {L:,} tokens. The median context of a main-session response was "
+                  f"({money(lp, lcost, S.get('_real'))}) came from responses whose context was above {L:,} tokens. The median context of a main-session response was "
                   f"{md:,} tokens and the largest {mx:,}. Every response re-reads the whole context, so a long session makes each turn more expensive. "
                   f"The sessions that spent the most time above {L:,} tokens were: {slist}.\n\n"
                   "Review how work in this project is organised and propose concrete changes that keep the main session's context smaller: starting a fresh "
@@ -489,7 +492,7 @@ def problems(conn, E, runs, cur, names, proj_cost, total, S, old_models, span, h
             continue
         prompt = (f"In the project at {where(slug)}, Claude Code usage logs for {span} show {n} prompt-cache rebuilds: after a pause of more than "
                   f"{REBUILD_GAP_MIN} minutes between two model calls of the same session or subagent, most of the context had to be written to the cache "
-                  f"again. Those writes used {money(cpts if have_w else None, c)}, {c / proj_cost[slug]:.0%} of the project's use; {sn} of them "
+                  f"again. Those writes used {money(cpts if have_w else None, c, S.get('_real'))}, {c / proj_cost[slug]:.0%} of the project's use; {sn} of them "
                   f"(${sc:,.0f}) were in subagents. The session logs are in {logs(slug)}.\n\n"
                   "Find what makes sessions and subagents in this project sit idle for more than five minutes between model calls: usually a long shell "
                   "command, test suite, build or server run in the foreground, or an agent that waits for another one. Propose and apply changes that live in "
