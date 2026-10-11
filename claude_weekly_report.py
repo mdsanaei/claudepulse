@@ -27,6 +27,7 @@ def main(argv=None):
     ap.add_argument("--now", help=argparse.SUPPRESS)
     ap.add_argument("--reports-dir", help=argparse.SUPPRESS)
     ap.add_argument("--ledger", help=argparse.SUPPRESS)
+    ap.add_argument("--renews", metavar="DATE", help="the next renewal date on Claude's billing page (YYYY-MM-DD), when the billing month does not start on the subscription date; an empty DATE removes it")
     a = ap.parse_args(argv)
     for st in (sys.stdout, sys.stderr):
         try:
@@ -38,6 +39,12 @@ def main(argv=None):
         ok = eng.toast("Claude Usage Radar", "اعلان آزمایشی: هشدارها کار می‌کنند.")
         eng.out("test toast: " + ("sent" if ok else "FAILED"), force=True)
         return 0 if ok else 1
+    if a.renews is not None:
+        conn = eng.open_ledger(a.ledger or eng.LEDGER)
+        try:
+            eng.out(f"renewal {a.renews or 'removed'} for account " + eng.save_account_setting(conn, None, "renews", a.renews), force=True)
+        finally:
+            conn.close()
     t0 = time.time()
     now = datetime.strptime(a.now, "%Y-%m-%d %H:%M") if a.now else None
     if bool(a.from_j) != bool(a.to_j):

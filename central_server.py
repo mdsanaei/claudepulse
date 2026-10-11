@@ -34,10 +34,12 @@ accounts count as the default account's.
   python central_server.py --data DIR --accounts                  (every account: id, name, plan, systems)
   python central_server.py --data DIR --name-account ID "NAME"    (ID or its first characters; "" gives back «حساب n»)
   python central_server.py --data DIR --price-account ID USD      (monthly price of an account whose plan has none; 0 removes it)
+  python central_server.py --data DIR --renews-account ID DATE    (next renewal from Claude's billing page, YYYY-MM-DD; "" removes it)
 
 The pages' dollars are real cost: each project's share of the span's capacity times what the span cost (2026-10-11). An account
 whose plan has no price (one made with --move-account, or a tier missing from report-settings.json plans) shows API-equivalent
-value with a note until it is given a price (DIR/account-prices.json).
+value with a note until it is given a price. The billing month starts on the subscription's start date unless the account
+is given its renewal date (2026-10-11), which can differ. Both are kept in DIR/account-settings.json.
 
 A system's rows from before Claude Code recorded the account (about 2026-10-01) all went to the account it knew then. When
 the owner knows a system worked on another account for a while, a rule moves that system's responses and limit refusals of
@@ -1391,7 +1393,7 @@ def setup(data_dir):
     ca.USERS[0] = os.path.join(data_dir, "users.json")
     ca.SESS[0] = os.path.join(data_dir, "sessions.json")
     eng.ACCOUNT_NAMES_FILE = os.path.join(data_dir, "account-names.json")
-    eng.ACCOUNT_PRICES_FILE = os.path.join(data_dir, "account-prices.json")
+    eng.ACCOUNT_SETTINGS_FILE = os.path.join(data_dir, "account-settings.json")
     RULES_FILE[0] = os.path.join(data_dir, "account-rules.json")
     cf.FILE[0] = os.path.join(data_dir, "funds.json")
     cf.MARK[0] = MARK
@@ -1428,6 +1430,7 @@ def main(argv=None):
     ap.add_argument("--accounts", action="store_true", help="list every account: id, name, plan, systems")
     ap.add_argument("--name-account", nargs=2, metavar=("ID", "NAME"), help='name an account; "" gives back its automatic name')
     ap.add_argument("--price-account", nargs=2, metavar=("ID", "USD"), help="monthly price of an account whose plan has none; 0 removes it")
+    ap.add_argument("--renews-account", nargs=2, metavar=("ID", "DATE"), help="next renewal date from Claude's billing page (YYYY-MM-DD); an empty DATE removes it")
     ap.add_argument("--move-account", nargs=4, metavar=("SYSTEM", "FROM", "TO", "NAME"),
                     help="move a system's rows of [FROM, TO) (local 'YYYY-MM-DD HH:MM') to the account NAME")
     ap.add_argument("--drop-account-rule", type=int, metavar="N", help="remove rule N (see --accounts)")
@@ -1506,20 +1509,22 @@ def main(argv=None):
             conn.close()
         print("restart the server so the pages are built again")
         return 0
-    if a.accounts or a.name_account or a.price_account:
+    if a.accounts or a.name_account or a.price_account or a.renews_account:
         conn = eng.open_ledger(rs.LEDGER[0])
         try:
             if a.name_account:
                 print("named " + eng.save_account_name(conn, a.name_account[0], a.name_account[1]))
             if a.price_account:
-                print("priced " + eng.save_account_price(conn, a.price_account[0], float(a.price_account[1])))
+                print("priced " + eng.save_account_setting(conn, a.price_account[0], "price", float(a.price_account[1])))
+            if a.renews_account:
+                print("renewal set for " + eng.save_account_setting(conn, a.renews_account[0], "renews", a.renews_account[1]))
             st = eng.load_settings()
-            given = st.get("account_prices") or {}
+            given, renews = st.get("account_prices") or {}, st.get("account_renews") or {}
             ov = eng.accounts_overview(conn, st)
             for x in ov["accounts"]:
                 sy = sorted({p[:-len(MARK)] if p.endswith(MARK) else p for (p,) in
                              conn.execute("SELECT DISTINCT project FROM responses WHERE account=?", (x["id"],))})
-                gp = f"  price {given[x['id']]} $/month (given)" if x["id"] in given else ""
+                gp = (f"  price {given[x['id']]} $/month (given)" if x["id"] in given else "") + (f"  renews {renews[x['id']]}" if x["id"] in renews else "")
                 print(f"{x['id']}  {x['name']}{'  (default)' if x['default'] else ''}  plan {x['plan'] or '?'}{gp}  "
                       f"since {x['sub_created'] or '?'}  {x['responses']:,} responses  systems: {', '.join(sy)}")
             for i, r in enumerate(account_rules(), 1):

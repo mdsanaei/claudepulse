@@ -518,7 +518,7 @@ def dl_message(fname):
 # ---------------------------------------------------------------- the cache
 def settings_stamp():
     st = []
-    for p in (eng.PRICES_FILE, eng.SETTINGS_FILE, eng.ACCOUNT_PRICES_FILE):
+    for p in (eng.PRICES_FILE, eng.SETTINGS_FILE, eng.ACCOUNT_SETTINGS_FILE):
         try:
             st.append(os.path.getmtime(p))
         except OSError:

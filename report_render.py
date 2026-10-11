@@ -1632,6 +1632,9 @@ def _mmake(D):
     notes = []
     if Pd.get("anchor") == "calendar":
         notes.append("تاریخ آغاز اشتراک هنوز ثبت نشده است، پس ماه تقویمی میلادی به کار رفت.")
+    elif Pd.get("anchor") == "subscription":
+        notes.append("روز آغاز هر دوره از تاریخ ساخت اشتراک گرفته شده است. اگر تاریخ تمدید در صفحهٔ صورت‌حساب Claude روز دیگری است، "
+                     "آن تاریخ را یک بار ثبت کنید تا دوره‌ها از همان روز آغاز شوند.")
     if any(w.get("calibration") == "borrowed" for w in D.get("weeks") or []):
         notes.append("برای هفته‌هایی که عدد رسمی ثبت نشده است (ثبت از ۱۳ مهر ۱۴۰۵ آغاز شد)، ضریب از نزدیک‌ترین اندازهٔ رسمی گرفته شده و درصد آن‌ها تقریبی است.")
     if SB.get("plan_assumed_before_first_seen"):

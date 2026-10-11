@@ -32,8 +32,10 @@ SETTINGS_FILE = os.path.join(ROOT, "report-settings.json")
 RUNLOG = os.path.join(ROOT, "data", "run-log.txt")
 # names given to accounts (account_names); the central server keeps its own beside its ledger. Never in git.
 ACCOUNT_NAMES_FILE = os.path.join(ROOT, "data", "account-names.json")
-# monthly prices given by hand to accounts whose plan has no price (account_price, 2026-10-11); the central server keeps its own
-ACCOUNT_PRICES_FILE = os.path.join(ROOT, "data", "account-prices.json")
+# what the owner gives by hand about an account (2026-10-11): {id: {"price": monthly dollars, for a plan without one
+# (account_price); "renews": the next renewal date from Claude's billing page (account_renewal)}}. The central server keeps
+# its own beside its ledger. Never in git.
+ACCOUNT_SETTINGS_FILE = os.path.join(ROOT, "data", "account-settings.json")
 
 DEFAULT_SETTINGS = {
     "alerts_enabled": True,
@@ -158,9 +160,11 @@ def load_json(path, default):
 def load_settings():
     s = dict(DEFAULT_SETTINGS)
     s.update(load_json(SETTINGS_FILE, {}) or {})
-    given = load_json(ACCOUNT_PRICES_FILE, {}) or {}
-    if given:
-        s["account_prices"] = {**(s.get("account_prices") or {}), **given}
+    given = load_json(ACCOUNT_SETTINGS_FILE, {}) or {}
+    for key, field in (("account_prices", "price"), ("account_renews", "renews")):
+        v = {a: g[field] for a, g in given.items() if isinstance(g, dict) and g.get(field)}
+        if v:
+            s[key] = {**(s.get(key) or {}), **v}
     return s
 
 
@@ -835,10 +839,17 @@ def plan_info(h, settings):
 
 def account_price(settings, af):
     """The monthly price given by hand for the account a page is about (`settings["account_prices"]`, id → dollars; the
-    central server's `--price-account` writes ACCOUNT_PRICES_FILE, which load_settings merges in), or None (2026-10-11)."""
+    central server's `--price-account` writes ACCOUNT_SETTINGS_FILE, which load_settings merges in), or None (2026-10-11)."""
     acct = (af.sel or af.default) if af is not None else None
     v = (settings.get("account_prices") or {}).get(acct) if acct else None
     return float(v) if isinstance(v, (int, float)) and v > 0 else None
+
+
+def account_renewal(settings, af):
+    """The renewal date given by hand for the page's account ("YYYY-MM-DD" or "YYYY-MM-DD HH:MM", local), or None."""
+    acct = (af.sel or af.default) if af is not None else None
+    v = (settings.get("account_renews") or {}).get(acct) if acct else None
+    return v if isinstance(v, str) and v.strip() else None
 
 
 def plan_segments(hist, a, b, settings, price=None):
@@ -1013,19 +1024,29 @@ def save_account_name(conn, prefix, name):
     return hit[0]
 
 
-def save_account_price(conn, prefix, usd_):
-    """Give an account a monthly price in dollars (an id or its first characters); 0 removes it. Returns its id."""
+def save_account_setting(conn, prefix, field, value):
+    """Set one thing the owner knows about an account (an id or its first characters; None for the default account):
+    `price` (monthly dollars) or `renews` (the next renewal date). A false value removes it. Returns the account's id."""
     ids = account_ids(conn)
-    hit = [a for a in ids if a.startswith(prefix.strip().lower())]
+    if prefix is None:
+        hit = [default_account(conn, ids)] if ids else []
+    else:
+        hit = [a for a in ids if a.startswith(prefix.strip().lower())]
     if len(hit) != 1:
         raise ValueError(f"{len(hit)} accounts start with {prefix!r}; ids: {', '.join(ids)}")
-    own = load_json(ACCOUNT_PRICES_FILE, {}) or {}
-    if usd_ > 0:
-        own[hit[0]] = round(float(usd_), 2)
+    if field == "renews" and value:
+        value = value.strip()
+        datetime.strptime(value, "%Y-%m-%d %H:%M" if " " in value else "%Y-%m-%d")  # refuses anything else
+    own = load_json(ACCOUNT_SETTINGS_FILE, {}) or {}
+    g = own.setdefault(hit[0], {})
+    if value:
+        g[field] = round(float(value), 2) if field == "price" else value
     else:
-        own.pop(hit[0], None)
-    os.makedirs(os.path.dirname(ACCOUNT_PRICES_FILE) or ".", exist_ok=True)
-    with open(ACCOUNT_PRICES_FILE, "w", encoding="utf-8") as f:
+        g.pop(field, None)
+    if not g:
+        own.pop(hit[0])
+    os.makedirs(os.path.dirname(ACCOUNT_SETTINGS_FILE) or ".", exist_ok=True)
+    with open(ACCOUNT_SETTINGS_FILE, "w", encoding="utf-8") as f:
         json.dump(own, f, ensure_ascii=False, indent=1)
     return hit[0]
 
@@ -2209,10 +2230,21 @@ def add_months(d, k):
     return d.replace(year=y, month=m, day=min(d.day, last))
 
 
-def billing_period(hist, now, months_ago):
-    """[start, end) of the billing month containing `now` (minus months_ago), anchored on the subscription's start date."""
+def billing_period(hist, now, months_ago, renews=None):
+    """[start, end) of the billing month containing `now` (minus months_ago), anchored on the renewal date the owner gave
+    (`renews`, 2026-10-11: Claude's billing page gave a renewal day a week after the day the subscription was made, so its
+    start date is not always the billing day), else on the subscription's start date. A renewal given without a time takes the
+    subscription's time of day."""
     sub = next((h["sub_created"] for h in reversed(hist) if h.get("sub_created")), None)
-    if sub:
+    if renews:
+        if " " in renews.strip():
+            a = datetime.strptime(renews.strip(), "%Y-%m-%d %H:%M")
+        else:
+            d = datetime.strptime(renews.strip(), "%Y-%m-%d")
+            t = local(sub) if sub else d
+            a = d.replace(hour=t.hour, minute=t.minute, second=t.second, microsecond=0)
+        src = "renewal"
+    elif sub:
         a, src = local(sub), "subscription"
     else:
         a, src = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0), "calendar"
@@ -2224,9 +2256,11 @@ def billing_period(hist, now, months_ago):
 
 
 def build_monthly(conn, now, months_ago, live, settings, pricer):
-    hist = load_plan_history(conn, account_scope(conn, settings, now))  # each account's billing month starts on its own date
-    ps, pe, anchor_src = billing_period(hist, now, months_ago)
-    pps, _, _ = billing_period(hist, now, months_ago + 1)
+    af = account_scope(conn, settings, now)
+    hist = load_plan_history(conn, af)  # each account's billing month starts on its own date
+    renews = account_renewal(settings, af)
+    ps, pe, anchor_src = billing_period(hist, now, months_ago, renews)
+    pps, _, _ = billing_period(hist, now, months_ago + 1, renews)
     return build_period(conn, ps, pe, now, live, settings, pricer, "billing", prev=(pps, ps),
                         extra={"anchor": anchor_src, "months_ago": months_ago})
 
