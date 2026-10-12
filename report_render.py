@@ -3403,7 +3403,7 @@ def render_efficiency_html(D):
 
 # ================================================================= topic tabs (2026-10-06, private/report-pages-split-design.md)
 TABS = [
-    ("summary", "خلاصه", ["verdict", "callout", "scngap", "sshare", "status", "pace", "pbox", "cost"]),
+    ("summary", "خلاصه", ["verdict", "callout", "scngap", "sshare", "pace", "status", "pbox", "cost"]),  # pace above the tiles (2026-10-12)
     ("projects", "پروژه‌ها", ["pcum", "pshare", "projects", "pcompare", "pstyle", "phours"]),
     ("funds", "پروژه‌ها", ["fcum", "funds", "fweeks"]),  # the central report's projects (2026-10-08; «منابع مالی» until then); the projects tab there reads «سیستم‌ها»
     ("models", "مدل‌ها", ["models", "mlost", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
@@ -3815,10 +3815,10 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 
 <section id="status">
 <h2>وضعیت و پیش‌بینی</h2>
-<div class="tiles">@@TILES@@</div>
 <div class="chartbox" id="c-fc" role="img" aria-label="نمودار مصرف انباشتهٔ هفته و پیش‌بینی تا بازنشانی"></div>
 <div class="legend" id="lg-fc"><span><i></i>مصرف انباشته (ثبت‌های همین رایانه)</span><span id="lg-dash"><i class="dash crit"></i>پیش‌بینی با آهنگ ۲۴ ساعت گذشته</span><span><i class="crit"></i>سقف ۱۰۰٪</span><span id="lg-band"><b class="band"></b>پس از رسیدن به سقف تا بازنشانی</span><span id="lg-pre"><i class="dash pre"></i>پیش از بازنشانی رایگان؛ دیگر حساب نمی‌شود</span><span id="lg-real"><i class="ghost"></i>مصرف و پیش‌بینی واقعی (کم‌رنگ)</span><span id="lg-tl"><i class="ttl"></i>گذشت زمان (مصرف یکنواخت تا سقف)</span><span id="lg-pa"><b class="gpa"></b>مصرف جلوتر از زمان</span><span id="lg-pb"><b class="gpb"></b>مصرف عقب‌تر از زمان</span></div>
 @@PACENOTE@@
+<div class="tiles">@@TILES@@</div>
 <p class="note">@@CALIB@@</p>
 @@RESETNOTE@@
 </section>
