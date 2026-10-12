@@ -1302,7 +1302,7 @@ def cum_grid(a, b, now):
 
 def funds_path(rows, a, b, now, g_of, wfun):
     """The cumulative usage of each group (project) through the span, for the chart «مسیر مصرف پروژه‌ها» of the central
-    report's projects tab (2026-10-10): per group key, the running total at the end of each bucket of cum_grid, in
+    report's projects tab (2026-10-10), and of each model for «مسیر مصرف مدل‌ها» (`model_path`, 2026-10-12): per group key, the running total at the end of each bucket of cum_grid, in
     API-equivalent dollars and, when every record has a rate, in % of the span's capacity (`wfun(r)` = % per dollar)."""
     upto, step, n = cum_grid(a, b, now)
     have = bool(rows) and all(wfun(r) is not None for r in rows)
@@ -1958,6 +1958,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     data["compare"] = compare_data(cur, start, end, now, names, lambda r: weight(r, ucap), prev, prev_start, start,
                                    (lambda r: 1 / uprev) if uprev else None)
     data["pace"] = pace_line(data["compare"])
+    data["model_path"] = funds_path(cur, start, end, now, lambda r: r["model"], lambda r: weight(r, ucap))
     data["project_colors"] = project_colors(conn, names)
     data["account"] = account_block(conn, af, settings)
     if settings.get("group_of"):
@@ -2532,6 +2533,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     cmp_ = compare_data(cur, ps, pe, now, names, lambda r: r.get("w"), before if prev else None, pps, ppe, lambda r: r.get("w"))
     tw = trend_weeks(conn, now, live, settings, pricer, recs, snaps, pe, showr, names, af=af, group=settings.get("group_of"))
     extras = {"compare": cmp_, "pace": pace_line(cmp_), "trend_weeks": trend_real(tw) if real_money else tw,
+              "model_path": funds_path(cur, ps, pe, now, lambda r: r["model"], lambda r: r.get("w")),
               "project_colors": project_colors(conn, names), "account": account_block(conn, af, settings)}
     if settings.get("group_of"):
         fvis = [r for r in cur_all if showr(r)]

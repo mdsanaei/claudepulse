@@ -983,6 +983,9 @@ def _render_html(D, font_url):
     pace = _pace_html(D) if D.get("kind") in ("monthly", "period") else ""
     if pace:  # tabify moves it to the summary tab
         page = page.replace("</header>", "</header>" + pace, 1)
+    mcum = _mcum_html(D)
+    if mcum:  # tabify moves it to the top of the models tab
+        page = page.replace("</header>", "</header>" + mcum, 1)
     out = tabify(page, D).replace("</head>", (SCN_CSS if scn else "") + font_css(font_url) + "</head>", 1)
     if (D.get("scenario") or {}).get("mode") == "new":
         out = out.replace("<title>", "<title>فرضی · ", 1)
@@ -1810,7 +1813,7 @@ CMP_CSS = """<style>
 .cpv{line-height:1.35;font-variant-numeric:tabular-nums}.cpv b{font-size:1rem}.cpv span{display:block;font-size:.76rem;color:var(--muted)}
 .cprow.idle .cpn{color:var(--ink2);font-weight:400}
 @media (max-width:560px){.cprow{grid-template-columns:minmax(0,1fr) auto}.cprow .cpb{grid-column:1/-1;grid-row:2}}
-.lc{position:relative;direction:ltr;height:250px;margin:10px 0 4px;padding:22px 104px 30px 44px}
+.lc{position:relative;direction:ltr;height:500px;margin:10px 0 4px;padding:22px 104px 30px 44px}
 .lc .pl{position:relative;width:100%;height:100%}
 .lc .gl{position:absolute;left:0;right:0;border-top:1px solid var(--grid)}.lc .gl.z{border-top-color:var(--axis)}
 .lc .yl{position:absolute;right:100%;margin-right:6px;font-size:.7rem;color:var(--muted);transform:translateY(50%);white-space:nowrap}
@@ -1825,7 +1828,7 @@ CMP_CSS = """<style>
 .lc .now{position:absolute;top:0;bottom:0;border-left:1.5px dashed var(--axis);pointer-events:none}
 .lc .now span{position:absolute;top:-19px;right:4px;font-size:.7rem;color:var(--muted);white-space:nowrap}.lc .now.r span{right:auto;left:4px}
 .lc .hz{position:absolute;top:0;bottom:0;z-index:2}.lc .hz:hover{background:rgba(128,128,128,.12)}
-@media (max-width:560px){.lc{height:220px;padding-right:84px;padding-left:36px}.lc .xl.alt{display:none}.lc .el{font-size:.7rem}}
+@media (max-width:560px){.lc{height:440px;padding-right:84px;padding-left:36px}.lc .xl.alt{display:none}.lc .el{font-size:.7rem}}
 .wkc{position:relative;display:flex;direction:ltr;gap:10px;height:210px;margin:30px 0 46px;border-bottom:1px solid var(--axis)}
 .wkc .wc{flex:1;min-width:0;height:100%;position:relative}
 .wkc .ws{position:absolute;bottom:0;left:50%;transform:translateX(-50%);width:min(100%,58px);display:flex;flex-direction:column-reverse;gap:2px}
@@ -2378,7 +2381,8 @@ def _xticks(a, pend, X):
 def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=True, keep=False):
     """A section with cumulative lines (name, colour slot, running totals at the end of each bucket of `step_h` hours from
     `a`), drawn as an SVG with non-scaling strokes inside an HTML frame, with end labels pushed apart, a «اکنون» line and
-    hover bands. Used by «مسیر مصرف پروژه‌ها» (pcum) and, on the central report, its projects tab's own (fcum, 2026-10-10).
+    hover bands. Used by «مسیر مصرف پروژه‌ها» (pcum), on the central report its projects tab's own (fcum, 2026-10-10), and
+    «مسیر مصرف مدل‌ها» (mcum, 2026-10-12).
     `keep`: the text is about projects, not systems, so the central server must not swap the word."""
     if not lines or n < 2:
         return ""
@@ -2404,7 +2408,7 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
         labels.append([v[-1] / ymax, nm, c, v[-1]])
     labels.sort(key=lambda r: r[0])
     for i in range(1, len(labels)):
-        labels[i][0] = max(labels[i][0], labels[i - 1][0] + 0.09)
+        labels[i][0] = max(labels[i][0], labels[i - 1][0] + 0.045)
     over = labels[-1][0] - 1.0 if labels else 0
     if over > 0:
         for r in labels:
@@ -2430,6 +2434,37 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
     return (f'<section id="{sid}">{k0}<h2>{esc(title)}</h2><p class="lede">{esc(lede)}</p>{lg}'
             f'<div class="lc"><div class="pl">{grid}{xs}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">{paths}</svg>'
             f'{now}{ends}{hz}</div></div>{k1}</section>')
+
+
+MCUM_CSS = """<style>
+.lc svg path.m1{stroke:var(--m1)}.lc svg path.m2{stroke:var(--m2)}.lc svg path.m3{stroke:var(--m3)}.lc svg path.mo{stroke:var(--mo)}
+.lc svg path.old{stroke-dasharray:6 4}
+</style>"""
+
+
+def _mcum_html(D):
+    """«مسیر مصرف مدل‌ها» (2026-10-12, the owner's request: the path chart of the projects tab, for the models, at the top of
+    the models tab): each model's cumulative usage through the span (`model_path` from the engine). A model wears its
+    family's colour, as everywhere; a superseded one is dashed. Kept in the system view, which names no project."""
+    MP = D.get("model_path") or {}
+    ser = MP.get("series") or {}
+    if not ser or MP.get("n", 0) < 2:
+        return ""
+    pctc = bool(MP.get("has_pct"))
+    k = "pct" if pctc else "usd"
+    old = {m["model"]: bool(m.get("superseded_by")) for m in D.get("models") or []}
+    lines = sorted(((m, mcls(m, old.get(m)), s[k] or s["usd"]) for m, s in ser.items() if (s["usd"] or [0])[-1] > 0),
+                   key=lambda x: -x[2][-1])
+    if not lines:
+        return ""
+    a, upto = T(MP["start"]), T(MP["end"])
+    pend = T(D["period"]["end"]) if D.get("kind") in ("period", "monthly") else T(D["window"]["end"])
+    lede = ((f"درصد از ظرفیت {CW()}" if pctc else f"{VAL()} (دلار)") + " که هر مدل از آغاز بازه تا هر لحظه مصرف کرده است. "
+            "شیب تند یعنی آن مدل در همان روزها پرکار بوده؛ خط افقی یعنی در آن مدت به کار نرفته است. رنگ هر مدل از خانوادهٔ آن می‌آید "
+            "و نسخهٔ قدیمی‌تر خط‌چین است. با بردن نشانگر روی نمودار، عدد هر مدل در آن لحظه دیده می‌شود.")
+    F = (lambda v: P(v, 1)) if pctc else (lambda v: usd(v or 0))
+    sec = _path_chart("mcum", f"مسیر مصرف مدل‌ها در {span_title(D)}", lede, lines, a, upto, pend, MP["step_hours"], MP["n"], pctc, F)
+    return CMP_CSS + MCUM_CSS + sec if sec else ""
 
 
 PACE_CSS = """<style>
@@ -3403,10 +3438,11 @@ def render_efficiency_html(D):
 
 # ================================================================= topic tabs (2026-10-06, private/report-pages-split-design.md)
 TABS = [
-    ("summary", "خلاصه", ["verdict", "callout", "scngap", "sshare", "pace", "status", "pbox", "cost"]),  # pace above the tiles (2026-10-12)
+    # the chart first, as in the other tabs (2026-10-12): the period's pace, or the Claude window's forecast with its tiles
+    ("summary", "خلاصه", ["pace", "forecast", "verdict", "callout", "scngap", "sshare", "status", "pbox", "cost"]),
     ("projects", "پروژه‌ها", ["pcum", "pshare", "projects", "pcompare", "pstyle", "phours"]),
     ("funds", "پروژه‌ها", ["fcum", "funds", "fweeks"]),  # the central report's projects (2026-10-08; «منابع مالی» until then); the projects tab there reads «سیستم‌ها»
-    ("models", "مدل‌ها", ["models", "mlost", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
+    ("models", "مدل‌ها", ["mcum", "models", "mlost", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
     ("sessions", "نشست‌ها و زیرعامل‌ها", ["sessions", "agents"]),
     ("context", "زمینه و حافظهٔ نهان", ["tokens", "context", "cache"]),
@@ -3813,7 +3849,7 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 </div>
 @@HIDDEN@@
 
-<section id="status">
+<section id="forecast">
 <h2>وضعیت و پیش‌بینی</h2>
 <div class="chartbox" id="c-fc" role="img" aria-label="نمودار مصرف انباشتهٔ هفته و پیش‌بینی تا بازنشانی"></div>
 <div class="legend" id="lg-fc"><span><i></i>مصرف انباشته (ثبت‌های همین رایانه)</span><span id="lg-dash"><i class="dash crit"></i>پیش‌بینی با آهنگ ۲۴ ساعت گذشته</span><span><i class="crit"></i>سقف ۱۰۰٪</span><span id="lg-band"><b class="band"></b>پس از رسیدن به سقف تا بازنشانی</span><span id="lg-pre"><i class="dash pre"></i>پیش از بازنشانی رایگان؛ دیگر حساب نمی‌شود</span><span id="lg-real"><i class="ghost"></i>مصرف و پیش‌بینی واقعی (کم‌رنگ)</span><span id="lg-tl"><i class="ttl"></i>گذشت زمان (مصرف یکنواخت تا سقف)</span><span id="lg-pa"><b class="gpa"></b>مصرف جلوتر از زمان</span><span id="lg-pb"><b class="gpb"></b>مصرف عقب‌تر از زمان</span></div>
@@ -3928,7 +3964,7 @@ function drawForecast(){
  document.getElementById("lg-band").style.display=(D.hit&&fcOn)?"":"none";document.getElementById("lg-dash").style.display=fcOn?"":"none";
  document.getElementById("lg-pre").style.display=D.resetAt?"":"none";document.getElementById("lg-real").style.display=D.lineReal?"":"none";
  ["lg-tl","lg-pa","lg-pb"].forEach(function(i){document.getElementById(i).style.display=D.fine?"":"none"});
- var w=document.getElementById("c-fc").clientWidth||320,narrow=w<520,h=narrow?250:290;
+ var w=document.getElementById("c-fc").clientWidth||320,narrow=w<520,h=narrow?500:580;
  mount("c-fc",h,function(svg,w,h){
   if(D.state==="none"){return}
   var ml=narrow?34:40,mr=narrow?10:16,mt=14,mb=narrow?28:30;
