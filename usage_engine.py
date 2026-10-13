@@ -26,7 +26,7 @@ CONFIG = os.path.join(HOME, ".claude.json")
 LEDGER = os.path.join(ROOT, "data", "usage-ledger.sqlite")
 # The version of the central sync (central_sync.py), sent with every push so the central server can show which systems run an
 # older copy; raise it whenever the sync changes in a way a system should pick up.
-SYNC_VERSION = "2026-10-07c"
+SYNC_VERSION = "2026-10-13"  # central_sync.py --name (2026-10-13)
 PRICES_FILE = os.path.join(ROOT, "prices.json")
 SETTINGS_FILE = os.path.join(ROOT, "report-settings.json")
 RUNLOG = os.path.join(ROOT, "data", "run-log.txt")
@@ -1805,10 +1805,11 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     for r in cur:
         sess[(r["proj"], r["sess"])].append(r)
     session_rows = []
+    gof = settings.get("group_of")  # the central server's project of a record (a session belongs to one)
     for (p, s), rs in sorted(sess.items(), key=lambda kv: -sum(r["cost"] for r in kv[1])):
         c = sum(r["cost"] for r in rs)
         session_rows.append({
-            "project": names.get(p, short(p)), "session_id": s, "title": titles.get(s) or None,
+            "project": names.get(p, short(p)), "session_id": s, "title": titles.get(s) or None, "group": gof(rs[0]) if gof else None,
             "first_activity": min(r["ts"] for r in rs).strftime("%Y-%m-%d %H:%M"),
             "last_activity": max(r["ts"] for r in rs).strftime("%Y-%m-%d %H:%M"), "cost_usd": round(c, 2),
             "responses": len(rs), "subagent_cost_share": round(sum(r["cost"] for r in rs if r["sub"]) / c, 4) if c else 0,
@@ -2504,10 +2505,12 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     for r in cur:
         sess[(r["proj"], r["sess"])].append(r)
     session_rows = []
+    gof = settings.get("group_of")
     for (p, s), rs in sorted(sess.items(), key=lambda kv: -sum(r["cost"] for r in kv[1]))[:10]:
         c = sum(r["cost"] for r in rs)
         sp = pts(rs)
         session_rows.append({"project": names.get(p, short(p)), "session_id": s, "title": titles.get(s) or None,
+                             "group": gof(rs[0]) if gof else None,
                              "first_activity": rs[0]["ts"].strftime("%Y-%m-%d %H:%M"), "last_activity": rs[-1]["ts"].strftime("%Y-%m-%d %H:%M"),
                              "cost_usd": round(c, 2), "responses": len(rs),
                              "subagent_cost_share": round(sum(r["cost"] for r in rs if r["sub"]) / c, 4) if c else 0,

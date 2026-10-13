@@ -1261,9 +1261,8 @@ def _report_page(D):
     for i, s in enumerate(top):
         f0, l0 = T(s["first_activity"]), T(s["last_activity"])
         v = (P(s["est_pct_points"], 1), usd(s["cost_usd"])) if rate and s.get("est_pct_points") is not None else (usd(s["cost_usd"]), "")
-        title = s.get("title") or "بدون عنوان"
         srows += f'''<div class="srow" data-tip="شناسهٔ کامل: {esc(s['session_id'])}">
- <div class="sk"><span class="rk">{fa(i + 1)}</span><span class="dot {pc.get(s["project"], "so")}"></span><div class="sx"><bdi class="st" dir="auto">{esc(title)}</bdi><bdi class="lat sp">{esc(s["project"])}</bdi></div></div>
+ <div class="sk"><span class="rk">{fa(i + 1)}</span><span class="dot {pc.get(s["project"], "so")}"></span><div class="sx">{sess_who(D, s)}</div></div>
  <div class="sv" data-label="{esc(g["unit_col"])}"><b>{v[0]}</b><span>{v[1]}</span></div>
  <div class="sd" data-label="بازهٔ فعالیت">{jdm(f0)} {hm(f0)} ← {jdm(l0)} {hm(l0)}</div>
  <div class="sr" data-label="پاسخ‌ها">{fa(s["responses"])}</div>
@@ -1304,7 +1303,7 @@ def _report_page(D):
            "@@PSHARE@@": psec, "@@MODELSEC@@": msec, "@@WEEKSEC@@": wsec, "@@DAYROWS@@": drows, "@@HOURROWS@@": hrows, "@@SESS@@": srows, "@@SESSNOTE@@": esc(g["sess_label"]),
            "@@METHOD@@": method, "@@FILES@@": files, "@@TECH@@": techh, "@@PEAKTXT@@": esc(g["peak_txt"]),
            "@@DAYLEDE@@": esc(dayl), "@@HOURLEDE@@": esc(hourl), "@@COLU@@": esc(g["unit_col"]), "@@VAL@@": esc(VAL()),
-           "@@TITLE@@": esc(g["TITLE"]), "@@SITE@@": SITE_NAME, "@@SITEICON@@": SITE_ICON, "@@OLDBOX@@": oldbox_html(g["OLD"], crate),
+           "@@TITLE@@": esc(g["TITLE"]), "@@SESSHEAD@@": sess_head(D), "@@SITE@@": SITE_NAME, "@@SITEICON@@": SITE_ICON, "@@OLDBOX@@": oldbox_html(g["OLD"], crate),
            "@@RESETNOTE@@": f'<p class="note reset">{esc(g["reset_txt"])}</p>' if g["reset_txt"] else "",
            "@@COSTSEC@@": cost_section_html(g, past), "@@VALIDSEC@@": validity_html(g),
            "@@HEATLEDE@@": esc(heat_lede(g)), "@@HEATROWS@@": heat_table_html(g),
@@ -1793,6 +1792,33 @@ def _hours_html(D, g, unit_pct):
             f'<div class="hgrid">{cells}</div>{legend}{htable}</section>')
 
 
+def sess_who(D, s):
+    """The first cell of a top session: its title over its project; on the central report, where titles never arrive, the
+    project as the report names it over its system (2026-10-13, row 22 of the site plan)."""
+    g = s.get("group")
+    if D.get("central") and g:
+        sy = s["project"]
+        g = g[len(sy) + 3:] if g.startswith(sy + " · ") else g
+        return f'<bdi class="st" dir="auto"><!--keep-->{esc(g)}<!--/keep--></bdi><bdi class="lat sp">{esc(sy)}</bdi>'
+    return f'<bdi class="st" dir="auto">{esc(s.get("title") or "بدون عنوان")}</bdi><bdi class="lat sp">{esc(s["project"])}</bdi>'
+
+
+def sess_head(D):
+    """The heading of that cell: «پروژه و سیستم» on the central report (the second word is swapped there), else «عنوان و پروژه»."""
+    return "<!--keep-->پروژه و <!--/keep-->پروژه" if D.get("central") and any(s.get("group") for s in D.get("top_sessions") or []) else "عنوان و پروژه"
+
+
+def _table_more(head, rows, n=5, cls="et"):
+    """A table of its first `n` rows, the rest behind «نمایش همه» (2026-10-13, row 25 of the site plan: ten rows of hex ids
+    in a row were not read). VT_JS opens it."""
+    if len(rows) <= n + 1:  # one row is not worth a button
+        return _table(head, rows, cls)
+    rows = rows[:n] + [r.replace("<tr", '<tr class="xr"', 1) for r in rows[n:]]
+    return (f'<div class="tmore">{_table(head, rows, cls)}'
+            f'<button type="button" class="tmb" aria-expanded="false" data-all="نمایش همه ({fa(len(rows))})" data-few="نمایش {fa(n)} ردیف نخست">'
+            f'نمایش همه ({fa(len(rows))})</button></div>')
+
+
 def _sessions_html(D, g, unit_pct):
     top = D.get("top_sessions") or []
     if not top or g["SYSV"]:
@@ -1801,16 +1827,15 @@ def _sessions_html(D, g, unit_pct):
     for i, s in enumerate(top):
         f0, l0 = T(s["first_activity"]), T(s["last_activity"])
         v = (P(s["est_pct_points"], 1), usd(s["cost_usd"])) if unit_pct and s.get("est_pct_points") is not None else (usd(s["cost_usd"]), "")
-        title = s.get("title") or "بدون عنوان"
         rows += f'''<div class="srow" data-tip="شناسهٔ کامل: {esc(s['session_id'])}">
- <div class="sk"><span class="rk">{fa(i + 1)}</span><span class="dot {g["pc"].get(s["project"], "so")}"></span><div class="sx"><bdi class="st" dir="auto">{esc(title)}</bdi><bdi class="lat sp">{esc(s["project"])}</bdi></div></div>
+ <div class="sk"><span class="rk">{fa(i + 1)}</span><span class="dot {g["pc"].get(s["project"], "so")}"></span><div class="sx">{sess_who(D, s)}</div></div>
  <div class="sv" data-label="از ظرفیت {CW()}"><b>{v[0]}</b><span>{v[1]}</span></div>
  <div class="sd" data-label="بازهٔ فعالیت">{jdm(f0)} {hm(f0)} ← {jdm(l0)} {hm(l0)}</div>
  <div class="sr" data-label="پاسخ‌ها">{fa(s["responses"])}</div>
  <div class="sa" data-label="سهم زیرعامل">{share(s["subagent_cost_share"])}</div>
  <code class="sid" dir="ltr">{esc(s["session_id"].split("-")[0])}</code></div>'''
     return (f'<section id="sessions"><h2>پرمصرف‌ترین نشست‌ها</h2><p class="lede">ده نشستی که در این بازه بیشترین مصرف را داشتند؛ فقط مصرف درون بازه شمرده شده است.</p>'
-            f'<div class="shead"><span>عنوان و پروژه</span><span>از ظرفیت {CW()}</span><span>بازهٔ فعالیت</span><span>پاسخ‌ها</span><span>زیرعامل</span><span>شناسه</span></div>{rows}</section>')
+            f'<div class="shead"><span>{sess_head(D)}</span><span>از ظرفیت {CW()}</span><span>بازهٔ فعالیت</span><span>پاسخ‌ها</span><span>زیرعامل</span><span>شناسه</span></div>{rows}</section>')
 
 
 def _cur_window_html(D):
@@ -3337,10 +3362,20 @@ def _eff_secs(D):
                            f'<td class="n">{dur(x["span_min"])}<small>{jdm(T(x["start"]))}، {hm(T(x["start"]))}</small></td>{_vcell(x.get("pct_points"), x["cost_usd"])}</tr>')
             return out
         tops = ""
-        if not sysv:
+        if not sysv:  # the ten costliest and the ten longest runs as one table, sorted either way (2026-10-13, row 23 of the site plan)
             hd = ["پروژه و نشست", "نوع و کار", "مدل", "مدت", "مصرف"]
-            tops = (f'<h3>ده اجرای پرمصرف</h3>{_table(hd, run_rows(A.get("top_cost") or []))}'
-                    f'<h3>ده اجرای طولانی</h3>{_table(hd, run_rows(A.get("top_span") or []))}')
+            runs, seen = [], set()
+            for x in (A.get("top_cost") or []) + (A.get("top_span") or []):
+                k = (x["session_id"], x["start"], x["end"], x.get("type"), x["model"])
+                if k not in seen:
+                    seen.add(k)
+                    runs.append(x)
+            if runs:
+                both = len(runs) < len(A.get("top_cost") or []) + len(A.get("top_span") or [])
+                tops = (f'<h3>پرمصرف‌ترین و طولانی‌ترین اجراها</h3><p class="note">ده اجرای پرمصرف و ده اجرای طولانی'
+                        + ("، که برخی در هر دو فهرست بودند" if both else "") + f'؛ {fa(len(runs))} اجرا.</p>'
+                        + _vtoggle([("c", "مصرف", _table(hd, run_rows(sorted(runs, key=lambda x: -x["cost_usd"])))),
+                                    ("s", "مدت", _table(hd, run_rows(sorted(runs, key=lambda x: -x["span_min"]))))], "مرتب بر اساس"))
             if "agents.csv" in (D.get("files") or []) and not D.get("served"):
                 tops += '<p class="note">فهرست همهٔ اجراها در فایل <a class="lat" href="agents.csv">agents.csv</a> کنار همین گزارش است.</p>'
         _add(f'<section id="agents"><h2>زیرعامل‌ها</h2><p class="lede">{esc(lede)}</p>' + (f'<p class="note">{esc(inh)}</p>' if inh else "")
@@ -3366,7 +3401,7 @@ def _eff_secs(D):
                   f'<td class="n">{tok(x["median_context"])}</td><td class="n">{tok(x["max_context"])}</td><td class="n">{fa(x["responses"])}</td>{_vcell(x.get("pct_points"), x["cost_usd"])}</tr>'
                   for x in C["sessions_high_rows"]]
             hs = (f'<h3>نشست‌های با زمینهٔ بلند</h3><p class="lede">{fa(C["sessions_high"])} نشست از {fa(C["sessions"])} نشست، میانهٔ زمینه‌شان بیش از {ktok(lt)} توکن بود؛ '
-                  f'پرمصرف‌ترین‌ها:</p>' + _table(["نشست و پروژه", "میانهٔ زمینه", "بیشترین", "پاسخ", "مصرف"], hr))
+                  f'پرمصرف‌ترین‌ها:</p>' + _table_more(["نشست و پروژه", "میانهٔ زمینه", "بیشترین", "پاسخ", "مصرف"], hr))
         elif C.get("sessions"):
             hs = f'<p class="note">{fa(C["sessions_high"])} نشست از {fa(C["sessions"])} نشست، میانهٔ زمینه‌شان بیش از {ktok(lt)} توکن بود.</p>'
         if CM.get("count"):
@@ -3383,7 +3418,7 @@ def _eff_secs(D):
             kind = ("زیرعامل" + (f" {L(r['agent_type'])}" if r.get("agent_type") else "")) if r["sub"] else "نشست اصلی"
             trs.append(f'<tr><td class="n">{jdm(T(r["at"]))}، {hm(T(r["at"]))}</td>{who}<td>{L(r["model"])}<small>{kind}{"، سریع" if r.get("fast") else ""}</small></td>'
                        f'<td class="n">{tok(r["context"])}</td><td class="n">{tok(r["output"])}</td>{_vcell(r.get("pct_points"), r["cost_usd"])}</tr>')
-        tr = _table(["زمان"] + ([] if sysv else ["پروژه و نشست"]) + ["مدل", "زمینه", "خروجی", "مصرف"], trs)
+        tr = _table_more(["زمان"] + ([] if sysv else ["پروژه و نشست"]) + ["مدل", "زمینه", "خروجی", "مصرف"], trs)
         _add(f'<section id="context"><h2>اندازهٔ زمینه</h2><p class="lede">{esc(lede)}</p>{lg}{rows}{hs}'
                     f'<h3>فشرده‌سازی زمینه</h3><p class="lede">{esc(cm)}</p><h3>گران‌ترین پاسخ‌ها</h3>{tr}</section>')
 
@@ -3560,6 +3595,16 @@ details.pmore{margin:4px 0 10px}details.pmore>summary{cursor:pointer;font-weight
 .vt button{font:inherit;font-size:.82rem;line-height:1.5;padding:3px 13px;border-radius:999px;border:1px solid var(--tb-line);background:var(--surface);color:var(--tb-ink);cursor:pointer}
 .vt button:hover{background:var(--tb-hover)}.vt button.on{background:var(--tb-on);border-color:var(--tb-on);color:var(--tb-on-ink)}
 .vp[hidden]{display:none}
+.tmore:not(.open) tr.xr{display:none}
+.tmb{font:inherit;font-size:.84rem;line-height:1.5;margin:8px 0 2px;padding:3px 14px;border-radius:999px;border:1px solid var(--tb-line);background:var(--surface);color:var(--tb-ink);cursor:pointer}
+.tmb:hover{background:var(--tb-hover)}
+details.fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px}
+details.fold>summary::-webkit-details-marker{display:none}
+details.fold>summary::before{content:"◂";color:var(--muted);font-size:.9rem;width:1em;flex:none}
+details.fold[open]>summary::before{content:"▾"}
+details.fold>summary h2{margin:0}
+details.fold[open]>summary{margin-bottom:10px}
+@media print{.tmore tr.xr{display:table-row}.tmb{display:none}}
 @media print{.vt{display:none}.vp[hidden]{display:block}}
 </style>"""
 
@@ -3567,7 +3612,11 @@ VT_JS = r"""<script>(function(){document.addEventListener("click",function(e){va
 var box=b.parentNode,ps=box.nextElementSibling,v=b.getAttribute("data-v");
 [].forEach.call(box.querySelectorAll("button[data-v]"),function(x){var on=x===b;x.classList.toggle("on",on);x.setAttribute("aria-pressed",on?"true":"false")});
 if(ps)[].forEach.call(ps.children,function(p){p.hidden=p.getAttribute("data-v")!==v});
-try{window.dispatchEvent(new Event("resize"))}catch(err){}})})();</script>"""
+try{window.dispatchEvent(new Event("resize"))}catch(err){}});
+document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest("button.tmb");if(!b)return;
+var o=b.parentNode.classList.toggle("open");b.textContent=b.getAttribute(o?"data-few":"data-all");b.setAttribute("aria-expanded",o?"true":"false")});
+window.addEventListener("beforeprint",function(){[].forEach.call(document.querySelectorAll("details.fold"),function(d){d.open=true})});
+})();</script>"""
 
 TAB_JS = r"""<script>(function(){
 var bar=document.querySelector(".tabbar");if(!bar)return;
@@ -3653,6 +3702,21 @@ def _kid_key(tag, a):
     return a.get("id") or "callout"
 
 
+# The method tab's sections, closed under a heading of what they answer (2026-10-13, row 31 of the site plan: seventeen
+# items in a row were not read); «اعتبار این گزارش» stays open.
+FOLD = {"cost": "هزینه و ظرفیت چگونه حساب می‌شود", "method": "روش شمارش", "eff-method": "روش تحلیل کارایی",
+        "files": "فایل‌های تولیدشده", "tech": "جزئیات فنی"}
+
+
+def _mfold(h, sid):
+    """A section of the method tab inside a closed <details> whose summary is FOLD's heading (its own h2 goes)."""
+    if sid not in FOLD:
+        return h
+    m = re.match(r'(<section\b[^>]*>)\s*(<h2>.*?</h2>)?', h, re.S)
+    head = m.group(1).replace("<section", '<section data-fold="1"', 1)
+    return f'{head}<details class="fold"><summary><h2>{FOLD[sid]}</h2></summary>{h[m.end():-len("</section>")]}</details></section>'
+
+
 def tabify(page, D):
     """Split a rendered report page into the topic tabs: the header and the window bar stay above the tab bar, every other
     block goes to the tab of its section, and the efficiency sections join the tabs they belong to."""
@@ -3685,6 +3749,7 @@ def tabify(page, D):
         body = "".join(h for sid in ids for h in blocks.pop(sid, []))
         if k == "method":
             body += "".join(h for hs in blocks.values() for h in hs)  # anything not placed above
+            body = re.sub(r'<section\b[^>]*\bid="([a-z-]+)"[^>]*>.*?</section>', lambda m: _mfold(m.group(0), m.group(1)), body, flags=re.S)
         if not body.strip():
             continue
         t = f"<!--keep-->{esc(title)}<!--/keep-->" if k == "funds" else esc(title)  # a project here, not a system
@@ -3987,7 +4052,7 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 @@IF_sessions@@<section id="sessions">
 <h2>پرمصرف‌ترین نشست‌ها</h2>
 <p class="lede">@@SESSNOTE@@</p>
-<div class="shead"><span>عنوان و پروژه</span><span>@@COLU@@</span><span>بازهٔ فعالیت</span><span>پاسخ‌ها</span><span>زیرعامل</span><span>شناسه</span></div>
+<div class="shead"><span>@@SESSHEAD@@</span><span>@@COLU@@</span><span>بازهٔ فعالیت</span><span>پاسخ‌ها</span><span>زیرعامل</span><span>شناسه</span></div>
 @@SESS@@
 </section>@@/IF@@
 

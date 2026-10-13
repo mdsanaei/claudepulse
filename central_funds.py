@@ -7,13 +7,17 @@ which is kept on the server only, or be left out of the central report («کنا
 does on a system. A project given the same name on two systems is counted as one. The owner sees and sets every system's
 projects there; a viewer of one system (central_access, `scope`) sees and sets only that system's.
 
+A system can name its own projects (2026-10-13, row 35 of the site plan): `central_sync.py --name LOCAL PUBLIC` keeps
+the public name on the system and sends only it, beside the project's hash (table project_sent_name). The report shows
+it in place of «پروژهٔ n»; a name given on /projects comes first.
+
 The report's tab «پروژه‌ها» (`funds` in the data, built by the engine's funds_block with `group_of` = the project's name)
 gives each project's share of the usage and its % of the weekly limit. Until 2026-10-08 this module also split the usage by
 funding source, with rules per system and per account; the owner dropped that layer: he works out who pays from the
 projects' shares himself.
 
 Settings: DIR/funds.json ({"projects": {"<system>|<project hash>": {name, exclude}}}). Tables in the central ledger:
-session_projects (system, session, project hash) and project_alias.
+session_projects (system, session, project hash), project_alias and project_sent_name.
 """
 import json
 import os
@@ -31,6 +35,12 @@ MARK = [" · کنارگذاشته"]  # central_server.MARK, set again by its set
 def ensure_schema(conn):
     conn.execute("CREATE TABLE IF NOT EXISTS session_projects (system TEXT, session TEXT, pid TEXT, PRIMARY KEY (system, session))")
     conn.execute("CREATE TABLE IF NOT EXISTS project_alias (system TEXT, pid TEXT, num INTEGER, PRIMARY KEY (system, pid))")
+    conn.execute("CREATE TABLE IF NOT EXISTS project_sent_name (system TEXT, pid TEXT, name TEXT, PRIMARY KEY (system, pid))")
+
+
+def sent_names(conn):
+    """{(system, project hash): the name the system gave it}."""
+    return {(sy, p): n for sy, p, n in conn.execute("SELECT system, pid, name FROM project_sent_name")}
 
 
 # ---------------------------------------------------------------- settings
@@ -78,6 +88,7 @@ class Resolver:
         self.mark = mark
         self.smap = {(sy, s): p for sy, s, p in conn.execute("SELECT system, session, pid FROM session_projects")}
         self.alias = {(sy, p): n for sy, p, n in conn.execute("SELECT system, pid, num FROM project_alias")}
+        self.sent = sent_names(conn)
         self.pname = {tuple(k.split(SEP, 1)): str(v.get("name")).strip() for k, v in c["projects"].items()
                       if SEP in k and str(v.get("name") or "").strip()}
 
@@ -85,12 +96,13 @@ class Resolver:
         return proj[:-len(self.mark)] if proj.endswith(self.mark) else proj
 
     def sub(self, r):
-        """The owner's name for the project (the same name on two systems is one project), else «SYS · پروژهٔ n»."""
+        """The owner's name for the project (the same name on two systems is one project), else the system's own name for it,
+        else «SYS · پروژهٔ n»."""
         sy = self.base(r["proj"])
         pid = self.smap.get((sy, r["sess"]))
         if not pid:
             return f"{sy} · پروژهٔ نامعلوم"
-        return self.pname.get((sy, pid)) or f"{sy} · پروژهٔ {rr.fa(self.alias.get((sy, pid), 0))}"
+        return self.pname.get((sy, pid)) or self.sent.get((sy, pid)) or f"{sy} · پروژهٔ {rr.fa(self.alias.get((sy, pid), 0))}"
 
 
 # ---------------------------------------------------------------- receiving a system's session map
@@ -122,6 +134,22 @@ def store_session_projects(conn, system, rows):
     return len(changed), first
 
 
+def store_sent_names(conn, system, rows):
+    """Inside the caller's transaction: the names a system gives its projects, [project hash, name], replacing what it sent
+    before. Returns whether anything changed."""
+    if not isinstance(rows, list) or any(not isinstance(r, list) or len(r) != 2 or not all(isinstance(x, str) for x in r)
+                                         or not 0 < len(r[0]) <= 64 or not 0 < len(r[1].strip()) <= 60 for r in rows):
+        raise ValueError("project_names: each row must be [project hash, name of at most 60 characters]")
+    ensure_schema(conn)
+    new = {p: n.strip() for p, n in rows}
+    old = {p: n for p, n in conn.execute("SELECT pid, name FROM project_sent_name WHERE system=?", (system,))}
+    if new == old:
+        return False
+    conn.execute("DELETE FROM project_sent_name WHERE system=?", (system,))
+    conn.executemany("INSERT INTO project_sent_name VALUES (?,?,?)", [(system, p, n) for p, n in sorted(new.items())])
+    return True
+
+
 # ---------------------------------------------------------------- the panel
 def projects_overview(conn, now):
     """Every project of every system, for the panel: sessions, first and last use, its share of its system's usage in the last
@@ -132,6 +160,7 @@ def projects_overview(conn, now):
     pricer.learn(conn)
     smap = {(sy, s): p for sy, s, p in conn.execute("SELECT system, session, pid FROM session_projects")}
     alias = {(sy, p): n for sy, p, n in conn.execute("SELECT system, pid, num FROM project_alias")}
+    sent = sent_names(conn)
     lo30 = now - timedelta(days=30)
     out, sys_tot = {}, {}
     q = ("SELECT project, session, model, speed, substr(ts,1,10), SUM(input), SUM(output), SUM(cache_write_5m), SUM(cache_write_1h), "
@@ -142,7 +171,7 @@ def projects_overview(conn, now):
         key = (sy, pid)
         c, _ = pricer.cost(model, i, o, w5, w1, rd, speed)
         dd = datetime.strptime(d, "%Y-%m-%d")
-        e = out.setdefault(key, {"system": sy, "pid": pid, "num": alias.get(key), "sessions": set(), "responses": 0, "first": a, "last": b,
+        e = out.setdefault(key, {"system": sy, "pid": pid, "num": alias.get(key), "sent": sent.get(key), "sessions": set(), "responses": 0, "first": a, "last": b,
                                  "cost": 0.0, "cost30": 0.0, "client_excluded": False})
         t = sys_tot.setdefault(sy, [0.0, 0.0])
         e["sessions"].add(sess)
@@ -253,7 +282,7 @@ def _timeline_html(sy, ps, TL, c):
     for e in ps:
         k = f"{sy}{SEP}{e['pid']}" if e["pid"] else ""
         cfg = c["projects"].get(k) or {}
-        pr = {"k": k, "alias": f"پروژهٔ {fa(e['num'] or 0)}" if e["pid"] else "پروژهٔ نامعلوم", "name": cfg.get("name") or "",
+        pr = {"k": k, "alias": f"پروژهٔ {fa(e['num'] or 0)}" if e["pid"] else "پروژهٔ نامعلوم", "name": cfg.get("name") or "", "dn": e.get("sent") or "",
               "ex": bool(cfg.get("exclude")), "cex": bool(e["client_excluded"]), "v": {}, "s": {}, "ns": {}}
         for key, _, n in SPANS:
             r = TL[key]["rows"].get((sy, e["pid"]))
@@ -288,11 +317,13 @@ document.addEventListener("scroll",hide,{passive:true});
 var NAME={},EXC={};
 document.querySelectorAll("input[data-k]").forEach(function(i){NAME[i.getAttribute("data-k")]=i});
 document.querySelectorAll("input[data-kx]").forEach(function(i){EXC[i.getAttribute("data-kx")]=i});
+document.querySelectorAll("button.oldt").forEach(function(b){b.addEventListener("click",function(){
+ var o=b.closest("tbody").classList.toggle("open");b.setAttribute("aria-expanded",o?"true":"false")})});
 var SPAN="30";
 function draw(box){
  var D=JSON.parse(box.querySelector(".tld").textContent),S=D.spans[SPAN],n=S.cols.length,G={},order=[];
  D.projects.forEach(function(p){
-  var nm=NAME[p.k]?NAME[p.k].value.trim():p.name,lab=nm||p.alias,ex=p.cex||(EXC[p.k]?EXC[p.k].checked:p.ex);
+  var nm=NAME[p.k]?NAME[p.k].value.trim():p.name,lab=nm||p.dn||p.alias,ex=p.cex||(EXC[p.k]?EXC[p.k].checked:p.ex);
   var g=G[lab];if(!g){g=G[lab]={lab:lab,ex:true,v:[],s:[],ns:0,all:0,members:[]};for(var i=0;i<n;i++){g.v.push(0);g.s.push(0)}order.push(g)}
   g.ex=g.ex&&ex;g.members.push(nm?p.alias:"");g.keys=(g.keys||[]).concat(p.k);g.ns+=p.ns[SPAN];
   for(var i=0;i<n;i++){g.v[i]+=p.v[SPAN][i];g.s[i]+=p.s[SPAN][i]}
@@ -343,6 +374,9 @@ Object.keys(EXC).forEach(function(k){EXC[k].addEventListener("change",all)});
 
 PANEL_CSS = """<style>
 .fp-intro{color:var(--ink2);font-size:.93rem;margin:0 0 16px}
+td.al small.hint{display:block;font-size:.78rem}
+tbody.oldp tr:not(.oldb){display:none}tbody.oldp.open tr{display:table-row}
+button.oldt{font:inherit;font-size:.85rem;padding:4px 14px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--ink2);cursor:pointer}
 .fp-msg{border-radius:10px;padding:10px 16px;margin:0 0 16px;font-weight:600}
 .fp-msg.ok{background:var(--ok-bg);color:var(--ok)}.fp-msg.err{background:var(--crit-bg);color:var(--crit)}
 input[type=text],select{font:inherit;font-size:.9rem;padding:4px 8px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--ink);max-width:100%}
@@ -422,8 +456,17 @@ def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
         if not ps:
             continue
         ps.sort(key=lambda e: e["last"] or "", reverse=True)
-        prow = ""
+        # projects with no usage in the last 30 days go behind «n پروژهٔ قدیمی‌تر» (2026-10-13, row 34 of the site plan);
+        # their fields stay in the form, so saving keeps them
+        recent = lambda e: not e["pid"] or bool(e["last"] and eng.local(e["last"]) >= now - timedelta(days=30))
+        ps.sort(key=lambda e: not recent(e))
+        nold = sum(1 for e in ps if not recent(e)) if any(recent(e) for e in ps) else 0
+        prow, split = "", False
         for e in ps:
+            if nold and not split and not recent(e):
+                split = True
+                prow += ('</tbody><tbody class="oldp"><tr class="oldb"><td colspan="7"><button type="button" class="oldt" aria-expanded="false">'
+                         f'{fa(nold)} پروژهٔ قدیمی‌تر، بی‌مصرف در ۳۰ روز اخیر</button></td></tr>')
             if not e["pid"]:
                 prow += (f'<tr class="off"><td>پروژهٔ نامعلوم</td><td colspan="2" class="hint">نشست‌هایی که سیستم هنوز پروژه‌شان را نفرستاده است '
                          f'(ابزار ارسال آن سیستم کهنه است، یا هنوز نوبت ارسالش نرسیده)</td>'
@@ -436,8 +479,10 @@ def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
             excl = ('<span class="hint">روی خود سیستم کنار گذاشته شده است</span>' if e["client_excluded"] and not r.get("exclude")
                     else f'<label><input type="checkbox" name="pex_{j}" data-kx="{esc(key)}" value="1"{" checked" if r.get("exclude") else ""}> کنار گذاشته شود</label>')
             prow += (f'<tr{" class=off" if r.get("exclude") or e["client_excluded"] else ""}><td class="al"><input type="hidden" name="pkey_{j}" value="{esc(key)}">'
-                     f'<span><b class="ch" data-kc="{esc(key)}"></b>پروژهٔ {fa(e["num"] or 0)}</span></td>'
-                     f'<td><input type="text" class="nm" name="pname_{j}" data-k="{esc(key)}" value="{esc(r.get("name") or "")}" maxlength="60" placeholder="نام در گزارش"></td>'
+                     f'<span><b class="ch" data-kc="{esc(key)}"></b>پروژهٔ {fa(e["num"] or 0)}</span>'
+                     + (f'<small class="hint">نام از سیستم: <bdi>{esc(e["sent"])}</bdi></small>' if e.get("sent") else "") + '</td>'
+                     f'<td><input type="text" class="nm" name="pname_{j}" data-k="{esc(key)}" value="{esc(r.get("name") or "")}" maxlength="60" '
+                     f'placeholder="{esc(e.get("sent") or "نام در گزارش")}"></td>'
                      f'<td>{excl}</td><td class="n">{fa(e["sessions"])}</td>'
                      f'<td class="n">{rr.jdm(first)} تا {rr.jdm(last)}</td><td><span class="spark">{spark}</span></td>'
                      f'<td class="n"><span class="sh" style="width:{e["share30"] * 60:.0f}px"></span>{rr.share(e["share30"])}'

@@ -589,6 +589,33 @@ def store_excluded(system, rows, nproj, nbytes=0, client=None):
     return len(new)
 
 
+def store_names(system, rows, nbytes=0, client=None):
+    """The names a system gives its own projects (2026-10-13, row 35 of the site plan, central_sync.py --name): the report
+    shows them in place of «پروژهٔ n», after any name given on /projects."""
+    with rs.LOCK:
+        conn = eng.open_ledger(rs.LEDGER[0])
+        try:
+            ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            changed = cf.store_sent_names(conn, system, rows)
+            st = json.loads((conn.execute("SELECT value FROM meta WHERE key=?", ("push:" + system,)).fetchone() or ["{}"])[0])
+            st["project_names"] = len(rows)
+            note_push(st, nbytes, client)
+            conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("push:" + system, json.dumps(st)))
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+    with PUSH_LOCK:
+        PUSH["seq"] += 1
+        if changed:  # a name is on every page that shows the project
+            PUSH["snap"] = True
+            PUSH["min_ts"] = "2000-01-01T00:00:00.000Z"
+    return len(rows)
+
+
 def store_projects(system, rows, nbytes=0, client=None):
     """A system's sessions with the hash of their project (2026-10-07): which sessions are one project, for the page /projects and
     the tab «پروژه‌ها». A session of a project left out on /projects is filed as left out at once."""
@@ -1329,6 +1356,8 @@ class Handler(rs.Handler):
                 n = store_excluded(role[1], p.get("rows") or [], p.get("projects"), nb, p.get("client"))
             elif p.get("table") == "session_projects":
                 n = store_projects(role[1], p.get("rows") or [], nb, p.get("client"))
+            elif p.get("table") == "project_names":
+                n = store_names(role[1], p.get("rows") or [], nb, p.get("client"))
             elif p.get("table") not in TABLES:
                 raise ValueError("table")
             else:

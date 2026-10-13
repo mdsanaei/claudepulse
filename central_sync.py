@@ -5,6 +5,7 @@
   python central_sync.py --dry-run                        (count what would be sent, and write one sample batch to data/)
   python central_sync.py --projects                       (this system's projects, and which are left out of the central report)
   python central_sync.py --exclude NAME [NAME ...]        (leave these projects out of the central report; --include undoes it)
+  python central_sync.py --name LOCAL "PUBLIC"             (the name the central report shows for a project; "" takes it back)
 
 What leaves this computer: one row per API response (time, model, token counts, effort, skill and agent type), tool calls
 (tool name, error flag, lines changed), subagent runs (type and requested model), compactions and API errors, refused
@@ -17,7 +18,9 @@ each account's limit apart (2026-10-07).
 Each session also goes with a salted hash of its project (session_projects, 2026-10-07): never the project's name, only
 which sessions belong to one project, so the server's page «نام‌گذاری پروژه‌ها» can show this system's projects under
 aliases like «پروژهٔ ۳», tell them apart by when and how much they were used, name them or leave one out, and the
-report give each project's share. The name stays on this computer.
+report give each project's share. The name stays on this computer, unless it is given a public name here (--name, 2026-10-13):
+then only that public name is sent, beside the project's hash, and the central report shows it in place of «پروژهٔ n» (a
+name the owner gives on the server's page comes first). The local name never leaves this computer.
 
 A project left out (--exclude, for work that has nothing to do with what the central report is for) is still sent, as
 numbers like the rest, together with the hashed list of its sessions: the account's weekly limit counts it, so the server
@@ -129,6 +132,20 @@ def excluded_sessions(conn, cfg, an):
         for t in ("responses", "tool_calls", "agent_runs", "session_events", "limit_events"):
             sess.update(r[0] for r in conn.execute(f"SELECT DISTINCT session FROM {t} WHERE project IN ({q})", sorted(slugs)) if r[0])
     return sorted(an.h(x) for x in sess), len(slugs)
+
+
+def named(conn, cfg):
+    """({slug: public name}, local names not found) of the projects given a public name with --name, matched like --exclude."""
+    want = {str(k): str(v).strip() for k, v in (cfg.get("names") or {}).items() if str(v).strip()}
+    names = eng.project_names(conn)
+    out, found = {}, set()
+    for local, public in want.items():
+        lo = local.lower()
+        for sl, n in names.items():
+            if lo in (n.lower(), eng.dashed(n).lower(), sl.lower()):
+                out[sl] = public
+                found.add(local)
+    return out, [x for x in want if x not in found]
 
 
 def session_projects(conn, an):
@@ -260,6 +277,26 @@ def sync(cfg, ledger, dry_run=False):
                 raise RuntimeError(f"server refused session_projects: {res}")
             conn.executemany("INSERT OR REPLACE INTO central_sent VALUES ('session_projects',?,?,'9999')", part)
             sent["session_projects"] = sent.get("session_projects", 0) + len(part)
+        # the public names given with --name, all of them, only when they change (an older server answers 400 and they wait)
+        pub, _ = named(conn, cfg)
+        rows = [[an.h(sl), n] for sl, n in sorted(pub.items())]
+        stamp = hashlib.sha256(json.dumps([rows, cfg["url"]]).encode()).hexdigest()
+        old = conn.execute("SELECT value FROM meta WHERE key='central_names'").fetchone()
+        if dry_run:
+            sent["project_names"] = len(rows)
+        elif (rows or old) and (not old or old[0] != stamp):
+            try:
+                res = post(cfg, {"version": 1, "table": "project_names", "rows": rows})
+            except urllib.error.HTTPError as e:
+                if e.code != 400:
+                    raise
+                res = None
+                sent["project_names_not_taken"] = len(rows)
+            if res is not None:
+                if not res.get("ok"):
+                    raise RuntimeError(f"server refused project_names: {res}")
+                conn.execute("INSERT OR REPLACE INTO meta VALUES ('central_names', ?)", (stamp,))
+                sent["project_names"] = len(rows)
         for table in TABLES:
             for rows, top, marks in batches(conn, table, an, since):
                 if dry_run:
@@ -293,6 +330,8 @@ def main(argv=None):
     ap.add_argument("--projects", action="store_true", help="list this system's projects and which are left out of the central report")
     ap.add_argument("--exclude", nargs="+", metavar="NAME", help="leave these projects out of the central report")
     ap.add_argument("--include", nargs="+", metavar="NAME", help="count these projects in the central report again")
+    ap.add_argument("--name", nargs=2, action="append", metavar=("LOCAL", "PUBLIC"),
+                    help='the name the central report shows for a project (only PUBLIC is sent); PUBLIC "" takes it back')
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--ledger", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
@@ -309,8 +348,21 @@ def main(argv=None):
         save_config(cfg)
         say(f"saved {CONFIG_FILE}")
         return 0
-    if a.exclude or a.include or a.projects:
+    if a.exclude or a.include or a.projects or a.name:
         cfg = load_config() or {}
+        if a.name:
+            nm = dict(cfg.get("names") or {})
+            for local, public in a.name:
+                public = public.strip()
+                if len(public) > 60:
+                    print(f"a public name may have at most 60 characters: {public!r}")
+                    return 2
+                if public:
+                    nm[local] = public
+                else:
+                    nm.pop(local, None)
+            cfg["names"] = nm
+            save_config(cfg)
         ex = [x for x in (cfg.get("exclude") or [])]
         for x in a.exclude or []:
             if x.lower() not in {y.lower() for y in ex}:
@@ -323,15 +375,18 @@ def main(argv=None):
         conn = eng.open_ledger(a.ledger or eng.LEDGER)
         try:
             slugs, missing = excluded(conn, cfg)
+            pub, nmissing = named(conn, cfg)
             names = eng.project_names(conn)
             counts = dict(conn.execute("SELECT project, count(*) FROM responses GROUP BY project"))
         finally:
             conn.close()
         print("projects (responses in the ledger; [left out] = not counted in the central report):")
         for sl, n in sorted(names.items(), key=lambda kv: kv[1].lower()):
-            print(f"  {'[left out] ' if sl in slugs else '           '}{n}  ({counts.get(sl, 0):,})")
+            print(f"  {'[left out] ' if sl in slugs else '           '}{n}  ({counts.get(sl, 0):,})" + (f"  -> shown as {pub[sl]!r}" if sl in pub else ""))
         for x in missing:
             print(f"  no project named {x!r} here yet; it will be left out once it appears")
+        for x in nmissing:
+            print(f"  no project named {x!r} here yet; its public name goes once it appears")
         return 0
     cfg = load_config()
     if not cfg or not cfg.get("url") or not cfg.get("key"):
