@@ -130,6 +130,7 @@ WBAR_CSS = """<style>
 .wb-hero>div{flex:1 1 15em;display:flex;flex-direction:column;line-height:1.35;min-width:0}
 .wb-big{font-size:2.15rem;font-weight:800;white-space:nowrap;font-variant-numeric:tabular-nums}
 .wb-sub{font-size:.84rem;color:var(--ink2);margin-top:2px}
+.wb-cost{font-size:.88rem;font-weight:600;color:var(--ink);margin-top:3px}
 .wb-use .wb-big{color:var(--ink)}.wb-use.ok .wb-big{color:var(--s3)}.wb-use.warning .wb-big{color:var(--s4)}.wb-use.critical .wb-big{color:var(--crit)}
 .wb-meter{position:relative;display:block;height:6px;border-radius:3px;background:var(--grid);margin:6px 0 2px;max-width:22em}
 .wb-meter i{position:absolute;top:0;bottom:0;inset-inline-start:0;border-radius:3px;background:var(--ink2)}
@@ -296,7 +297,18 @@ def week_usage(g, D):
     if at_reset is not None and not past:
         sub.append(f"پیش‌بینی تا بازنشانی {fa(at_reset, 1)}٪")
     return {"label": "مصرف پایان پنجره (برآورد)" if past else "مصرف کنونی (برآورد)", "value": f"{fa(now_pct, 1)}٪",
-            "meter": now_pct, "cls": g["vclass"] if g["vclass"] in ("ok", "warning", "critical") else "", "sub": " · ".join(sub)}
+            "meter": now_pct, "cls": g["vclass"] if g["vclass"] in ("ok", "warning", "critical") else "", "sub": " · ".join(sub),
+            "cost": cost_line(D.get("subscription") or {}, "پنجره" if past else "هفته")}
+
+
+def cost_line(SB, word):
+    """«۴۰ از ۴۶ دلار هزینهٔ اشتراک این هفته», under the usage figure of the window bar (2026-10-13, row 7 of the site plan:
+    the section «هزینهٔ واقعی» left the summary tab for the method tab). Nothing without a price."""
+    if SB.get("per_pct_usd") is None or SB.get("period_cost_usd") is None or SB.get("used_pct") is None:
+        return ""
+    used, cap, per, cost = SB["used_pct"], SB["capacity_pct"], SB["per_pct_usd"], SB["period_cost_usd"]
+    u = min(used, cap) * per if used <= cap else cost
+    return f"{fa(u, 0 if cost >= 10 else 2)} از {usd(cost)} هزینهٔ اشتراک این {word}"
 
 
 def period_usage(D, plabel, cap):
@@ -317,7 +329,8 @@ def period_usage(D, plabel, cap):
     else:
         label, keep = (f"مصرف «{only}» از ظرفیت این {plabel}" if only else f"مصرف از ظرفیت این {plabel}"), False
     return {"label": label, "keep": keep, "value": f"{fa(pts, 1)}٪", "meter": pts,
-            "sub": f"معادل {fa(weeks or 0, 2)} هفتهٔ پر، از ظرفیت {fa(cap / 100, 2)} هفته{extra}"}
+            "sub": f"معادل {fa(weeks or 0, 2)} هفتهٔ پر، از ظرفیت {fa(cap / 100, 2)} هفته{extra}",
+            "cost": cost_line(D.get("subscription") or {}, plabel)}
 
 
 def cd_text(seconds):
@@ -364,7 +377,8 @@ def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None, usage=None
             meter = f'<span class="wb-meter"><i style="width:{min(max(usage["meter"], 0), 100):.1f}%"></i></span>'
         use = (f'<div class="wb-use {esc(usage.get("cls") or "")}"><span class="wb-k">{"<!--keep-->" + esc(usage["label"]) + "<!--/keep-->" if usage.get("keep") else esc(usage["label"])}</span>'
                f'<span class="wb-big">{esc(usage["value"])}</span>{meter}'
-               + (f'<span class="wb-sub">{esc(usage["sub"])}</span>' if usage.get("sub") else "") + '</div>')
+               + (f'<span class="wb-sub">{esc(usage["sub"])}</span>' if usage.get("sub") else "")
+               + (f'<span class="wb-cost">{esc(usage["cost"])}</span>' if usage.get("cost") else "") + '</div>')
     return (f'{WBAR_CSS}<div class="wbar {state}" data-s="{a:%Y-%m-%dT%H:%M:%S}" data-e="{be:%Y-%m-%dT%H:%M:%S}" data-until="{esc(until)}" '
             f'role="group" aria-label="مصرف و زمان مانده">'
             f'<div class="wb-hero">{use}<div class="wb-cd"><span class="wb-k">{key}</span><span class="wb-big">{val}</span>{tl}'
@@ -1166,27 +1180,12 @@ def _report_page(D):
         chart["fine"] = [[ms(t), v] for t, v in fine]
     pace_note = meter_pace_html(fine, ws, we, gen, g["RS_AT"], now_pct, past)
 
-    # ---- tiles
+    # ---- tiles: only what the window bar above does not say (2026-10-13, row 5 of the site plan: the official number, the
+    # estimate, the forecast and the time left are all in the bar)
     def tile(label, value, sub, cls=""):
         return f'<div class="tile {cls}"><div class="tl">{label}</div><div class="tv">{value}</div><div class="ts">{sub}</div></div>'
     tiles = ""
-    if O:
-        if past:
-            tiles += tile("آخرین عدد رسمی این پنجره", P(O["percent"]), f"{jfull(fetched)}، ساعت {hm(fetched)}")
-        else:
-            fresh = "stale" if age_min > 180 else ("aging" if age_min > 30 else "")
-            tiles += tile("عدد رسمی کل حساب (همهٔ دستگاه‌ها)", P(O["percent"]), f"ساعت {hm(fetched)} | {dur(age_min)} پیش", fresh)
-    else:
-        tiles += tile("عدد رسمی کل حساب (همهٔ دستگاه‌ها)", "—", "برای این پنجره دریافت نشد", "stale")
-    if ST == "past":
-        if rate and now_pct is not None:
-            tiles += tile("برآورد مصرف کل پنجره", P(now_pct, 1), f"{usd(tot.get('api_usd', cost_total))} (معادل API) ÷ ضریب تبدیل" + ("، ضریب از پنجرهٔ دیگر" if fallback else ""))
-        else:
-            tiles += tile(VAL(), usd(cost_total), f"{fa(tot['responses'])} پاسخ، {fa(tot['sessions'])} نشست")
-        tiles += tile("پایان پنجره", f"{hm(we)}", f"{jfull(we)} | بازنشانی انجام شده")
-    elif ST != "none":
-        tiles += tile("برآورد اکنون", P(now_pct, 1), "عدد رسمی + مصرف ثبت‌شدهٔ پس از آن", "crit" if ST == "over" else "")
-        tiles += tile("پیش‌بینی در بازنشانی", P(at_reset, 1), f"ساعت {hm(we)} {jfull(we)}", "crit" if at_reset > 100 else "")
+    if ST not in ("past", "none"):
         if ST == "critical":
             gm = (we - hit).total_seconds() / 60
             tiles += tile("رسیدن به ۱۰۰٪", hm(hit), f"{jfull(hit)} | حدود {dur(gm)} پیش از بازنشانی", "crit")
@@ -1195,8 +1194,7 @@ def _report_page(D):
         else:
             tiles += tile("رسیدن به ۱۰۰٪", "تا بازنشانی نمی‌رسد", "با آهنگ فعلی")
         tiles += tile("آهنگ مصرف", f"{fa(burn, 1)}٪ در روز", "میانگین ۲۴ ساعت گذشته" + (f" | حداکثر مجاز {fa(need, 1)}٪" if need and ST == "critical" else ""))
-    if ST != "past":
-        tiles += tile("زمان باقی‌مانده", f"{fa(hours_left, 1)} ساعت", f"تا بازنشانی، {jfull(we)} ساعت {hm(we)}")
+    tiles = f'<div class="tiles two">{tiles}</div>' if tiles else ""
 
     # ---- projects
     prows = ""
@@ -1302,8 +1300,7 @@ def _report_page(D):
     for sid, k in keep.items():
         page = re.sub(rf"@@IF_{sid}@@(.*?)@@/IF@@", (lambda m: m.group(1)) if k else (lambda m: ""), page, flags=re.S)
     cj = json.dumps(chart, ensure_ascii=False).replace("</", "<\\/")
-    rep = {"@@DATA@@": cj, "@@HEADSUB@@": head_sub, "@@ST@@": g["vclass"], "@@VICON@@": ICON, "@@VLABEL@@": g["vlabel"],
-           "@@VT@@": esc(g["VT"]), "@@VB@@": esc(g["VB"]), "@@TILES@@": tiles, "@@CALIB@@": esc(g["calib"]), "@@PACENOTE@@": pace_note,
+    rep = {"@@DATA@@": cj, "@@HEADSUB@@": head_sub, "@@VLINE@@": verdict_line(g["vclass"], vline_text(g)), "@@TILES@@": tiles, "@@CALIB@@": esc(g["calib"]), "@@PACENOTE@@": pace_note,
            "@@PHEAD@@": phead, "@@PROJECTS@@": prows, "@@PTOT@@": ptot, "@@PREV@@": esc(g["prevline"]), "@@PBARS@@": esc(pbars), "@@MODELS@@": mrows,
            "@@MODELNOTE@@": mnote, "@@DAYROWS@@": drows, "@@HOURROWS@@": hrows, "@@SESS@@": srows, "@@SESSNOTE@@": esc(g["sess_label"]),
            "@@METHOD@@": method, "@@FILES@@": files, "@@TECH@@": techh, "@@PEAKTXT@@": esc(g["peak_txt"]),
@@ -1331,6 +1328,23 @@ def _report_page(D):
 
 
 # ---------------------------------------------------------------- HTML pieces shared by the weekly and the monthly page
+def verdict_line(cls, text, keep=False):
+    """The conclusion as one coloured line under the window bar (2026-10-13, row 6 of the site plan; a box with the same
+    figures in words, under the forecast chart, until then). tabify keeps it above the tabs."""
+    t = f"<!--keep-->{esc(text)}<!--/keep-->" if keep else esc(text)
+    return f'<div class="verdict vline {esc(cls)}" role="status">{ICON}<p>{t}</p></div>'
+
+
+def vline_text(g):
+    """The verdict of a Claude-window page in one sentence: the conclusion and what is new beside the bar's figures."""
+    ST, VT = g["ST"], g["VT"]
+    if ST in ("ok", "warning") and g["at_reset"] is not None:
+        return f"{VT}؛ فاصلهٔ پیش‌بینی تا سقف {fa(100 - g['at_reset'], 1)} واحد درصد است."
+    if ST == "none":
+        return f"{VT}: {g['VB']}"
+    return VT + "."
+
+
 def meter_pace_html(fine, ws, we, gen, rs_at, now_pct, past):
     """The sentence under the forecast chart on elapsed time (2026-10-10): the meter now against the share of the window gone
     by (after a free reset, of the stretch from the reset to the end, since the meter then starts again from 0), and the widest
@@ -1616,11 +1630,24 @@ def _mmake(D):
         vb.append(f"بازه هنوز تمام نشده است و {fa(Pd['days_elapsed'], 1)} روز از آن گذشته است.")
     plans = SB.get("plans") or []
     plan_txt = "؛ ".join(f"طرح {p['name']}" + (f"، {usd(p['monthly_usd'])} در ماه" if p.get("monthly_usd") else "") for p in plans)
-    if SB.get("period_cost_usd") is not None:
+    if SB.get("period_cost_usd") is not None:  # (vb is no longer drawn since the verdict became one line, 2026-10-13)
         vb.append(f"هزینهٔ واقعی این بازه {usd2(SB['period_cost_usd'])} است ({plan_txt}). ارزش معادل API همین مصرف {usd(SB['api_value_usd'])} است، "
                   f"یعنی {fa(SB['value_multiple'] or 0)} برابر هزینهٔ واقعی.")
     if weeks_eq is None:
         vb.append("برای بخشی از هفته‌ها ضریب تبدیلی در دسترس نبود، پس درصد ظرفیت محاسبه نشد.")
+    # the verdict as one line (2026-10-13, row 6 of the site plan): the usage so far and, while the span runs, how it stands
+    # against the time gone by; capacity, days and cost are in the window bar
+    vline = VT
+    PCE = D.get("pace") or {}
+    if partial and PCE.get("pct") and PCE.get("n", 0) >= 2 and T(PCE["end"]) > T(PCE["start"]):
+        a_, u_ = T(PCE["start"]), T(PCE["end"])
+        gap = PCE["pct"][-1] - (u_ - a_).total_seconds() / max((pe - a_).total_seconds(), 1) * 100
+        vline += (f"؛ مصرف {fa(abs(gap), 1)} واحد {'جلوتر' if gap > 0 else 'عقب‌تر'} از گذشت زمان است" if abs(gap) >= 0.05
+                  else "؛ مصرف هم‌پای گذشت زمان است")
+    vline += "." if weeks_eq is not None else ". برای بخشی از هفته‌ها ضریب تبدیلی در دسترس نبود، پس درصد ظرفیت محاسبه نشد."
+    cost_txt = (f"سهم این {plabel} از اشتراک {usd2(SB['period_cost_usd'])} است ({plan_txt}). هر ۱ درصد از ظرفیت آن "
+                f"{usd2(SB['per_pct_usd'] or 0)} هزینه دارد و ارزش معادل API همین مصرف {fa(SB['value_multiple'] or 0)} برابر هزینهٔ واقعی است."
+                if SB.get("period_cost_usd") is not None else "")
     PP = D.get("previous_period")
     prev_txt = ""
     if PP:
@@ -1786,6 +1813,7 @@ def _sessions_html(D, g, unit_pct):
 
 
 def _cur_window_html(D):
+    """The current Claude window on a period page, one line under the verdict line (2026-10-13; in the summary tiles before)."""
     cw = D.get("current_window")
     if not cw:
         return ""
@@ -2264,7 +2292,16 @@ def _share_html(D, pc, pct, ctx, a, upto, pend):
              + '، و هر رنگ سهم یک پروژه از آن. نمودار پایین همین هفته را در کنار هفته‌های پیش نشان می‌دهد، هر کدام با مقیاس ظرفیت همان هفته.</p>'
              + f'<div class="shfocus">{row(cur_lt, ci, tot_c, 1.0, f'<p class="shdet">{det}</p>')}</div>')
     full = (f'<section id="pshare"><h2>سهم هر پروژه از کل مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{focus if window and wk else pair}{wk}</section>')
-    short_ = (f'<section id="sshare"><h2>سهم پروژه‌ها از مصرف {esc(cur_l)}</h2><p class="lede">{first}</p>{row(cur_lt, ci, tot_c, 1.0)}'
+    # on the central report, where this section is the systems, the largest projects under it (2026-10-13, row 8 of the
+    # site plan), so the summary says where the usage went by project too
+    fg = sorted([x for x in (D.get("funds") or {}).get("groups") or [] if (x.get("cost_usd") or 0) > 0], key=lambda x: -x["cost_usd"])
+    topp = ""
+    if fg and D.get("central") and D.get("view") != "system":
+        parts = [f"<bdi>{esc(x['name'])}</bdi> {share(x.get('share') or 0)}" for x in fg[:5]]
+        rest = f" و {fa(len(fg) - 5)} پروژهٔ دیگر" if len(fg) > 5 else ""
+        topp = (f'<p class="note"><!--keep-->پروژه‌های پرمصرف: {"، ".join(parts)}{rest}. '
+                f'<a class="tlink" href="#tab-funds">زبانهٔ «پروژه‌ها» ←</a><!--/keep--></p>')
+    short_ = (f'<section id="sshare"><h2>سهم پروژه‌ها از مصرف {esc(cur_l)}</h2><p class="lede">{first}</p>{row(cur_lt, ci, tot_c, 1.0)}{topp}'
               f'<p class="note"><a href="#tab-projects">مقایسه با {"" if window else esc(prev_l) + " و با "}هفته‌های اخیر، در زبانهٔ «{esc(TAB_TITLE["projects"])}»</a></p></section>')
     return short_ + full
 
@@ -2787,21 +2824,24 @@ def render_monthly_html(D):
 
     def tile(label, value, sub):
         return f'<div class="tile"><div class="tl">{label}</div><div class="tv">{value}</div><div class="ts">{sub}</div></div>'
-    tiles = ""
-    if g["weeks_eq"] is not None:
-        tiles += tile(f"مصرف {g['plabel']}", P(tot["pct_points"], 1) if tot.get("pct_points") is not None else "—",
-                      f"از ظرفیت {fa(g['cap'] / 100, 2)} هفته؛ معادل {fa(g['weeks_eq'], 2)} هفتهٔ پر")
+    tiles = ""  # the usage, the capacity and what is left are in the window bar (2026-10-13, row 10 of the site plan)
     PP = g["PP"]
     if PP and PP.get("pct_points") is not None and tot.get("pct_points") is not None:
         ch = tot["pct_points"] - PP["pct_points"]
         tiles += tile(f"{g['plabel']} قبل", P(PP["pct_points"], 1), ("این بازه " + ("+" if ch >= 0 else "−") + P(abs(ch), 1) + (" تا اکنون" if g["partial"] else "")))
-    if SB.get("period_cost_usd") is not None:
-        tiles += tile("هزینهٔ واقعی", usd2(SB["period_cost_usd"]), g["plan_txt"])
-        if SB.get("unused_usd") is not None:
-            tiles += tile("مانده از ظرفیت" if g["partial"] else "مصرف‌نشده", usd2(SB["unused_usd"]),
-                          f"{fa(SB['unused_pct'], 1)}٪ ظرفیت ({fa(SB['unused_pct'] * g['cap'] / 10000, 2)} هفته)" + ("، تا پایان بازه" if g["partial"] else ""))
     tiles += (tile("هزینهٔ مصرف‌شده", usd2(tot["cost_usd"]), f"{fa(tot['responses'])} پاسخ، {fa(tot['sessions'])} نشست") if REAL()
               else tile("ارزش معادل API", usd(tot["cost_usd"]), f"{fa(tot['responses'])} پاسخ، {fa(tot['sessions'])} نشست"))
+    # the subscription's tiles go to the method tab, as on the weekly page (row 7)
+    ctl = ""
+    if SB.get("period_cost_usd") is not None:
+        ctl += tile(f"هزینهٔ واقعی این {g['plabel']}", usd2(SB["period_cost_usd"]), g["plan_txt"])
+        if SB.get("unused_usd") is not None:
+            ctl += tile("مانده از ظرفیت" if g["partial"] else "مصرف‌نشده", usd2(SB["unused_usd"]),
+                        f"{fa(SB['unused_pct'], 1)}٪ ظرفیت ({fa(SB['unused_pct'] * g['cap'] / 10000, 2)} هفته)" + ("، تا پایان بازه" if g["partial"] else ""))
+        if SB.get("value_multiple"):
+            ctl += tile("ارزش معادل API", usd(SB["api_value_usd"]), f"{fa(SB['value_multiple'])} برابر هزینهٔ واقعی")
+    csec = (f'<section id="cost"><h2>هزینهٔ واقعی</h2><p class="lede">{esc(g["cost_txt"])}</p><div class="tiles">{ctl}</div></section>'
+            if ctl else "")
     wrows = "".join("<tr>" + "".join(f'<td{" class=n" if i in (1, 2, 3) else ""}>{c}</td>' for i, c in enumerate(r)) + "</tr>" for r in _mweeks_rows(D))
     weeks = (f'<section id="weeks"><h2>هفته‌های این بازه</h2><p class="lede">هفته‌ها همان پنجره‌های سقف هفتگی Claude‌اند؛ هفتهٔ اول و آخر ممکن است فقط بخشی در این بازه باشند. '
              f'درصد هر هفته از ظرفیت همان هفته است: یک سقف هفتگی، و یک سقف دیگر برای هر بازنشانی رایگانی که در آن به کار رفته است.</p>'
@@ -2845,7 +2885,7 @@ def render_monthly_html(D):
     method = "".join(f"<li><b>{esc(k)}.</b> {esc(v)}</li>" for k, v in g["METHOD"])
     files = "".join(f'<tr><td><a class="lat" dir="ltr" href="{esc(quote(n))}">{esc(n)}</a></td></tr>' for n in (D.get("files") or []))
     fsec = "" if D.get("served") or not files else f'<section id="files"><h2>فایل‌های تولیدشده</h2><table><tbody>{files}</tbody></table></section>'
-    notes = "".join(f'<p class="note">{esc(n)}</p>' for n in g["notes"]) + _cur_window_html(D)
+    notes = "".join(f'<p class="note">{esc(n)}</p>' for n in g["notes"])
     css = re.search(r"<style>.*?</style>", TEMPLATE, re.S).group(0)
     js = re.search(r'var tip=document.getElementById\("tip"\);.*?document.addEventListener\("scroll",hideTip,\{passive:true\}\);', TEMPLATE, re.S).group(0)
     extra_css = ("<style>.dchart{display:flex;direction:ltr;align-items:flex-end;gap:2px;height:180px;margin:8px 0 22px;border-bottom:1px solid var(--axis)}"
@@ -2857,8 +2897,7 @@ def render_monthly_html(D):
                  ".hgrid .hl{font-size:.72rem;color:var(--ink2);white-space:nowrap;padding-right:6px;text-align:right;direction:rtl}.hgrid .hl b{font-weight:400}.hgrid .ln{display:none}"
                  ".hgrid .hc{display:block;height:20px;border-radius:2px}.hc.h0{background:var(--h0)}.hc.h1{background:var(--h1)}.hc.h2{background:var(--h2)}"
                  ".hc.h3{background:var(--h3)}.hc.h4{background:var(--h4)}.hc.h5{background:var(--h5)}"
-                 "@media (max-width:560px){.hgrid .lw{display:none}.hgrid .ln{display:inline}.hgrid .hc{height:16px}}"
-                 "p.note.cw{border-inline-start:3px solid var(--ink2);padding-inline-start:10px}</style>" + EFF_CSS)
+                 "@media (max-width:560px){.hgrid .lw{display:none}.hgrid .ln{display:inline}.hgrid .hc{height:16px}}</style>" + EFF_CSS)
     return f'''<!doctype html>
 <html lang="fa" dir="rtl">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark">
@@ -2866,11 +2905,12 @@ def render_monthly_html(D):
 <body><div class="wrap">
 <header><h1>{esc(g["TITLE"])}</h1><p class="sub">{g["head_sub"]}</p>{xlinks_html(D, "report")}</header>
 {g["wbar"]}
-<div class="verdict ok" role="status">{ICON}<div><p class="vl">{esc(g["plabel"])}</p><h2>{"<!--keep-->" + esc(g["VT"]) + "<!--/keep-->" if g["who"] else esc(g["VT"])}</h2><p>{esc(" ".join(g["vb"]))}</p></div></div>
+{verdict_line("info", g["vline"], bool(g["who"]))}
+{_cur_window_html(D)}
 {money_html(D)}{capacity_html(D)}{hidden_html(D)}
-<section id="status"><h2>خلاصه</h2><div class="tiles">{tiles}</div>{notes}</section>
+<section id="status"><h2>خلاصه</h2><div class="tiles two">{tiles}</div>{notes}</section>
 {problems_box_html(D, None)}
-{weeks}{proj}{msec}{pmsec}{toks}{dsec}{hsec}{ssec}
+{weeks}{proj}{msec}{pmsec}{toks}{dsec}{hsec}{ssec}{csec}
 <section id="method"><h2>این عددها چگونه ساخته می‌شوند</h2><ul class="method">{method}</ul></section>
 {fsec}
 </div><div id="tip"></div>
@@ -2887,6 +2927,8 @@ ol.probs{margin:6px 0 0;padding:0;list-style:none}
 ol.probs>li{padding:10px 0;border-top:1px solid var(--grid)}
 ol.probs>li>p{margin:0 0 6px;color:var(--ink2);font-size:.9rem}
 ol.probs>li>p b{color:var(--ink)}
+.pbox.short ol.probs>li{padding:7px 0}.pbox.short ol.probs>li>p{margin:0}
+.pbox.short ol.probs b{display:block}.pbox.short .pe{display:block;font-size:.86rem;color:var(--ink2)}
 .pact{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:flex-start}
 button.cp{font:inherit;font-size:.8rem;line-height:1.6;padding:3px 12px;border-radius:6px;border:1px solid var(--s1);background:transparent;color:var(--ink);cursor:pointer;white-space:nowrap}
 button.cp:hover{background:var(--s1);color:#fff}button.cp.done{border-color:var(--s3);background:var(--s3);color:#fff}
@@ -2991,10 +3033,23 @@ def problem_public_html(p):
     return ""
 
 
-KIND_TAB = {"old_model": "models", "inherited_agents": "sessions", "long_context": "context", "cache_rebuilds": "context", "tool_errors": "tools"}
+KIND_TAB = {"old_model": "models", "inherited_agents": "sessions", "long_context": "efficiency", "cache_rebuilds": "efficiency", "tool_errors": "efficiency"}
 
 
-def problems_list_html(D, limit=None, prefix="p", start=0, tab_links=False):
+def problem_effect(p):
+    """One problem's size in a few words, for the short box of the summary tab: «۱۳٫۹ درصد از ظرفیت هفته (۱۷ دلار)»."""
+    k = p["kind"]
+    if k == "tool_errors":
+        return f"{fa(p.get('errors') or 0)} خطا در {fa(p.get('calls') or 0)} فراخوانی ابزار ({PR(p.get('error_rate') or 0, 1)})" if p.get("error_rate") is not None \
+            else f"{fa(p.get('errors') or 0)} خطا در {fa(p.get('calls') or 0)} فراخوانی ابزار"
+    if k == "old_model":
+        return "با مدل جانشین " + amt(p.get("saving_pct_points"), p.get("saving_usd") or 0) + " کمتر"
+    if k == "inherited_agents" and p.get("saving_usd"):
+        return amt(p.get("pct_points"), p.get("cost_usd") or 0) + "؛ با مدل ارزان‌تر " + amt(p.get("saving_pct_points"), p["saving_usd"]) + " کمتر"
+    return amt(p.get("pct_points"), p.get("cost_usd") or 0)
+
+
+def problems_list_html(D, limit=None, prefix="p", start=0, tab_links=False, here=None):
     E = D.get("efficiency") or {}
     probs = (E.get("problems") or [])[start:]
     sysv = D.get("view") == "system"
@@ -3003,7 +3058,7 @@ def problems_list_html(D, limit=None, prefix="p", start=0, tab_links=False):
     for j, p in enumerate(shown):
         i = start + j
         tl = ""
-        if tab_links and KIND_TAB.get(p["kind"]):
+        if tab_links and KIND_TAB.get(p["kind"]) and KIND_TAB[p["kind"]] != here:
             t = KIND_TAB[p["kind"]]
             tl = f' <a class="tlink" href="#tab-{t}">زبانهٔ «{TAB_TITLE[t]}» ←</a>'
         if sysv or "prompt" not in p:
@@ -3111,26 +3166,25 @@ def only_html(D, H, only, weekly):
 
 
 def problems_box_html(D, rate):
-    """Q1: the box «چه چیزی را می‌شود بهتر کرد» under the verdict; without efficiency data, the old-model callout as before."""
+    """The box «چه چیزی را می‌شود بهتر کرد» of the summary tab; without efficiency data, the old-model callout as before.
+    Since 2026-10-13 (rows 9 and 24 of the site plan) each problem is two lines here, its title and its size, and the whole
+    text with the «copy» button is at the top of the efficiency tab (the section `problems` of _eff_secs)."""
     E = D.get("efficiency")
     if not E:
         return oldbox_html(old_rows(D), rate)
-    if not E.get("problems"):
+    probs = E.get("problems") or []
+    if not probs:
         return ""
     sysv = D.get("view") == "system"
-    lst, more = problems_list_html(D, limit=4, prefix="pb", tab_links=True)
-    if more:
-        rest, _ = problems_list_html(D, prefix="pb", start=4, tab_links=True)
-        lst += f'<details class="pmore"><summary>{fa(more)} مورد دیگر</summary>{rest}</details>'
-    lede = ("این موارد از لاگ‌های همین سیستم پیدا شده و به ترتیب اندازه آمده‌اند. نام پروژه‌ها و دستورهای پیشنهادی در این خلاصه نمی‌آید." if sysv else
-            "این موارد از لاگ‌های همین بازه پیدا شده و به ترتیب اندازه آمده‌اند. دکمهٔ هر مورد دستوری انگلیسی کپی می‌کند که می‌توانید در Claude Code "
-            "همان پروژه بدهید تا علت را پیدا و رفع کند.")
-    foot = "اندازهٔ موردها روی هم می‌افتد (یک پاسخ ممکن است هم با مدل قدیمی باشد و هم زمینهٔ بلند داشته باشد)، پس جمع زدنشان درست نیست."
-    if not sysv:
-        foot += " اگر موردی عمدی است، نام پروژه را در report-settings.json زیر efficiency.ignore بنویسید."
-    lk = ""
-    return (f'<div class="callout pbox" role="note"><p class="vl">پیشنهاد</p><h2>چه چیزی را می‌شود بهتر کرد</h2><p class="lede">{esc(lede)}</p>'
-            f'{lst}<p class="pfoot">{esc(foot)}{lk}</p></div>')
+    lis = ""
+    for p in probs[:4]:
+        who = "" if sysv or not p.get("project") else f"، {L(p['project'])}"
+        lis += f'<li><p><b>{KIND_TITLE.get(p["kind"], p["kind"])}{who}</b><span class="pe">{problem_effect(p)}</span></p></li>'
+    more = f"و {fa(len(probs) - 4)} مورد دیگر. " if len(probs) > 4 else ""
+    go = (f'{more}<a class="tlink" href="#tab-efficiency">شرح کامل هر مورد' + ("" if sysv else " و دستور رفع آن برای Claude Code")
+          + f'، در زبانهٔ «{TAB_TITLE["efficiency"]}» ←</a>')
+    return (f'<div class="callout pbox short" role="note"><p class="vl">پیشنهاد</p><h2>چه چیزی را می‌شود بهتر کرد</h2>'
+            f'<ol class="probs">{lis}</ol><p class="pfoot">{go}</p></div>')
 
 
 def xlinks_html(D, page):
@@ -3219,7 +3273,7 @@ def _eff_secs(D):
     # ---- problems
     probs = E.get("problems") or []
     if probs:
-        lst, _ = problems_list_html(D, prefix="pe")
+        lst, _ = problems_list_html(D, prefix="pe", tab_links=True, here="efficiency")
         lede = ("هر مورد از آستانه‌ای گذشته که در بخش «روش» آمده است و به ترتیب اندازه آمده‌اند." + (
             "" if sysv else " دکمهٔ هر مورد دستوری انگلیسی کپی می‌کند که می‌توانید در Claude Code همان پروژه بدهید تا علت را پیدا و رفع کند؛ "
                             "متن دستور هم زیر هر مورد باز می‌شود."))
@@ -3439,19 +3493,21 @@ def render_efficiency_html(D):
 # ================================================================= topic tabs (2026-10-06, private/report-pages-split-design.md)
 TABS = [
     # the chart first, as in the other tabs (2026-10-12): the period's pace, or the Claude window's forecast with its tiles
-    ("summary", "خلاصه", ["pace", "forecast", "verdict", "callout", "scngap", "sshare", "status", "pbox", "cost"]),
+    # the verdict is one line above the tabs since 2026-10-13 (row 6 of the site plan), and «هزینهٔ واقعی» is in the method tab (row 7)
+    ("summary", "خلاصه", ["pace", "forecast", "callout", "scngap", "sshare", "status", "pbox"]),
     ("projects", "پروژه‌ها", ["pcum", "pshare", "projects", "pcompare", "pstyle", "phours"]),
     ("funds", "پروژه‌ها", ["fcum", "funds", "fweeks"]),  # the central report's projects (2026-10-08; «منابع مالی» until then); the projects tab there reads «سیستم‌ها»
     ("models", "مدل‌ها", ["mcum", "models", "mlost", "projmodels", "mtime"]),  # its own tab since 2026-10-07: the projects tab had grown to nine sections
     ("time", "زمان", ["days", "hours", "activity", "weeks"]),
-    ("sessions", "نشست‌ها و زیرعامل‌ها", ["sessions", "agents"]),
-    ("context", "زمینه و حافظهٔ نهان", ["tokens", "context", "cache"]),
-    ("tools", "تلاش، مهارت‌ها و ابزارها", ["effort", "skills", "tools"]),
-    ("method", "روش و اعتبار", ["validity", "method", "eff-method", "files", "tech"]),
+    ("sessions", "نشست‌ها", ["sessions", "agents"]),  # «نشست‌ها و زیرعامل‌ها» until 2026-10-13
+    # «زمینه و حافظهٔ نهان» and «تلاش، مهارت‌ها و ابزارها» until 2026-10-13 (row 1 of the site plan); the whole problems box first (row 24)
+    ("efficiency", "کارایی", ["problems", "tokens", "context", "cache", "effort", "skills", "tools"]),
+    ("method", "روش", ["validity", "cost", "method", "eff-method", "files", "tech"]),  # «روش و اعتبار» until 2026-10-13
 ]
+TAB_ALIAS = {"context": "efficiency", "tools": "efficiency"}  # the hashes of the tabs merged on 2026-10-13, in links saved before
 TAB_TITLE = {k: t for k, t, _ in TABS}
 TAB_OF = {sid: k for k, _, ids in TABS for sid in ids}
-COMMON = ("header", "scn", "wbar", "cw", "script", "style")
+COMMON = ("header", "scn", "wbar", "verdict", "cw", "script", "style")
 
 TAB_CSS = """<style>
 /* the tab bar and the open pane are one framed block (2026-10-07: the owner found the content under the tabs looked
@@ -3465,7 +3521,8 @@ TAB_CSS = """<style>
 .tabbar a{flex:none;padding:8px 15px 9px;color:var(--tb-ink);text-decoration:none;font-weight:600;white-space:nowrap;border-radius:9px 9px 0 0}
 .tabbar a:hover{background:var(--tb-hover)}
 .tabbar a.on{color:var(--tb-on-ink);background:var(--tb-on)}
-.tabbar a.all{margin-inline-start:auto}
+.tabbar a.all{margin-inline-start:auto;font-weight:400;font-size:.8rem;color:var(--muted);align-self:center;padding:4px 10px;border-radius:7px}
+.tabbar a.all.on{color:var(--tb-on-ink)}
 .tabp{background:var(--tb-tray);border:1px solid var(--tb-line);border-top:3px solid var(--tb-on);border-radius:0 0 12px 12px;padding:16px 14px 2px}
 .tabp>section:last-child{margin-bottom:14px}
 .tabp[hidden]{display:none}
@@ -3475,14 +3532,15 @@ body.tab-all .tabp>.tabh{display:block}
 .tlink{white-space:nowrap;font-weight:600;color:var(--s1);text-decoration:none}.tlink:hover{text-decoration:underline}
 details.pmore{margin:4px 0 10px}details.pmore>summary{cursor:pointer;font-weight:600;color:var(--s1)}
 @media (max-width:560px){.tabbar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;border-radius:10px 10px 0 0}.tabbar::-webkit-scrollbar{display:none}
- .tabbar a{padding:7px 11px 8px;font-size:.92rem}.tabp{padding:10px 8px 2px}}
+ .tabbar a{padding:7px 11px 8px;font-size:.92rem}.tabbar a.all{font-size:.76rem;padding:4px 8px}.tabp{padding:10px 8px 2px}}
 @media print{.tabbar{display:none}.tabp{background:none;border:0;padding:0}}
 </style>"""
 
 TAB_JS = r"""<script>(function(){
 var bar=document.querySelector(".tabbar");if(!bar)return;
 var tabs=[].slice.call(bar.querySelectorAll("a[data-tab]")),panes=[].slice.call(document.querySelectorAll(".tabp"));
-function cur(){var m=location.hash.match(/^#tab-([a-z]+)$/);var t=m?m[1]:"summary";
+var ALIAS={context:"efficiency",tools:"efficiency"};
+function cur(){var m=location.hash.match(/^#tab-([a-z]+)$/);var t=m?m[1]:"summary";t=ALIAS[t]||t;
  return tabs.some(function(a){return a.getAttribute("data-tab")===t})?t:"summary"}
 function show(){var t=cur(),all=t==="all";
  panes.forEach(function(p){p.hidden=!(all||p.getAttribute("data-tab")===t)});
@@ -3581,16 +3639,14 @@ def tabify(page, D):
     if D.get("efficiency"):
         title, sub, wbar, secs, dnote, rnote = _eff_secs(D)
         for sid, h in secs:
-            if sid in ("status", "problems"):
-                continue  # the tiles are the report's own tabs now; the problems are all in the box of the summary tab
+            if sid == "status":
+                continue  # the tiles are the report's own tabs now
             if sid == "method":
                 sid = "eff-method"
                 h = h.replace('<section id="method"><h2>این عددها چگونه ساخته می‌شوند</h2>', '<section id="eff-method"><h2>روش تحلیل کارایی</h2>', 1)
             blocks.setdefault(sid, []).append(h)
-        for t in ("sessions", "context", "tools"):
-            pre[t] = rnote
-        pre["context"] += dnote
-        pre["tools"] += dnote
+        pre["sessions"] = rnote
+        pre["efficiency"] = rnote + dnote
     panes, bar = [], []
     for k, title, ids in TABS:
         body = "".join(h for sid in ids for h in blocks.pop(sid, []))
@@ -3661,6 +3717,11 @@ section>.lede{color:var(--ink2);font-size:.9rem;margin:0 0 12px}
 .verdict:not(.critical) .vl{color:var(--ink2)}
 .verdict h2{font-size:1.2rem;line-height:1.6;margin:0 0 6px}
 .verdict p{margin:0;color:var(--ink2);font-size:.93rem}
+.verdict.vline{align-items:center;gap:10px;padding:9px 14px;margin:0 0 12px;border-inline-start-width:5px}
+.verdict.vline .vi{width:20px;height:20px;margin:0}.verdict.info .vi{color:var(--s1)}
+.verdict.vline p{color:var(--ink);font-size:.95rem;font-weight:600;line-height:1.7}
+p.note.cw{border-inline-start:3px solid var(--ink2);padding-inline-start:10px;margin:-4px 0 12px}
+.tiles.two{grid-template-columns:repeat(2,1fr)}
 
 /* tiles */
 .tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:0 0 12px}
@@ -3843,10 +3904,7 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 </header>
 @@WBAR@@
 
-<div class="verdict @@ST@@" role="status">
-  @@VICON@@
-  <div><p class="vl">@@VLABEL@@</p><h2>@@VT@@</h2><p>@@VB@@</p></div>
-</div>
+@@VLINE@@
 @@HIDDEN@@
 
 <section id="forecast">
@@ -3854,7 +3912,7 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 <div class="chartbox" id="c-fc" role="img" aria-label="نمودار مصرف انباشتهٔ هفته و پیش‌بینی تا بازنشانی"></div>
 <div class="legend" id="lg-fc"><span><i></i>مصرف انباشته (ثبت‌های همین رایانه)</span><span id="lg-dash"><i class="dash crit"></i>پیش‌بینی با آهنگ ۲۴ ساعت گذشته</span><span><i class="crit"></i>سقف ۱۰۰٪</span><span id="lg-band"><b class="band"></b>پس از رسیدن به سقف تا بازنشانی</span><span id="lg-pre"><i class="dash pre"></i>پیش از بازنشانی رایگان؛ دیگر حساب نمی‌شود</span><span id="lg-real"><i class="ghost"></i>مصرف و پیش‌بینی واقعی (کم‌رنگ)</span><span id="lg-tl"><i class="ttl"></i>گذشت زمان (مصرف یکنواخت تا سقف)</span><span id="lg-pa"><b class="gpa"></b>مصرف جلوتر از زمان</span><span id="lg-pb"><b class="gpb"></b>مصرف عقب‌تر از زمان</span></div>
 @@PACENOTE@@
-<div class="tiles">@@TILES@@</div>
+@@TILES@@
 <p class="note">@@CALIB@@</p>
 @@RESETNOTE@@
 </section>
