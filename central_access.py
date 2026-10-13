@@ -286,6 +286,10 @@ details.cmds summary{cursor:pointer;color:#1d4f91;font-weight:700;font-size:.9re
 @media (max-width:760px){td.act,tr:last-child td.act{display:block}td.act::before{content:none}
  .cmd{flex-wrap:wrap}.cmd code{flex-basis:100%;order:2}.cmd .cl{width:auto;flex:1 1 auto}}
 .login{max-width:420px;margin:40px auto 0}
+.login h1.lb{display:flex;gap:10px;align-items:center;color:#1d4f91;margin-bottom:10px}.login h1.lb .ico{width:32px;height:32px;flex:none}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .login h1.lb{color:#8db7f0}}
+:root[data-theme="dark"] .login h1.lb{color:#8db7f0}
+.login .what{line-height:1.9;margin:0 0 6px}
 .login form{display:flex;flex-direction:column;gap:12px}
 .login label{display:flex;flex-direction:column;gap:4px;font-weight:600}
 .login input{font-size:1rem;padding:8px 12px;direction:ltr}
@@ -304,15 +308,18 @@ document.addEventListener("submit",function(e){var m=e.target.getAttribute("data
 
 def _head(title, css):
     return ("<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"<meta name=robots content=noindex><title>{rr.esc(title)}</title>{rr.font_css('/font/vazirmatn.woff2')}{css}{ACCESS_CSS}</head><body><div class=wrap>")
+            f"<meta name=robots content=noindex><title>{rr.esc(title)} | {rr.SITE_NAME}</title>{rr.font_css('/font/vazirmatn.woff2')}{css}{ACCESS_CSS}</head><body><div class=wrap>")
 
 
 def login_page(css, msg=None, nxt="/", name="", note=None):
     esc = rr.esc
     m = f'<div class="fp-msg err">{esc(msg)}</div>' if msg else ""
     n = f'<div class="fp-msg ok"><p>{esc(note)}</p></div>' if note else ""
-    return (_head("ورود به گزارش مرکزی", css) +
-            f'<div class="login"><h1>گزارش مرکزی مصرف Claude</h1><p class="sub">برای دیدن گزارش وارد شوید.</p>{n}{m}'
+    # the site's name and mark, and one line on what is behind the door (2026-10-13, rows 30 and 36 of the site plan)
+    return (_head("ورود", css) +
+            f'<div class="login"><h1 class="lb">{rr.SITE_ICON}<span>{rr.SITE_NAME}</span></h1>'
+            '<p class="what">گزارش مصرف یک حساب Claude در همهٔ سیستم‌های متصل به آن: سهم هر سیستم و پروژه از سقف هفتگی، روند هفته‌ها و پیش‌بینی رسیدن به سقف.</p>'
+            f'<p class="sub">برای دیدن گزارش وارد شوید.</p>{n}{m}'
             f'<section><form method="post" action="/login"><input type="hidden" name="next" value="{esc(nxt)}">'
             f'<label>نام کاربری<input type="text" name="u" value="{esc(name)}" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></label>'
             '<label>گذرواژه<input type="password" name="p" autocomplete="current-password" required></label>'

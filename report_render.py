@@ -221,9 +221,8 @@ def cap_word(D):
     return {"billing": "ماه", "day": "روز", "shamsi_week": "هفته", "shamsi_month": "ماه"}.get((D.get("period") or {}).get("type", "billing"), "بازه")
 
 
-def span_title(D):
-    """The page's span as a chart heading names it (2026-10-10, the owner's request, in place of «در این بازه»): its kind as
-    the picker calls it, and its dates."""
+def _span_parts(D):
+    """The page's span as (its kind as the picker calls it, its dates)."""
     def rng(x, y):  # «۱۴ تا ۲۱ مهر», or «۲۴ شهریور تا ۲۳ مهر» across a month
         jx, jy = g2j(x.year, x.month, x.day), g2j(y.year, y.month, y.day)
         return f"{fa(jx[2], 0, False)} تا {jdm(y)}" if jx[:2] == jy[:2] else f"{jdm(x)} تا {jdm(y)}"
@@ -232,16 +231,50 @@ def span_title(D):
         t, a, b = Pd.get("type", "billing"), T(Pd["start"]), T(Pd["end"])
         last = b - dt.timedelta(days=1)
         if t == "day":
-            return f"روز {jfullyear(a)}"
+            return "روز", jfullyear(a)
         if t == "shamsi_month":
-            return f"ماه شمسی {jmonth_name(a)}"
+            return "ماه شمسی", jmonth_name(a)
         if t == "billing":
-            return f"پنجرهٔ ماهیانهٔ اشتراک ({rng(a, b)})"
+            return "پنجرهٔ ماهیانهٔ اشتراک", rng(a, b)
         if t == "shamsi_week":
-            return f"هفتهٔ شمسی ({rng(a, last)})"
-        return f"بازهٔ دلخواه ({rng(a, last)})"
+            return "هفتهٔ شمسی", rng(a, last)
+        return "بازهٔ دلخواه", rng(a, last)
     W = D.get("window") or {}
-    return f"پنجرهٔ هفتگی اشتراک ({rng(T(W['start']), T(W['end']))})"
+    return "پنجرهٔ هفتگی اشتراک", rng(T(W["start"]), T(W["end"]))
+
+
+def span_title(D):
+    """The page's span as a chart heading names it (2026-10-10, the owner's request, in place of «در این بازه»): its kind as
+    the picker calls it, and its dates."""
+    k, d = _span_parts(D)
+    return f"{k} {d}" if k in ("روز", "ماه شمسی") else f"{k} ({d})"
+
+
+# One name for the site (2026-10-13, row 30 of the site plan): the site line, the browser tab, a saved file and the sign-in
+# page all say it; before, the pages said «گزارش هفتگی مصرف Claude Code», the sign-in page «گزارش مرکزی مصرف Claude».
+SITE_NAME = "رادار مصرف Claude"
+SITE_ICON = ('<svg class="ico" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" '
+             'stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="5.2" opacity=".5"/>'
+             '<path d="M12 12 18.6 5.4"/><circle cx="15.6" cy="8.9" r="1.7" fill="currentColor" stroke="none"/></svg>')
+
+
+def span_name(D):
+    """The page's heading (2026-10-13, row 29 of the site plan): the span it shows, «پنجرهٔ هفتگی اشتراک، ۱۴ تا ۲۱ مهر»;
+    the site's name is in the site line, not repeated here. A comma, not «·», which beside a Persian digit reads as a zero."""
+    k, d = _span_parts(D)
+    return f"{k} {d}" if k == "روز" else f"{k}، {d}"
+
+
+def sub_line(D, gen):
+    """The line under the heading: whose page it is (the system view, the account when there are several) and when it was
+    made. The viewers put the chosen system and projects in front of it, in the same chips."""
+    chips = []
+    if D.get("view") == "system":
+        chips.append(f"خلاصهٔ سیستم {esc((D.get('system') or {}).get('name') or '')}، بی‌نام پروژه‌ها")
+    acc = D.get("account") or {}
+    if (acc.get("count") or 0) > 1 and acc.get("name"):  # several accounts (2026-10-07): each has its own limit
+        chips.append(esc(acc["name"]) if acc["name"].startswith("حساب") else f"حساب «{esc(acc['name'])}»")
+    return "".join(f'<span class="chip">{c}</span> ' for c in chips) + f"تهیه‌شده {jfull(gen)}، ساعت {hm(gen)}"
 
 
 def money_html(D):
@@ -821,7 +854,7 @@ def _make(D):
     # ---- additions of 2026-10: system view, real cost, resets, validity, tokens, old models
     SYSV = D.get("view") == "system"
     sysname = (D.get("system") or {}).get("name") or ""
-    TITLE = (f"خلاصهٔ هفتگی مصرف Claude Code در سیستم {sysname}" if SYSV else "گزارش هفتگی مصرف Claude Code")
+    TITLE = span_name(D)
     SB = D.get("subscription") or {}
     TB = D.get("tokens_breakdown") or {}
     VA = D.get("validity") or {}
@@ -1005,8 +1038,8 @@ def _render_html(D, font_url):
         out = out.replace("<title>", "<title>فرضی · ", 1)
     acc = D.get("account") or {}
     if (acc.get("count") or 0) > 1 and acc.get("name"):
-        # several accounts (2026-10-07): each has its own limit, so the heading says whose page this is, in a saved file too
-        out = out.replace("</h1>", f' <span class="acct">· {esc(acc["name"])}</span></h1>', 1).replace("</title>", f" · {esc(acc['name'])}</title>", 1)
+        # several accounts (2026-10-07): the line under the heading says whose page this is (sub_line), the tab title too
+        out = out.replace(f" | {SITE_NAME}</title>", f" | {esc(acc['name'])} | {SITE_NAME}</title>", 1)
     return out
 
 
@@ -1256,7 +1289,7 @@ def _report_page(D):
         techh += f"\n<dt>{esc(k)}</dt><dd><span class=\"lat\">{esc(v)}</span></dd>"
     techh += f"\n<dt>مدل ناشناخته</dt><dd>{unk}</dd>\n</dl>"
 
-    head_sub = (f'پنجرهٔ هفتگی اشتراک | تهیه‌شده {jfull(gen)}، ساعت {hm(gen)}')
+    head_sub = sub_line(D, gen)
     dayl = ((f"درصد از ظرفیت هفته در هر روز. " if HAS else f"{VAL()} (به دلار) در هر روز. ")
             + f"هر ستون از ساعت بازنشانی ({hm(ws)}) تا همان ساعت روز بعد است و به تفکیک پروژه رنگ شده.")
     hourl = (f"ردیف «جمع» در بالای نقشه مصرف کل {g['wk']} در هر ساعت از شبانه‌روز است ({TZ}، "
@@ -1271,7 +1304,7 @@ def _report_page(D):
            "@@PSHARE@@": psec, "@@MODELSEC@@": msec, "@@WEEKSEC@@": wsec, "@@DAYROWS@@": drows, "@@HOURROWS@@": hrows, "@@SESS@@": srows, "@@SESSNOTE@@": esc(g["sess_label"]),
            "@@METHOD@@": method, "@@FILES@@": files, "@@TECH@@": techh, "@@PEAKTXT@@": esc(g["peak_txt"]),
            "@@DAYLEDE@@": esc(dayl), "@@HOURLEDE@@": esc(hourl), "@@COLU@@": esc(g["unit_col"]), "@@VAL@@": esc(VAL()),
-           "@@TITLE@@": esc(g["TITLE"]), "@@OLDBOX@@": oldbox_html(g["OLD"], crate),
+           "@@TITLE@@": esc(g["TITLE"]), "@@SITE@@": SITE_NAME, "@@SITEICON@@": SITE_ICON, "@@OLDBOX@@": oldbox_html(g["OLD"], crate),
            "@@RESETNOTE@@": f'<p class="note reset">{esc(g["reset_txt"])}</p>' if g["reset_txt"] else "",
            "@@COSTSEC@@": cost_section_html(g, past), "@@VALIDSEC@@": validity_html(g),
            "@@HEATLEDE@@": esc(heat_lede(g)), "@@HEATROWS@@": heat_table_html(g),
@@ -1548,11 +1581,7 @@ def _mmake(D):
     plabel, ptitle = PTYPE.get(ptype, PTYPE["custom"])
     SYSV = D.get("view") == "system"
     sysname = (D.get("system") or {}).get("name") or ""
-    TITLE = (f"خلاصهٔ {plabel} مصرف Claude Code در سیستم {sysname}" if SYSV else ptitle)
-    if ptype == "shamsi_month":
-        TITLE += f": {jmonth_name(ps)}"
-    if ptype == "day":
-        TITLE += f": {jfullyear(ps)}"
+    TITLE = span_name(D)
     TZ = _tzlabel()
     partial = Pd.get("partial")
     weeks_eq = D.get("equivalent_full_weeks")
@@ -1571,7 +1600,7 @@ def _mmake(D):
         span = f"دورهٔ اشتراک از {jfullyear(ps)}، {hm(ps)} تا {jfullyear(pe)}، {hm(pe)} ({TZ})"
     else:
         span = f"از {jfullyear(ps)} تا پایان {jfullyear(last_day)} ({TZ})"
-    head_sub = (f'{esc(plabel)} | تهیه‌شده {jfull(gen)}، ساعت {hm(gen)}')
+    head_sub = sub_line(D, gen)
     pword = {"billing": "دوره", "day": "روز"}.get(ptype, "بازه")
     wbar = window_bar(ps, pe, gen, pword, f"مانده تا پایان {pword}",
                       TZ, day_end=ptype != "billing", usage=period_usage(D, plabel, cap))
@@ -2893,9 +2922,9 @@ def render_monthly_html(D):
     return f'''<!doctype html>
 <html lang="fa" dir="rtl">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark">
-<title>{esc(g["TITLE"])}</title>{css}{extra_css}</head>
+<title>{esc(g["TITLE"])} | {SITE_NAME}</title>{css}{extra_css}</head>
 <body><div class="wrap">
-<header><h1>{esc(g["TITLE"])}</h1><p class="sub">{g["head_sub"]}</p>{xlinks_html(D, "report")}</header>
+<header><p class="brand">{SITE_ICON}<span>{SITE_NAME}</span></p><h1>{esc(g["TITLE"])}</h1><p class="sub">{g["head_sub"]}</p>{xlinks_html(D, "report")}</header>
 {g["wbar"]}
 {verdict_line("info", g["vline"], bool(g["who"]))}
 {_cur_window_html(D)}
@@ -3675,7 +3704,7 @@ TEMPLATE = r'''
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>@@TITLE@@</title>
+<title>@@TITLE@@ | @@SITE@@</title>
 <style>
 :root{
   color-scheme:light;
@@ -3705,6 +3734,8 @@ body{margin:0;background:var(--page);color:var(--ink);font:15px/1.75 var(--font)
 h1{font-size:1.45rem;line-height:1.4;margin:0 0 4px}
 h2{font-size:1.15rem;margin:0 0 4px;line-height:1.5}
 .sub{color:var(--ink2);font-size:.86rem;margin:0 0 18px}
+.sub .chip{display:inline-block;background:var(--tb-bg,#e3ebf6);color:var(--tb-ink,#1d4f91);border-radius:999px;padding:0 10px;font-weight:600;margin-block:2px}
+.brand{display:flex;gap:7px;align-items:center;margin:0 0 6px;color:var(--ink2);font-weight:700;font-size:.9rem}.brand .ico{width:18px;height:18px}
 section{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:18px 18px 16px;margin:0 0 16px}
 section>.lede{color:var(--ink2);font-size:.9rem;margin:0 0 12px}
 .dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-inline-end:8px;flex:none}
@@ -3902,6 +3933,7 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 <body>
 <div class="wrap">
 <header>
+<p class="brand">@@SITEICON@@<span>@@SITE@@</span></p>
 <h1>@@TITLE@@</h1>
 <p class="sub">@@HEADSUB@@</p>
 @@XLINKS@@

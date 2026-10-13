@@ -55,37 +55,50 @@ BUILDING = {}         # key -> Event while that period is being built, so two re
 WAKE = threading.Event()  # tells the background thread to rebuild now (a stale page was just served)
 FONT_URL = "/font/vazirmatn.woff2"  # served pages load the font from here; a saved page embeds it
 
+# The bar above a page (2026-10-13, rows 26 to 28 of the site plan): a site line with the site's name on the right and the
+# pages of the site on the left, then two light rows in the tab bar's blue, «بازه» (which period) and «نما» (how much of it:
+# system, account, projects, the «what if» view), the second folded behind «فیلترها» on a phone. Until then it was one dark
+# blue bar of three rows, with the site's pages on the third.
 NAV_CSS = """<style>
-:root{--nav-bg:#1d4f91;--nav-ink:#ffffff;--nav-ctl:rgba(255,255,255,.14);--nav-line:rgba(255,255,255,.38);--nav-hover:rgba(255,255,255,.26)}
-@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){--nav-bg:#1b3f6b;--nav-line:rgba(255,255,255,.32)}}
-:root[data-theme="dark"]{--nav-bg:#1b3f6b;--nav-line:rgba(255,255,255,.32)}
-nav.pick{display:flex;flex-wrap:wrap;gap:10px;align-items:center;background:var(--nav-bg);color:var(--nav-ink);border-radius:14px;
- padding:12px 16px;margin:0 0 18px;font-size:.98rem;box-shadow:0 2px 10px rgba(0,0,0,.18)}
-nav.pick .pr{display:flex;flex-wrap:wrap;gap:10px;align-items:center;flex-basis:100%;min-width:0}
-nav.pick .pr2{border-top:1px solid rgba(255,255,255,.16);padding-top:10px}
-nav.pick .pr2 .lab{font-weight:600;opacity:.8}
+:root{--nav-bg:#e3ebf6;--nav-ink:#1d4f91;--nav-strong:#1d4f91;--nav-ctl:#ffffff;--nav-line:rgba(29,79,145,.24);--nav-hover:#d2dff0;--nav-mut:#55627a}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){--nav-bg:#152338;--nav-ink:#cfe0f7;--nav-strong:#8db7f0;--nav-ctl:#1d2d45;
+ --nav-line:rgba(169,198,238,.22);--nav-hover:#1d3150;--nav-mut:#9aa8bd}}
+:root[data-theme="dark"]{--nav-bg:#152338;--nav-ink:#cfe0f7;--nav-strong:#8db7f0;--nav-ctl:#1d2d45;--nav-line:rgba(169,198,238,.22);--nav-hover:#1d3150;--nav-mut:#9aa8bd}
+.site{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:0 2px 12px;margin:0 0 14px;border-bottom:1px solid var(--nav-line);font-size:.95rem}
+.site .sp{flex:1}
+.site a.brand{display:inline-flex;gap:8px;align-items:center;color:var(--nav-strong);text-decoration:none;font-weight:800;font-size:1.1rem;white-space:nowrap}
+.site a.brand .ico{width:24px;height:24px}
+.site a.sl{color:var(--nav-strong);text-decoration:none;border:1px solid var(--nav-line);border-radius:9px;padding:5px 12px;white-space:nowrap;font-weight:600;font-size:.9rem;line-height:1.5}
+.site a.sl:hover{background:var(--nav-hover)}
+.site a.sl[aria-current]{background:var(--nav-bg)}
+.site .who{color:var(--nav-mut);font-size:.88rem;white-space:nowrap}
+nav.pick{display:flex;flex-wrap:wrap;gap:10px;align-items:center;background:var(--nav-bg);color:var(--nav-ink);border:1px solid var(--nav-line);border-radius:14px;
+ padding:10px 14px;margin:0 0 18px;font-size:.96rem}
+nav.pick .pr{display:flex;flex-wrap:wrap;gap:8px;align-items:center;flex-basis:100%;min-width:0}
+nav.pick .pr2{border-top:1px solid var(--nav-line);padding-top:10px}
 nav.pick form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0}
-nav.pick .lab{font-weight:700;white-space:nowrap}
-nav.pick select,nav.pick input,nav.pick button,nav.pick a{font:inherit;font-size:.95rem;border-radius:9px;padding:7px 12px;line-height:1.4}
-nav.pick select{color:#0b0b0b;background:#ffffff;border:0;font-weight:700;padding-inline-end:26px;cursor:pointer}
-nav.pick input{width:7.5em;direction:ltr;text-align:center;color:#0b0b0b;background:#ffffff;border:0}
+nav.pick .lab{font-weight:700;white-space:nowrap;min-width:2.6em;color:var(--nav-strong)}
+nav.pick select,nav.pick input,nav.pick button,nav.pick a{font:inherit;font-size:.93rem;border-radius:9px;padding:6px 12px;line-height:1.4}
+nav.pick select{color:#0b0b0b;background:#ffffff;border:1px solid var(--nav-line);font-weight:700;padding-inline-end:26px;cursor:pointer}
+nav.pick input{width:7.5em;direction:ltr;text-align:center;color:#0b0b0b;background:#ffffff;border:1px solid var(--nav-line)}
 nav.pick label{white-space:nowrap}
-nav.pick button{cursor:pointer;color:#0b0b0b;background:#ffffff;border:0;font-weight:700}
+nav.pick button{cursor:pointer;color:#ffffff;background:#1d4f91;border:0;font-weight:700}
 nav.pick a{color:var(--nav-ink);text-decoration:none;border:1px solid var(--nav-line);background:var(--nav-ctl);white-space:nowrap;font-weight:600}
 nav.pick a:hover{background:var(--nav-hover)}
 nav.pick a.off{opacity:.38;pointer-events:none}
 nav.pick a.tog{background:transparent}
 nav.pick a.scn.on{background:#f2b33d;color:#2b1d00;border-color:#f2b33d}
 nav.pick .sp{flex:1}
+nav.pick button.fbtn{display:none;background:var(--nav-ctl);color:var(--nav-ink);border:1px solid var(--nav-line)}
+nav.pick button.fbtn.on{background:#f2b33d;color:#2b1d00;border-color:#f2b33d}
 nav.pick details.ppick{position:relative}
 nav.pick details.ppick>summary{list-style:none;cursor:pointer;display:inline-flex;gap:8px;align-items:center}
 nav.pick details.ppick>summary::-webkit-details-marker{display:none}
-nav.pick details.ppick>summary .lab{color:var(--nav-ink)}
-nav.pick details.ppick>summary b{display:inline-block;background:#fff;color:#0b0b0b;border-radius:9px;padding:7px 12px;line-height:1.4;font-size:.95rem;
+nav.pick details.ppick>summary b{display:inline-block;background:#fff;color:#0b0b0b;border:1px solid var(--nav-line);border-radius:9px;padding:6px 12px;line-height:1.4;font-size:.93rem;
  max-width:15em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 nav.pick details.ppick>summary b::after{content:" ▾";font-weight:400}
-nav.pick details.ppick.on>summary b{background:#f2b33d;color:#2b1d00}
-nav.pick details.ppick[open]>summary b{box-shadow:0 0 0 2px #fff,0 0 0 4px rgba(255,255,255,.45)}
+nav.pick details.ppick.on>summary b{background:#f2b33d;color:#2b1d00;border-color:#f2b33d}
+nav.pick details.ppick[open]>summary b{box-shadow:0 0 0 3px rgba(42,120,214,.35)}
 nav.pick form.ppop{position:absolute;top:calc(100% + 8px);inset-inline-start:0;z-index:40;display:block;width:min(360px,86vw);background:#fff;
  color:#0b0b0b;color-scheme:light;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.3);padding:10px;font-size:.95rem}
 nav.pick .ppl{max-height:min(55vh,420px);overflow:auto;display:flex;flex-direction:column;gap:2px;margin:6px 0}
@@ -100,7 +113,7 @@ nav.pick .ppa button{background:#1d4f91;color:#fff}
 nav.pick .ppa a{color:#1d4f91;background:#eef3fb;border-color:#c9d6ea}
 nav.pick .ppa span{color:#5a6577;font-size:.82rem}
 nav.pick .err{flex-basis:100%;background:#fbeaea;color:#8f1f1f;border-radius:8px;padding:6px 10px;font-size:.88rem}
-.dlmsg{position:relative;background:var(--surface,#fff);color:var(--ink,#000);border:1px solid var(--border,#ccc);border-inline-start:4px solid var(--nav-bg);border-radius:10px;
+.dlmsg{position:relative;background:var(--surface,#fff);color:var(--ink,#000);border:1px solid var(--border,#ccc);border-inline-start:4px solid var(--nav-strong);border-radius:10px;
  padding:12px 16px;padding-inline-end:46px;margin:-6px 0 18px;line-height:1.9;font-size:.93rem}
 .dlmsg[hidden]{display:none}
 .dlmsg p{margin:0 0 6px}.dlmsg ul{margin:0;padding-inline-start:20px}
@@ -108,9 +121,24 @@ nav.pick .err{flex-basis:100%;background:#fbeaea;color:#8f1f1f;border-radius:8px
 .dlmsg button.x{position:absolute;top:8px;inset-inline-end:8px;width:30px;height:30px;border:0;border-radius:8px;background:transparent;
  color:inherit;font-size:1.25rem;line-height:1;cursor:pointer}
 .dlmsg button.x:hover{background:rgba(127,127,127,.18)}
-@media (max-width:560px){nav.pick{padding:10px 12px;gap:8px;position:relative}nav.pick .lab{display:none}nav.pick select{flex:1}
- nav.pick details.ppick{position:static}nav.pick form.ppop{left:10px;right:10px;width:auto}}
+@media (max-width:560px){nav.pick{padding:8px 10px;gap:8px;position:relative}nav.pick .lab{display:none}nav.pick select{flex:1}
+ nav.pick button.fbtn{display:inline-block}nav.pick .fold{display:none}nav.pick.fopen .fold{display:flex}
+ nav.pick details.ppick{position:static}nav.pick form.ppop{left:10px;right:10px;width:auto}
+ .site{gap:6px}.site .who{display:none}.site a.sl{padding:4px 9px;font-size:.85rem}}
+@media print{.site,nav.pick{display:none}}
 </style>"""
+
+FOLD_JS = """<script>
+document.querySelectorAll("nav.pick button.fbtn").forEach(function(b){b.addEventListener("click",function(){
+ var o=b.closest("nav").classList.toggle("fopen");b.setAttribute("aria-expanded",o?"true":"false")})});
+</script>"""
+
+
+def site_bar(links=""):
+    """The site line: the site's name (a link to the report) and, on the left, `links` (the pages of the site)."""
+    return (f'<div class="site"><a class="brand" href="/">{report_render.SITE_ICON}<span>{report_render.SITE_NAME}</span></a>'
+            f'<span class="sp"></span>{links}</div>')
+
 
 DL_JS = """<script>
 (function(){
@@ -142,7 +170,7 @@ LOAD_JS = """<style>
 .ldpill b{display:inline-block;width:16px;height:16px;border-radius:50%;border:2.5px solid rgba(255,255,255,.35);border-top-color:#fff;animation:ldspin .8s linear infinite}
 @keyframes ldspin{to{transform:rotate(360deg)}}
 body.loading .ldbar{display:block}body.loading .ldpill{display:flex}
-body.loading .wrap>*:not(nav.pick){opacity:.35;pointer-events:none;transition:opacity .2s}
+body.loading .wrap>*:not(nav.pick):not(.site){opacity:.35;pointer-events:none;transition:opacity .2s}
 body.loading nav.pick{opacity:.7;pointer-events:none}
 @media (prefers-reduced-motion:reduce){.ldbar i{animation:none;left:0;width:100%}.ldpill b{animation:none}}
 </style>
@@ -442,11 +470,16 @@ def downloads_dir():
 def file_name(data, key, view):
     w = data.get("window") or data.get("period") or {}
     stamp = lambda s: (s or "")[:16].replace(" ", "_").replace(":", "")
-    name = f"claude-usage-{key[0]}-{stamp(w.get('start'))}_to_{stamp(w.get('end'))}"
+    name = f"claude-usage-radar-{key[0]}-{stamp(w.get('start'))}_to_{stamp(w.get('end'))}"
     scen = (data.get("scenario") or {}).get("mode") == "new"  # a saved «what if» page must not pass for the real one
     pp = var_params(key[4]).get("p")
     return (name + ("-system" if view == "system" else "") + ("-scenario" if scen else "")
             + (f"-{len(pp.split('.'))}-projects" if pp else "") + ".html")
+
+
+def active_filters(key, view):
+    """How many of the «نما» row's choices are on, for the phone's «فیلترها (n)» (the central server leaves out a forced system)."""
+    return sum(1 for v in var_params(key[4]).values() if v) + (view == "system")
 
 
 def nav_html(params, key, now, fname, error=None):
@@ -487,19 +520,20 @@ def nav_html(params, key, now, fname, error=None):
            if on else "با کلیک، همهٔ عددهای صفحه به حالت «اگر» می‌روند: گویی هر پاسخ با تازه‌ترین مدل همان خانواده که در آن لحظه آمده بود داده شده بود.")
     scn = (f'<a class="tog scn{" on" if on else ""}" id="scnt" href="{html.escape(scenario_href(key, view))}" title="{html.escape(tip)}">'
            f'{"☑" if on else "☐"} اگر مدل تازه به کار رفته بود</a>')
-    save = (f'<a class="save" id="dl" href="{html.escape(dl)}" download="{html.escape(fname)}" '
+    save = (f'<a class="sl save" id="dl" href="{html.escape(dl)}" download="{html.escape(fname)}" '
             f'title="همین گزارش با همهٔ زبانه‌ها، بی‌این نوار، در یک فایل HTML مستقل">ذخیرهٔ HTML</a>')
-    # two rows (2026-10-07, when the bar had grown to two lines on its own): which period on the first, how to show it on
-    # the second; the central server adds its system select after the form, its fund select at <!--r1-->, its left-out
-    # projects switch at <!--r2-->, and a third row of its other pages and «خروج» at <!--r3--> (2026-10-08)
-    return (f'{NAV_CSS}<nav class="pick" aria-label="انتخاب بازه"><div class="pr">'
-            f'<form method="get" action="{path}" autocomplete="off"><span class="lab">بازهٔ گزارش</span><select name="type" onchange="this.form.submit()" aria-label="نوع بازه">{opts}</select>{dates}{hidden}</form>'
+    nf = active_filters(key, view)
+    fbtn = (f'<button type="button" class="fbtn{" on" if nf else ""}" aria-controls="pview" aria-expanded="false">'
+            f'فیلترها{" (" + report_render.fa(nf) + ")" if nf else ""}</button>')
+    # the site line, then «بازه» and «نما» (2026-10-13); the central server puts its pages at <!--site-->, its system select
+    # at <!--sys--> and its left-out projects switch at <!--r2-->
+    return (f'{NAV_CSS}{site_bar(save + "<!--site-->")}<nav class="pick" aria-label="بازه و نمای گزارش"><div class="pr">'
+            f'<form method="get" action="{path}" autocomplete="off"><span class="lab">بازه</span><select name="type" onchange="this.form.submit()" aria-label="نوع بازه">{opts}</select>{dates}{hidden}</form>'
             f'<a href="{html.escape(prev_l)}">→ قبلی</a><a class="{"" if nxt_ok else "off"}" href="{html.escape(next_l)}">بعدی ←</a>'
-            f'<a href="{html.escape(now_l)}">اکنون</a>{account_pick(key, view)}{project_pick(key, view)}<span class="sp"></span><!--r1--></div>'
-            f'<div class="pr pr2"><span class="lab">نمایش</span>'
-            f'<a class="tog" href="{html.escape(toggle)}">{"گزارش کامل" if view == "system" else "خلاصهٔ سیستم (بی‌نام پروژه‌ها)"}</a><!--r2-->{scn}'
-            f'<span class="sp"></span>{save}</div><!--r3-->{err}</nav>'
-            + dl_message(fname))
+            f'<a href="{html.escape(now_l)}">اکنون</a><span class="sp"></span>{fbtn}</div>'
+            f'<div class="pr pr2 fold" id="pview"><span class="lab">نما</span><!--sys-->{account_pick(key, view)}{project_pick(key, view)}{scn}'
+            f'<a class="tog sv" href="{html.escape(toggle)}">{"گزارش کامل" if view == "system" else "خلاصهٔ سیستم (بی‌نام پروژه‌ها)"}</a><!--r2--></div>{err}</nav>'
+            + FOLD_JS + dl_message(fname))
 
 
 def dl_message(fname):
@@ -680,6 +714,11 @@ def page_data(params, now):
     return data, key, error
 
 
+def chip(out, label):
+    """A chip in front of the line under the heading («فقط پروژهٔ …»), so a saved or printed page says it too."""
+    return out.replace('<p class="sub">', f'<p class="sub"><span class="chip">{label}</span> ', 1)
+
+
 def render(params, download=False):
     now = datetime.now()
     data, key, error = page_data(params, now)
@@ -693,15 +732,16 @@ def render(params, download=False):
         data["current_window"] = dict(data["current_window"], href="/")
     out = report_render.render_html(data, None if download else FONT_URL)
     op = data.get("only_projects")
-    if op:  # the heading says it too, so a saved or printed page cannot be taken for every project
+    if op:  # the line under the heading says it too, so a saved or printed page cannot be taken for every project
         nm = [f"«{n}»" for n in op if n]
         lab = (("فقط پروژهٔ " if len(op) == 1 else "فقط پروژه‌های ") + report_render.and_list(nm) if nm and len(nm) <= 3
                else "فقط یک پروژهٔ انتخابی" if len(op) == 1 else f"فقط {report_render.fa(len(op))} پروژهٔ انتخابی")
-        out = out.replace("</h1>", f' <!--keep--><span class="only">· {html.escape(lab)}</span><!--/keep--></h1>', 1)
+        out = chip(out, f"<!--keep-->{html.escape(lab)}<!--/keep-->")
     # the «what if» switch beside the gap sentence and in the banner: a link here, nothing in a saved file
     out = (re.sub(r'<a class="scn-go"[^>]*>.*?</a>', "", out, flags=re.S) if download
            else out.replace('href="#scn"', f'href="{html.escape(scenario_href(key, view))}"'))
-    if not download:
+    if not download:  # the site line carries the site's name, so the header's own line goes
+        out = re.sub(r'<p class="brand">.*?</p>\s*', "", out, count=1, flags=re.S)
         out = out.replace('<div class="wrap">', '<div class="wrap">' + nav_html(params, key, now, fname, error), 1)
         auto = AUTO_JS.replace("@@MS@@", str(AUTO_MIN * 60000)) if is_running(key, now) else ""
         out = out.replace("</body>", DL_JS + LOAD_JS + auto + "</body>", 1)

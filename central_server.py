@@ -423,13 +423,13 @@ _nav_html = rs.nav_html
 
 def central_nav_html(params, key, now, fname, error=None):
     # no «خلاصهٔ سیستم» toggle: the central ledger has no project names to hide, and hiding systems would leave nothing
-    out = re.sub(r'<a class="tog"[^>]*>.*?</a>', "", _nav_html(params, key, now, fname, error), count=1)
+    out = re.sub(r'<a class="tog sv"[^>]*>.*?</a>', "", _nav_html(params, key, now, fname, error), count=1)
     x, only = vparts(key[4])[:2]
     sy = systems()
     owner = getattr(ROLE, "v", None) == "owner"
     scope = getattr(ROLE, "scope", None)
-    if len(sy) > 1 and not scope:  # suggestion 5 (2026-10-07): one system's report; the select sits outside the form, so changing it keeps the period,
-        # and the form carries `s` as a hidden input, so changing the type keeps the system
+    if len(sy) > 1 and not scope:  # suggestion 5 (2026-10-07): one system's report; the select is a set of links, so changing it keeps the period,
+        # and the form carries `s` as a hidden input, so changing the type keeps the system; first in the «نما» row since 2026-10-13
         cur = rs.same_period(key, "full")
         opts = [("", "همهٔ سیستم‌ها")] + [(n, n) for n in sy]
         o = "".join(f'<option value="{html.escape(rs.q(dict(cur, s=v or None), "/"))}"{" selected" if (v or None) == only else ""}>{html.escape(lab)}</option>'
@@ -437,7 +437,7 @@ def central_nav_html(params, key, now, fname, error=None):
         keep = "(/^#tab-[a-z]+$/.test(location.hash)?location.hash:'')"
         pick = (f'<label class="syspick" style="display:inline-flex;gap:8px;align-items:center"><span class="lab">سیستم</span>'
                 f'<select aria-label="سیستم" onchange="location.href=this.value+{keep}">{o}</select></label>')
-        out = out.replace("</form>", "</form>" + pick, 1)
+        out = out.replace("<!--sys-->", pick, 1)
     if owner and any(p.endswith(MARK) for p in projects_all()):
         on = x != "all"
         href = rs.q(dict(rs.same_period(key, "full"), x=None if not on else "all"), "/")
@@ -446,21 +446,36 @@ def central_nav_html(params, key, now, fname, error=None):
         link = (f'<!--keep--><a class="tog xt" href="{html.escape(href)}" title="{html.escape(tip)}">'
                 f'{"☑" if on else "☐"} کنار گذاشتن نتایج پروژه‌های غیرمرتبط</a><!--/keep-->')
         out = out.replace("<!--r2-->", link, 1)
-    # the other pages and «خروج» on a row of their own (2026-10-08: on the first row they pushed it onto a second line)
-    mine = names_of(getattr(ROLE, "v", None), scope, getattr(ROLE, "user", None))
-    funds = ('<!--keep--><a class="tog sys" href="/projects" title="'
+    return out.replace("<!--site-->", site_links(), 1)
+
+
+def site_links(here=None):
+    """The site's other pages, the user and «خروج», on the left of the site line (2026-10-13, row 26 of the site plan; from
+    2026-10-08 a third row of the picker «صفحه‌ها»). `here`: the page shown, marked and not a link to itself."""
+    owner = getattr(ROLE, "v", None) == "owner"
+    scope = getattr(ROLE, "scope", None)
+    user = getattr(ROLE, "user", None)
+    via = getattr(ROLE, "via", None)
+    mine = names_of(getattr(ROLE, "v", None), scope, user)
+    cur = lambda p: ' aria-current="page"' if p == here else ""
+    funds = ('<!--keep--><a class="sl" href="/projects"' + cur("/projects") + ' title="'
              + ("نام دادن به پروژه‌های هر سیستم و کنار گذاشتن پروژه‌های غیرمرتبط" if owner else
                 f"نام دادن به پروژه‌های {html.escape(mine or '')} و کنار گذاشتن پروژه‌های غیرمرتبط")
              + '">نام‌گذاری پروژه‌ها</a><!--/keep-->' if owner or mine else "")
-    via = getattr(ROLE, "via", None)
     tip = ("بیننده‌ها، کلید سیستم‌ها و گذرواژهٔ شما" if owner else "گذرواژهٔ شما، بیننده‌ها و کلید این سیستم" if scope else "گذرواژهٔ شما")
-    access = f'<a class="tog sys" href="/access" title="{tip}">دسترسی‌ها</a>' if owner or via == "session" else ""
-    pages = ("" if scope else systems_link()) + funds + access
-    logout = ('<a class="tog sys" href="/logout" title="خروج از گزارش در این مرورگر">خروج</a>'
-              if via == "session" else "")
-    row = (f'<div class="pr pr2">{"<span class=lab>صفحه‌ها</span>" + pages if pages else ""}<span class="sp"></span>{logout}</div>'
-           if pages or logout else "")
-    return out.replace("<!--r1-->", "", 1).replace("<!--r3-->", row, 1)
+    access = f'<a class="sl" href="/access"{cur("/access")} title="{tip}">دسترسی‌ها</a>' if owner or via == "session" else ""
+    name = (user or {}).get("name") if via == "session" else None
+    who = f'<span class="who" title="نام کاربری شما">{html.escape(name)}</span>' if name else ""
+    logout = '<a class="sl" href="/logout" title="خروج از گزارش در این مرورگر">خروج</a>' if via == "session" else ""
+    return ("" if scope else systems_link(here == "/systems")) + funds + access + who + logout
+
+
+def central_active_filters(key, view):
+    """The phone's «فیلترها (n)»: a viewer's forced system is not a choice they made, so it is not counted."""
+    p = var_params(key[4])
+    if getattr(ROLE, "scope", None):
+        p = dict(p, s=None)
+    return sum(1 for v in p.values() if v)
 
 
 _file_name = rs.file_name
@@ -481,8 +496,8 @@ def central_render(params, download=False):
     params = {k: v for k, v in params.items() if k not in ("view", "k")}
     out, fname = _render(params, download)
     only = vparts(central_variant(params))[1]
-    if only:  # the heading says it too, so a saved or printed page cannot be taken for the whole account
-        out = out.replace("</h1>", f' <span class="only">· فقط سیستم «{html.escape(only)}»</span></h1>', 1)
+    if only:  # the line under the heading says it too, so a saved or printed page cannot be taken for the whole account
+        out = rs.chip(out, f"فقط سیستم «{html.escape(only)}»")
     parts = re.split(r"(<!--keep-->.*?<!--/keep-->)", out, flags=re.S)
     for i in range(0, len(parts), 2):  # odd parts are kept as written: they mean «project», not «system»
         for a, b in WORDS:
@@ -492,17 +507,17 @@ def central_render(params, download=False):
 
 def empty_page():
     return ("<!doctype html><html lang=fa dir=rtl><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<title>گزارش مرکزی</title><style>@font-face{font-family:Vazirmatn;src:url(/font/vazirmatn.woff2) format('woff2');font-weight:100 900;font-display:swap}body{font-family:Vazirmatn,Tahoma,sans-serif;max-width:640px;margin:60px auto;padding:0 16px;"
+            f"<title>{rr.SITE_NAME}</title><style>@font-face{{font-family:Vazirmatn;src:url(/font/vazirmatn.woff2) format('woff2');font-weight:100 900;font-display:swap}}body{{font-family:Vazirmatn,Tahoma,sans-serif;max-width:640px;margin:60px auto;padding:0 16px;"
             "line-height:2;background:#fff;color:#111}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}</style>"
-            "<h1>گزارش مرکزی مصرف Claude</h1><p>هنوز گزارشی از سیستم‌ها نرسیده است. هر سیستم پس از نصب ارسال، "
+            f"<h1>{rr.SITE_NAME}</h1><p>هنوز گزارشی از سیستم‌ها نرسیده است. هر سیستم پس از نصب ارسال، "
             "چند دقیقه بعد در این صفحه ظاهر می‌شود.</p></html>")
 
 
 def locked_page(msg="این صفحه برای دسترسی شما باز نیست."):
     return ("<!doctype html><html lang=fa dir=rtl><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<title>گزارش مرکزی</title><style>@font-face{font-family:Vazirmatn;src:url(/font/vazirmatn.woff2) format('woff2');font-weight:100 900;font-display:swap}body{font-family:Vazirmatn,Tahoma,sans-serif;max-width:640px;margin:60px auto;padding:0 16px;"
+            f"<title>{rr.SITE_NAME}</title><style>@font-face{{font-family:Vazirmatn;src:url(/font/vazirmatn.woff2) format('woff2');font-weight:100 900;font-display:swap}}body{{font-family:Vazirmatn,Tahoma,sans-serif;max-width:640px;margin:60px auto;padding:0 16px;"
             "line-height:2;background:#fff;color:#111}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}</style>"
-            f"<h1>گزارش مرکزی مصرف Claude</h1><p>{html.escape(msg)}</p><p><a href='/'>بازگشت به گزارش</a></p></html>")
+            f"<h1>{rr.SITE_NAME}</h1><p>{html.escape(msg)}</p><p><a href='/'>بازگشت به گزارش</a></p></html>")
 
 
 # ---------------------------------------------------------------- receiving rows
@@ -1064,21 +1079,19 @@ def systems_page(now_utc=None):
              '<li><b>نسخهٔ ابزار</b> نسخهٔ ابزار ارسال روی هر سیستم است. «کهنه» یعنی بهبودهای تازهٔ ابزار هنوز به آن سیستم نرسیده است؛ '
              'در پوشهٔ ابزار روی همان سیستم یک بار دستور <code>git pull</code> زده شود، از نوبت بعدی ارسال اثر می‌کند.</li>'
              '<li>زمان‌ها به وقت تهران است. این صفحه تا وقتی باز است، هر دقیقه خودش را تازه می‌کند.</li></ul></section>')
-    nav = f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span><a class="tog" href="/systems">تازه کردن</a></nav>'
+    nav = rs.NAV_CSS + rs.site_bar(site_links("/systems"))  # row 33 of the site plan: the site line in place of «بازگشت»
     ln = _loc(now)
     return ("<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"<title>وضعیت سیستم‌ها</title>{rr.font_css(rs.FONT_URL)}{SYS_CSS}</head><body><div class=wrap>{nav}"
+            f"<title>وضعیت سیستم‌ها | {rr.SITE_NAME}</title>{rr.font_css(rs.FONT_URL)}{SYS_CSS}</head><body><div class=wrap>{nav}"
             f'<h1>وضعیت سیستم‌ها</h1><p class="sub">هر سیستم کی آخرین بار به سامانه رسید، و دادهٔ سامانه تا چه زمانی است. {rr.jfull(ln)}، ساعت {rr.hm(ln)}</p>'
             f'{verdict}<div class="tiles">{tiles}</div>{table}{notes}</div>{SYS_JS}</body></html>')
 
 
-def funds_page(params, scope=None, all_systems=True):
+def funds_page(params, scope=None):
     """«نام‌گذاری پروژه‌ها» (/projects; /funds until 2026-10-09): every system's projects for the owner, one system's for a
-    viewer who may name it (2026-10-08). `all_systems`: the person sees every system, so the page links to /systems."""
+    viewer who may name it (2026-10-08)."""
     msg = "saved" if params.get("saved") else None
-    nav = (f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><a href="/#tab-funds">زبانهٔ «پروژه‌ها»</a>'
-           '<span class="sp"></span><a class="tog" href="/access">دسترسی‌ها</a>'
-           + ('<a class="tog" href="/systems">وضعیت سیستم‌ها</a>' if all_systems else "") + '</nav>')
+    nav = rs.NAV_CSS + rs.site_bar(site_links("/projects"))
     conn = eng.open_ledger(rs.LEDGER[0])
     try:
         return cf.panel_page(conn, ([scope] if scope in systems() else []) if scope else systems(), datetime.now(), SYS_CSS, nav, msg, scope)
@@ -1097,15 +1110,12 @@ def access_who(role, scope):
 
 def access_page(params, user, via, base, role="owner", scope=None):
     who = access_who(role, scope)
-    named = '<a class="tog" href="/projects">نام‌گذاری پروژه‌ها</a>' if names_of(role, scope, user) else ""
     k = load_keys()
     pushes = push_status()
     by = {n: x for x, n in k["systems"].items()}
     names = all_system_names() if who == "owner" else [scope] if who == "scoped" else []
     S = [{"name": n, "key": by.get(n), "last": _utc((pushes.get(n) or {}).get("last_push_utc"))} for n in names]
-    nav = (f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span>'
-           '<a class="tog" href="/projects">نام‌گذاری پروژه‌ها</a><a class="tog" href="/systems">وضعیت سیستم‌ها</a></nav>' if who == "owner" else
-           f'{rs.NAV_CSS}<nav class="pick" aria-label="بازگشت"><a href="/">→ بازگشت به گزارش</a><span class="sp"></span>{named}</nav>')
+    nav = rs.NAV_CSS + rs.site_bar(site_links("/access"))
     return ca.access_page(SYS_CSS, nav, user, via, S, len(k["owner"]) + len(k["share"]), base, ago, ca.take_flash(params.get("m")),
                           who=who, scope=scope)
 
@@ -1142,7 +1152,7 @@ SYSPOP_CSS = """<style>
 </style>"""
 
 
-def systems_link():
+def systems_link(here=False):
     """The picker's link to /systems, with how many of the systems are active; hovering it (or focusing it) opens a small card
     under it with each system's state and how long ago it last sent (2026-10-08)."""
     try:
@@ -1150,7 +1160,8 @@ def systems_link():
     except Exception:
         return ""
     ok = sum(e["state"] == "ok" for e in S)
-    dot = "#5fd38a" if ok == len(S) else "#f3c05a"
+    dot = "#2fae5f" if ok == len(S) else "#e0a31c"
+    cur = ' aria-current="page"' if here else ""
     rows = ""
     for e in S:
         _, label, cls = SYS_STATE[e["state"]]
@@ -1159,7 +1170,7 @@ def systems_link():
                  f'<span class="n">{html.escape(e["name"])}</span><span class="t">{when}</span></div>')
     pop = (f'<div class="syspop" role="tooltip" id="syspop"><div class="card"><div class="hd">آخرین ارسال هر سیستم</div>{rows}'
            f'<div class="ft">هر سیستم هر ۵ دقیقه می‌فرستد؛ برای جزئیات کلیک کنید.</div></div></div>') if S else ""
-    return (f'{SYSPOP_CSS}<span class="sysw"><a class="tog sys" href="/systems" aria-describedby="syspop">'
+    return (f'{SYSPOP_CSS}<span class="sysw"><a class="sl" href="/systems"{cur} aria-describedby="syspop">'
             f'<span style="color:{dot}" aria-hidden="true">●</span> وضعیت سیستم‌ها ({rr.fa(ok)} از {rr.fa(len(S))} فعال)</a>{pop}</span>')
 
 
@@ -1270,7 +1281,7 @@ class Handler(rs.Handler):
             mine = names_of(role, scope, user)
             if not mine:
                 return self._send(403, locked_page())
-            return self._send(200, funds_page(params, mine, all_systems=not scope))
+            return self._send(200, funds_page(params, mine))
         if scope:  # a viewer of one system: every page is that system's, and the pages about all systems are closed
             if u.path in ("/status", "/systems"):
                 return self._send(403, locked_page())
@@ -1412,6 +1423,7 @@ def setup(data_dir):
     rs.no_projects = lambda var: vparts(var)[:4] + (None,) if any(vparts(var)[:4]) else None
     rs.pick_items = central_pick_items
     rs.file_name = central_file_name
+    rs.active_filters = central_active_filters
 
 
 def main(argv=None):

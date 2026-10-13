@@ -469,7 +469,7 @@ def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
             '<div class="fp-save"><button type="submit">ذخیره</button><span>همهٔ تغییرهای این صفحه با هم ذخیره می‌شوند.</span></div></form>')
     title = f"پروژه‌های {scope}" if scope else "نام‌گذاری پروژه‌ها"
     return ("<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"<title>{esc(title)}</title>{rr.font_css('/font/vazirmatn.woff2')}{css}{PANEL_CSS}</head><body><div class=wrap>{nav}"
+            f"<title>{esc(title)} | {rr.SITE_NAME}</title>{rr.font_css('/font/vazirmatn.woff2')}{css}{PANEL_CSS}</head><body><div class=wrap>{nav}"
             f'<h1>{esc(title)}</h1><p class="sub">{rr.jfull(now)}، ساعت {rr.hm(now)}</p>{msg_html}{intro}{form}</div>{TIMELINE_JS}</body></html>')
 
 
