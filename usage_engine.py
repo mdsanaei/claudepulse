@@ -1480,10 +1480,12 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, na
         nres = len([x for x in cal["resets"] if x["resumed_at"] <= now])
         u = cal["usd_per_pct"] * (1 + nres) if cal["usd_per_pct"] else None  # % of the window's capacity (2026-10-09)
         bp = collections.defaultdict(float)
+        bm = collections.defaultdict(float)  # every model's usage (2026-10-13, the weeks section's «by model» view)
         lost = collections.defaultdict(float)  # what the old models cost beyond the newer ones (chart «مدل قدیمی در هفته‌های اخیر»)
         for r in vis:
             n = names.get(r["proj"], short(r["proj"]))
             bp[n] += api(r)
+            bm[r.get("model") or "?"] += api(r)
             if api(r, "cost0") > api(r, "cs"):
                 lost[n] += api(r, "cost0") - api(r, "cs")
         tot = sum(bp.values())
@@ -1501,6 +1503,8 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, na
                     "resets": nres, "capacity_weeks": 1 + nres,
                     "by_project": {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None}
                                    for k, v in sorted(bp.items(), key=lambda kv: -kv[1])},
+                    "by_model": {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None}
+                                 for k, v in sorted(bm.items(), key=lambda kv: -kv[1])},
                     "lost_usd": round(lt, 2), "lost_pct_points": round(lt / u, 3) if u else None,
                     "lost_by_project": {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None}
                                         for k, v in sorted(lost.items(), key=lambda kv: -kv[1])},
@@ -1524,7 +1528,7 @@ def trend_real(weeks):
             continue
         w["cost_usd"] = round(w["cost_usd"] * f, 2)
         w["lost_usd"] = round(w["lost_usd"] * f, 2)
-        for key in ("by_project", "lost_by_project", "by_group"):
+        for key in ("by_project", "by_model", "lost_by_project", "by_group"):
             for x in (w.get(key) or {}).values():
                 x["cost_usd"] = round(x["cost_usd"] * f, 2)
     return weeks
