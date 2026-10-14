@@ -7,7 +7,7 @@ services:
   radar:
     image: python:3.12-slim
     container_name: radar
-    command: ["python", "/app/central_server.py", "--data", "/data", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["python", "/app/central/central_server.py", "--data", "/data", "--host", "0.0.0.0", "--port", "8000"]
     user: "65534:65534"
     environment:
       TZ: Asia/Tehran

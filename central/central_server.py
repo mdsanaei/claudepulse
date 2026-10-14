@@ -1,9 +1,9 @@
 """Central report: the local viewer's pages for the usage of every system together (phase 2 of
-private/central-usage-and-budgets-plan.md).
+private/designs/central-usage-and-budgets-plan.md).
 
-  python central_server.py --data DIR [--host 0.0.0.0] [--port 8000]   (the service; on the server it runs in Docker)
-  python central_server.py --data DIR --new-key owner|share|system [NAME]   (make a key and print it)
-  python central_server.py --data DIR --list-keys
+  python central/central_server.py --data DIR [--host 0.0.0.0] [--port 8000]   (the service; on the server it runs in Docker)
+  python central/central_server.py --data DIR --new-key owner|share|system [NAME]   (make a key and print it)
+  python central/central_server.py --data DIR --list-keys
 
 Each system sends its rows with central_sync.py to POST /api/push, with its own key; the server stores them in a ledger
 of the same shape as a system's own, with the system's name where a system has the project. So the report, the period
@@ -17,9 +17,9 @@ no system select, no /systems, no other system's name). System keys (DIR/keys.js
 Every signed-in person has /access, cut to what they may see (2026-10-08): a viewer of one system gets its other viewers and
 its own row («دستور اتصال», «کلید تازه»), a viewer of every system only their own password.
 
-  python central_server.py --data DIR --user NAME --owner           (make the owner, or give him a new password; prints it)
-  python central_server.py --data DIR --user NAME [--scope SYSTEM]  (the same for a viewer)
-  python central_server.py --data DIR --list-users | --del-user NAME
+  python central/central_server.py --data DIR --user NAME --owner           (make the owner, or give him a new password; prints it)
+  python central/central_server.py --data DIR --user NAME [--scope SYSTEM]  (the same for a viewer)
+  python central/central_server.py --data DIR --list-users | --del-user NAME
 
 The old page keys still work until the owner revokes them on /access: owner keys see the report and /status, share keys
 the report; both also see /systems, «وضعیت سیستم‌ها». Such a key is given once in the address (/?k=KEY), kept in a cookie,
@@ -31,10 +31,10 @@ chosen in the picker (?a=, default: the most used in the last 7 days); accounts 
 first use, and --name-account gives one another name (kept in DIR/account-names.json). Rows from a sync tool older than
 accounts count as the default account's.
 
-  python central_server.py --data DIR --accounts                  (every account: id, name, plan, systems)
-  python central_server.py --data DIR --name-account ID "NAME"    (ID or its first characters; "" gives back «حساب n»)
-  python central_server.py --data DIR --price-account ID USD      (monthly price of an account whose plan has none; 0 removes it)
-  python central_server.py --data DIR --renews-account ID DATE    (next renewal from Claude's billing page, YYYY-MM-DD; "" removes it)
+  python central/central_server.py --data DIR --accounts                  (every account: id, name, plan, systems)
+  python central/central_server.py --data DIR --name-account ID "NAME"    (ID or its first characters; "" gives back «حساب n»)
+  python central/central_server.py --data DIR --price-account ID USD      (monthly price of an account whose plan has none; 0 removes it)
+  python central/central_server.py --data DIR --renews-account ID DATE    (next renewal from Claude's billing page, YYYY-MM-DD; "" removes it)
 
 The pages' dollars are real cost: each project's share of the span's capacity times what the span cost (2026-10-11). An account
 whose plan has no price (one made with --move-account, or a tier missing from report-settings.json plans) shows API-equivalent
@@ -46,8 +46,8 @@ the owner knows a system worked on another account for a while, a rule moves tha
 that span to an account of its own (2026-10-10; kept in DIR/account-rules.json and applied again to every push, since a
 resent row would bring the old account back). The account's id is made from NAME, so two rules with one name are one account.
 
-  python central_server.py --data DIR --move-account SYSTEM "YYYY-MM-DD HH:MM" "YYYY-MM-DD HH:MM" NAME   (local times, end excluded)
-  python central_server.py --data DIR --drop-account-rule N       (N from --accounts; the rows go back to the default account)
+  python central/central_server.py --data DIR --move-account SYSTEM "YYYY-MM-DD HH:MM" "YYYY-MM-DD HH:MM" NAME   (local times, end excluded)
+  python central/central_server.py --data DIR --drop-account-rule N       (N from --accounts; the rows go back to the default account)
 
 Projects a system leaves out (central_sync.py --exclude) arrive as a hashed list of their sessions; every row of those
 sessions is filed under «<system> · کنارگذاشته» instead of the system. The pages leave those rows out of everything they
@@ -78,12 +78,13 @@ import zlib
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # central_access, central_funds
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # radar/, report_server
 import central_access as ca  # noqa: E402
 import central_funds as cf  # noqa: E402
-import report_render as rr  # noqa: E402
+from radar import report_render as rr  # noqa: E402
 import report_server as rs  # noqa: E402
-import usage_engine as eng  # noqa: E402
+from radar import usage_engine as eng  # noqa: E402
 
 MAX_BODY = 8 * 1024 * 1024        # compressed
 MAX_JSON = 64 * 1024 * 1024       # after decompression

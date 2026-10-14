@@ -1,4 +1,4 @@
-"""Efficiency analysis of one report period (approved on 2026-10-06, private/report-additions-design.md): agents, context size,
+"""Efficiency analysis of one report period (approved on 2026-10-06, private/designs/report-additions-design.md): agents, context size,
 compactions, cache rebuilds after pauses, effort and thinking, skills, tools and errors, active time, and the problems shown
 at the top of the report, each with an English prompt that an agent can act on.
 

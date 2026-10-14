@@ -12,7 +12,7 @@ import traceback
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import usage_engine as eng
+from radar import usage_engine as eng  # noqa: E402
 
 
 def main(argv=None):

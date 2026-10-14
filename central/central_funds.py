@@ -24,8 +24,8 @@ import os
 import threading
 from datetime import datetime, timedelta
 
-import report_render as rr
-import usage_engine as eng
+from radar import report_render as rr
+from radar import usage_engine as eng
 
 FILE = [None]
 SEP = "|"              # "<system>|<project hash>", the key of a project in funds.json

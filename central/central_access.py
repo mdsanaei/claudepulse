@@ -13,7 +13,7 @@ Passwords are stored as PBKDF2-SHA256 hashes, never as such. Five wrong password
 within ten minutes close the door for ten minutes. A system's key starts with «sys_» since this change, so its kind shows at a
 glance; put in the password box, it gets a sentence saying what it is.
 
-central_server.py does the HTTP; this module keeps the users, the sessions and the two pages.
+central_server.py (beside it) does the HTTP; this module keeps the users, the sessions and the two pages.
 """
 import hashlib
 import hmac
@@ -25,7 +25,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-import report_render as rr
+from radar import report_render as rr
 
 USERS = [None]   # DIR/users.json, set by central_server.setup()
 SESS = [None]    # DIR/sessions.json

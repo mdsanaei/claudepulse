@@ -33,9 +33,8 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import jalali  # noqa: E402
-import report_render  # noqa: E402
-import usage_engine as eng  # noqa: E402
+from radar import jalali, report_render  # noqa: E402
+from radar import usage_engine as eng  # noqa: E402
 
 LOCK = threading.RLock()  # the cache and the ledger refresh; builds run outside it (2026-10-07), so a page never waits for another one's build
 LEDGER = [eng.LEDGER]
@@ -325,7 +324,7 @@ def variant(params):
     response repriced on the newest model of its family already out when it was sent), else None; with an account other
     than the default chosen (`?a=`, the same day) or projects chosen (`?p=`, 2026-10-10), (m, account, projects). The
     central server's variant also says whether the projects a system marked as unrelated are left out, and which system
-    (central_server.py)."""
+    (central/central_server.py)."""
     m = "new" if params.get("m") == "new" else None
     a = chosen_account(params)
     p = chosen_projects(params)

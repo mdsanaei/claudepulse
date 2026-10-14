@@ -1007,7 +1007,7 @@ def _make(D):
 
 
 def reset_lines(g):
-    """Q2 of private/report-additions-design.md: one sentence per section on the part of it that came before a free mid-window reset."""
+    """Q2 of private/designs/report-additions-design.md: one sentence per section on the part of it that came before a free mid-window reset."""
     RS, rate = g.get("RS"), g.get("crate")
     if not RS:
         return {}
@@ -1077,7 +1077,7 @@ def _render_html(D, font_url):
     return out
 
 
-# ================================================================= the «what if» view (2026-10-07, private/model-upgrade-scenario-design.md)
+# ================================================================= the «what if» view (2026-10-07, private/designs/model-upgrade-scenario-design.md)
 SCN_CSS = """<style>
 .scnb{position:relative;background:#fff4d6;color:#3d2b00;border:1px solid #f2b33d;border-inline-start:6px solid #e0a020;border-radius:12px;
  padding:14px 18px;margin:0 0 18px;line-height:1.95}
@@ -3586,7 +3586,7 @@ def render_efficiency_html(D):
 
 
 
-# ================================================================= topic tabs (2026-10-06, private/report-pages-split-design.md)
+# ================================================================= topic tabs (2026-10-06, private/designs/report-pages-split-design.md)
 TABS = [
     # the chart first, as in the other tabs (2026-10-12): the period's pace, or the Claude window's forecast with its tiles
     # the verdict is one line above the tabs since 2026-10-13 (row 6 of the site plan), and «هزینهٔ واقعی» is in the method tab (row 7)

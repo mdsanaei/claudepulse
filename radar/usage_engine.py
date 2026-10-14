@@ -19,7 +19,7 @@ import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the repository folder (this file is in radar/)
 HOME = os.path.expanduser("~")
 LOGS = os.path.join(HOME, ".claude", "projects")
 CONFIG = os.path.join(HOME, ".claude.json")
@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS session_accounts (session TEXT, ts TEXT, account TEXT
 # columns added to responses on 2026-10-06 (efficiency analysis); older ledgers get them with ALTER TABLE
 RESPONSE_EXTRA = [("effort", "TEXT"), ("thinking", "INTEGER"), ("skill", "TEXT"), ("agent", "TEXT")]
 TOKEN_TYPES = ["input", "output", "cache_write_5m", "cache_write_1h", "cache_read"]
-# tables whose rows say which account they belong to (2026-10-07, private/account-identity-design.md): column `account`
+# tables whose rows say which account they belong to (2026-10-07, private/designs/account-identity-design.md): column `account`
 ACCOUNT_TABLES = ("responses", "limit_events", "usage_snapshots", "plan_history")
 
 
@@ -281,7 +281,7 @@ class Pricer:
 
 
 def what_if(pricer, model, t, v, speed, c, scen):
-    """A record's model and cost, real and «what if» (2026-10-07, private/model-upgrade-scenario-design.md): `cs` is what the
+    """A record's model and cost, real and «what if» (2026-10-07, private/designs/model-upgrade-scenario-design.md): `cs` is what the
     response would have cost on the newest model of its family already out when it was sent, on the same tokens. `cost` and
     `model` are what the page shows (the «what if» ones when `scen`); `cost0` is always the real cost, which calibrates, since
     dollars per 1 % are a property of the limit, not of how it was used."""
@@ -1838,7 +1838,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     burn_avg = (sum(api(r) for r in cur_all) / usd_per_pct) / (elapsed_h / 24) if (usd_per_pct and elapsed_h > 0) else None
     prev_has = conn.execute("SELECT 1 FROM responses WHERE ts<? LIMIT 1", (to_utc_str(prev_start),)).fetchone() is not None
 
-    # ---- additions of 2026-10 (phase 1 of private/central-usage-and-budgets-plan.md)
+    # ---- additions of 2026-10 (phase 1 of private/designs/central-usage-and-budgets-plan.md)
     for m in models:
         m["projects_cost_usd"] = {names.get(p, short(p)): round(sum(r["cost"] for r in rs if r["model"] == m["model"]), 2)
                                   for p, rs in pc.items() if any(r["model"] == m["model"] for r in rs)}
@@ -1904,7 +1904,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                                     [start + timedelta(hours=fstep * (k + 1)) for k in range(fn)])
     done = [r for r in cal["resets"] if start < r["resumed_at"] <= min(end, now)]
     if done:
-        # Q2 of private/report-additions-design.md: how much of the window came before the (last) mid-window reset
+        # Q2 of private/designs/report-additions-design.md: how much of the window came before the (last) mid-window reset
         at = done[-1]["resumed_at"]
         pre = [r for r in cur if r["ts"] < at]
         bp = collections.defaultdict(float)
@@ -1915,7 +1915,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                                "cost_before_usd": round(pc_, 2), "share_before": round(pc_ / total_cost, 4) if total_cost else 0,
                                "responses_before": len(pre),
                                "projects_before_usd": {k: round(v, 2) for k, v in sorted(bp.items(), key=lambda kv: -kv[1])}}
-    import efficiency
+    from . import efficiency
     data["efficiency"], data["_agent_runs"] = efficiency.analyze(
         conn, cur, names, titles, pricer, dict(settings, _money="real" if real_money else "api"), start, min(end, now) if weeks_ago == 0 else end, lambda r: weight(r, ucap),
         old_models=old_models, span_label=f"{start:%Y-%m-%d %H:%M} to {min(end, now):%Y-%m-%d %H:%M}")
@@ -2274,7 +2274,7 @@ def build_monthly(conn, now, months_ago, live, settings, pricer):
 def period_bounds(ptype, now, offset=0, hist=None):
     """[start, end) and the previous period of the same kind for the period types the viewer offers (not the Claude window).
     `day` (2026-10-10, the owner's request): one calendar day from 00:00 to 24:00 local time, `offset` days back."""
-    import jalali
+    from . import jalali
     if ptype == "day":
         a = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=offset)
         return a, a + timedelta(days=1), (a - timedelta(days=1), a)
@@ -2294,7 +2294,7 @@ def period_bounds(ptype, now, offset=0, hist=None):
 
 def custom_bounds(from_j, to_j):
     """Whole Jalali days, both ends included; the previous period is the same number of days just before."""
-    import jalali
+    from . import jalali
     a = jalali.jdate(*jalali.parse_jdate(from_j))
     b = jalali.jdate(*jalali.parse_jdate(to_j)) + timedelta(days=1)
     if b <= a:
@@ -2528,7 +2528,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     win_events = [{"at": e["at"].strftime(FMT), "kind": e["kind"], "text": e["text"], "project": names.get(e["project"], short(e["project"] or ""))}
                   for e in events if ps <= e["at"] < pe and e["at"] <= now]
     prev_pts = pts_b(before)
-    import efficiency
+    from . import efficiency
     old_rows_ = old_model_rows(cur, names, pricer, settings, None, total_cost)
     eff, eff_runs = efficiency.analyze(conn, cur, names, titles, pricer, dict(settings, _money="real" if real_money else "api"), ps, upto, lambda r: r.get("w"), old_models=old_rows_,
                                        span_label=f"{ps:%Y-%m-%d %H:%M} to {upto:%Y-%m-%d %H:%M}")
@@ -2665,7 +2665,7 @@ def system_view(public):
         v["reset_split"]["projects_before_usd"] = {}
     ef = v.get("efficiency")
     if ef:
-        import efficiency
+        from . import efficiency
         ef["problems"] = efficiency.problems_public(ef.get("problems") or [])
         ef["context"]["sessions_high_rows"] = []
         ef["compactions"]["by_project"] = []
@@ -2770,7 +2770,7 @@ def write_agents_csv(data, folder):
     runs = data.get("_agent_runs")
     if runs is None:
         return []
-    import efficiency
+    from . import efficiency
     write_csv(os.path.join(folder, "agents.csv"), efficiency.CSV_HEADER, efficiency.csv_rows(runs))
     return ["agents.csv"]
 
@@ -2784,9 +2784,9 @@ def write_report_files(data, folder, stem, render=True):
     summary (json + page) beside them."""
     renderer = None
     try:
-        import report_render as renderer
+        from . import report_render as renderer
     except ImportError:
-        out("WARNING: report_render.py not found: no summary written")
+        out("WARNING: radar/report_render.py not found: no summary written")
     pages = renderer is not None and render
     if pages:
         data["files"] += [f"{stem}.html"]
