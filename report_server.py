@@ -690,7 +690,8 @@ def current_window_line(now, var=None):
         e = get(("claude_week", 0, None, None, var), now, touch=False)
         d = e["data"]
         est, w = d["estimate"], d["window"]
-        return {"end": w["end"], "now_pct": est["now_pct"], "at_reset_pct": est["at_reset_pct"], "hits_100_at": est["hits_100_at"]}
+        return {"end": w["end"], "now_pct": est["now_pct"], "at_reset_pct": est["at_reset_pct"], "hits_100_at": est["hits_100_at"],
+                "approx": (d.get("official") or {}).get("percent") is None}
     except Exception:
         return None
 
