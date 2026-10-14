@@ -327,6 +327,8 @@ def week_usage(g, D):
     sub = []
     if O and fetched:
         sub.append(f"عدد رسمی {fa(O['percent'])}٪، ساعت {hm(fetched)}")
+    elif g.get("approx"):
+        sub.append("تقریبی: عدد رسمی این پنجره هنوز نیامده است")
     if at_reset is not None and not past:
         sub.append(f"پیش‌بینی تا بازنشانی {fa(at_reset, 1)}٪")
     return {"label": "مصرف پایان پنجره (برآورد)" if past else "مصرف کنونی (برآورد)", "value": f"{fa(now_pct, 1)}٪",
@@ -575,7 +577,7 @@ def _make(D):
     # state of the banner
     if past:
         ST = "past"
-    elif not O or not rate_raw or now_pct is None:
+    elif not rate_raw or now_pct is None:
         ST = "none"
     elif now_pct >= 100:
         ST = "over"
@@ -587,6 +589,14 @@ def _make(D):
         ST = "ok"
     rate = None if ST == "none" else rate_raw
     HAS = bool(rate)
+    # no official number of this window yet (Claude Code refreshes its cache only now and then), but a rate borrowed from
+    # another window or taken from a weekly-limit refusal: the estimate is shown, marked approximate (2026-10-14; until then
+    # the page dropped the rate and said it was never built)
+    approx = bool(rate and not O and not past)
+    src_at = T(C["snapshot_fetched_at"]) if C.get("snapshot_fetched_at") else None
+    src_txt = (f"از لحظهٔ رسیدن به سقف هفتگی در همین پنجره" if C.get("source") == "limit_hit"
+               else f"از عدد رسمی {fa(C['snapshot_percent'])} درصد در {jfull(src_at)}، ساعت {hm(src_at)}، در پنجرهٔ دیگر"
+               if src_at and C.get("snapshot_percent") is not None else "از پنجرهٔ دیگر")
     # `rate` is 1 % of the weekly meter; `crate` is 1 % of this window's capacity, one limit more for each free reset used in
     # it (2026-10-09). The meter, the estimate and the forecast use `rate`; every other % of the page uses `crate`.
     CP = D.get("capacity") or {}
@@ -713,7 +723,11 @@ def _make(D):
                 src = f" (دریافت‌شده {jfull(T(C['snapshot_fetched_at']))}، ساعت {hm(T(C['snapshot_fetched_at']))})" if C.get("snapshot_fetched_at") else ""
                 body += f"عدد رسمی خود این پنجره ثبت نشده است و ضریب تبدیل از اندازهٔ رسمی پنجرهٔ دیگری گرفته شده{src}؛ پس درصدها فقط تقریبی‌اند."
             return ("این پنجرهٔ هفتگی پایان یافته و پیش‌بینی ندارد", body)
-        body = (f"تا اکنون حدود {fa(now_pct, 1)} درصد از سقف هفتگی کل حساب مصرف شده است (عدد رسمی {fa(O['percent'])} درصد برای همهٔ دستگاه‌ها، دریافت‌شده در ساعت {hm(fetched)}). ")
+        if approx:
+            body = (f"تا اکنون حدود {fa(now_pct, 1)} درصد از سقف هفتگی مصرف شده است. این برآورد تقریبی است: عدد رسمی این پنجره هنوز دریافت نشده "
+                    f"و ضریب تبدیل {src_txt} ساخته شده است، و فقط مصرف ثبت‌شده در این گزارش را می‌شمارد. ")
+        else:
+            body = (f"تا اکنون حدود {fa(now_pct, 1)} درصد از سقف هفتگی کل حساب مصرف شده است (عدد رسمی {fa(O['percent'])} درصد برای همهٔ دستگاه‌ها، دریافت‌شده در ساعت {hm(fetched)}). ")
         if ST == "over":
             body += f"تا بازنشانی (ریست) سقف {dur(hours_left * 60)} مانده است."
             return ("سقف هفتگی رسیده است", body)
@@ -781,10 +795,13 @@ def _make(D):
             METHOD.append(("تازگی عدد رسمی", f"عدد رسمی را Claude Code در حافظهٔ نهان خودش نگه می‌دارد و فقط به اندازهٔ تازگی همان حافظه معتبر است. در این گزارش {dur(age_min)} پیش دریافت شده است."
                            + (" برآورد ممکن است از واقعیت دور باشد." if age_min > 180 else "")))
         else:
-            METHOD.append(("تازگی عدد رسمی", "عدد رسمی دریافت نشد."))
+            METHOD.append(("تازگی عدد رسمی", "عدد رسمی این پنجره هنوز در حافظهٔ نهان Claude Code نیست. Claude Code این عدد را فقط گاه‌به‌گاه از Anthropic می‌گیرد"
+                           + (f"؛ ضریب تبدیل {src_txt} ساخته شده است، پس برآورد اکنون و پیش‌بینی تقریبی‌اند و مصرف دستگاه‌هایی را که در این گزارش نیستند نمی‌بینند." if approx else ".")))
         if burn is not None and rate and now_pct is not None:
             avg = X.get("burn_pct_per_day_window_avg")
-            METHOD.append(("پیش‌بینی", f"برآورد اکنون = عدد رسمی + (هزینهٔ ثبت‌شده پس از دریافت آن ÷ ضریب). آهنگ مصرف = هزینهٔ ۲۴ ساعت گذشته ÷ ضریب، یعنی {fa(burn, 1)} درصد در روز. پیش‌بینی در بازنشانی = برآورد اکنون + آهنگ × ساعت‌های باقی‌مانده ÷ ۲۴. زمان رسیدن به ۱۰۰ درصد فقط اگر پیش از بازنشانی باشد گزارش می‌شود. این برون‌یابی خطی است"
+            METHOD.append(("پیش‌بینی", ("برآورد اکنون = هزینهٔ ثبت‌شده از آغاز پنجره (یا از آخرین بازنشانی) ÷ ضریب" if approx
+                                        else "برآورد اکنون = عدد رسمی + (هزینهٔ ثبت‌شده پس از دریافت آن ÷ ضریب)")
+                           + f". آهنگ مصرف = هزینهٔ ۲۴ ساعت گذشته ÷ ضریب، یعنی {fa(burn, 1)} درصد در روز. پیش‌بینی در بازنشانی = برآورد اکنون + آهنگ × ساعت‌های باقی‌مانده ÷ ۲۴. زمان رسیدن به ۱۰۰ درصد فقط اگر پیش از بازنشانی باشد گزارش می‌شود. این برون‌یابی خطی است"
                            + (f"؛ میانگین کل پنجره تا اکنون {fa(avg, 1)} درصد در روز بوده است، پس اگر آهنگ کار عوض شود پیش‌بینی هم عوض می‌شود." if avg is not None else "؛ اگر آهنگ کار عوض شود پیش‌بینی هم عوض می‌شود.")))
         else:
             METHOD.append(("پیش‌بینی", "پیش‌بینی ساخته نشد."))
@@ -826,6 +843,8 @@ def _make(D):
     if rate and C.get("source") == "limit_hit":
         calib = (f"ضریب تبدیل: هر ۱ درصد از سقف هفتگی ≈ {usd2(rate_api)} ارزش معادل API، ساخته‌شده از لحظهٔ رسیدن به سقف هفتگی در همین پنجره "
                  "(مصرف ثبت‌شده تا آن لحظه ÷ ۱۰۰).")
+    elif rate and C.get("source") == "borrowed":
+        calib = f"ضریب تبدیل: هر ۱ درصد از سقف هفتگی ≈ {usd2(rate_api)} ارزش معادل API، ساخته‌شده {src_txt}."
     elif rate:
         calib = (f"ضریب تبدیل: هر ۱ درصد از سقف هفتگی ≈ {usd2(rate_api)} ارزش معادل API، از {fa(snaps)} اندازهٔ رسمی"
                  + (f" (از {usd2(sp_['min'])} تا {usd2(sp_['max'])})" if snaps > 1 and sp_ else "")
@@ -1335,8 +1354,11 @@ def verdict_line(cls, text, keep=False):
 def vline_text(g):
     """The verdict of a Claude-window page in one sentence: the conclusion and what is new beside the bar's figures."""
     ST, VT = g["ST"], g["VT"]
+    note = " برآوردها تقریبی‌اند، چون عدد رسمی این پنجره هنوز نیامده است." if g.get("approx") else ""
     if ST in ("ok", "warning") and g["at_reset"] is not None:
-        return f"{VT}؛ فاصلهٔ پیش‌بینی تا سقف {fa(100 - g['at_reset'], 1)} واحد درصد است."
+        return f"{VT}؛ فاصلهٔ پیش‌بینی تا سقف {fa(100 - g['at_reset'], 1)} واحد درصد است.{note}"
+    if ST in ("critical", "over") and note:
+        return VT + "." + note
     if ST == "none":
         return f"{VT}: {g['VB']}"
     return VT + "."
