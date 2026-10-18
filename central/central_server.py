@@ -696,6 +696,26 @@ def account_rules():
     return (eng.load_json(RULES_FILE[0], {}) or {}).get("rules") or []
 
 
+def rule_accounts():
+    return {r["account"] for r in account_rules()}
+
+
+def mark_api_once(conn):
+    """Once per ledger (2026-10-18): give every response already stored paid from API credit its own account (eng.mark_api;
+    each push does the same for the sessions it brings)."""
+    if conn.execute("SELECT 1 FROM meta WHERE key='api_v1'").fetchone():
+        return None
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        n = eng.mark_api(conn, keep=rule_accounts())
+        conn.execute("INSERT OR REPLACE INTO meta VALUES ('api_v1', ?)", (datetime.now().strftime(eng.FMT),))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return n
+
+
 def rule_span(r):
     """A rule's [from, to) as the ledger writes times (UTC, microseconds)."""
     return tuple(eng.to_utc_str(datetime.strptime(r[k], "%Y-%m-%d %H:%M:%S")) for k in ("from", "to"))
@@ -746,6 +766,8 @@ def store(system, table, rows, nbytes=0, client=None):
                 data = [tuple(r) + ((proj(r),) if has_project else ()) for r in rows]
             conn.execute("BEGIN IMMEDIATE")
             conn.executemany(sql, data)
+            if table == "responses":  # usage paid from API credit gets its own account, whatever the system sent
+                eng.mark_api(conn, {r[si] for r in rows}, keep=rule_accounts())
             if table in RULE_TABLES:  # a resent row brings back the account the system knew; the owner's rule wins
                 apply_account_rules(conn, system, (table,))
             st = json.loads((conn.execute("SELECT value FROM meta WHERE key=?", ("push:" + system,)).fetchone() or ["{}"])[0])
@@ -1581,6 +1603,14 @@ def main(argv=None):
         k = load_keys()
         print(json.dumps({"owner": len(k["owner"]), "share": len(k["share"]), "systems": sorted(k["systems"].values())}, ensure_ascii=False))
         return 0
+    conn = eng.open_ledger(rs.LEDGER[0])
+    try:
+        ensure_schema(conn)
+        n = mark_api_once(conn)
+    finally:
+        conn.close()
+    if n is not None:
+        eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} {n:,} responses marked as paid from API credit (once)")
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} central server listening on {a.host}:{a.port}")
     if not a.no_prewarm:

@@ -281,7 +281,7 @@ def money_html(D):
     """The note that this account's price is not known, so the page's dollars are API-equivalent value, not real cost
     (2026-10-11). Nothing when the dollars are real or the page has no money block (a cache from before)."""
     MN = D.get("money") or {}
-    if MN.get("mode") != "api" or MN.get("missing") != "price":
+    if MN.get("mode") != "api" or MN.get("missing") != "price" or is_api(D):
         return ""
     nm = (D.get("account") or {}).get("name")
     who = f"حساب «{esc(nm)}»" if nm else "این حساب"
@@ -292,11 +292,20 @@ def money_html(D):
             f'<p>{body}</p></div>')
 
 
+def is_api(D):
+    """The page is of usage paid from API credit (usage_engine.mark_api): no weekly limit, its dollars are what was paid."""
+    return bool((D.get("account") or {}).get("api"))
+
+
+API_NOTE = ("Claude Code در این مصرف با کلید API کار کرده است و هزینه‌اش از اعتبار API کم شده، نه از سقف هفتگی اشتراک؛ "
+            "پس درصد سقف و پیش‌بینی ندارد. دلارهای این صفحه به قیمت API‌اند و همان مبلغی‌اند که از اعتبار کم شده است.")
+
+
 def usage_hint_html(D):
     """The reminder to run /usage when the current Claude window has no official number yet (2026-10-14, the owner's choice
     over fetching it by the tool itself): Claude Code fetches that number only now and then, and /usage fetches it at once."""
     X = D.get("window_extra") or {}
-    if X.get("is_past_window") or (D.get("window") or {}).get("weeks_ago") or (D.get("official") or {}).get("percent") is not None:
+    if X.get("is_past_window") or (D.get("window") or {}).get("weeks_ago") or (D.get("official") or {}).get("percent") is not None or is_api(D):
         return ""
     where = "روی یکی از سیستم‌های متصل به مرکز" if D.get("central") else "روی همین رایانه"
     state = ("برآوردهای این صفحه تقریبی‌اند، چون ضریب تبدیل از عدد رسمی پنجرهٔ دیگری ساخته شده است."
@@ -337,8 +346,8 @@ def week_usage(g, D):
     """The large usage figure of a Claude window page: the estimate now (or at the end of a past window)."""
     O, now_pct, at_reset, past, fetched = g["O"], g["now_pct"], g["at_reset"], g["past"], g["fetched"]
     if now_pct is None:
-        return {"label": f"{VAL()} تا اکنون", "value": usd(D["totals"]["cost_usd"]),
-                "sub": "درصد سقف برآورد نشد، چون عدد رسمی‌ای برای سنجش در دست نیست."}
+        return {"label": "هزینه از اعتبار API تا اکنون" if is_api(D) else f"{VAL()} تا اکنون", "value": usd(D["totals"]["cost_usd"]),
+                "sub": "پرداخت‌شده از اعتبار API؛ سقف هفتگی ندارد." if is_api(D) else "درصد سقف برآورد نشد، چون عدد رسمی‌ای برای سنجش در دست نیست."}
     sub = []
     if O and fetched:
         sub.append(f"عدد رسمی {fa(O['percent'])}٪، ساعت {hm(fetched)}")
@@ -714,6 +723,8 @@ def _make(D):
 
     # ---- banner
     def verdict():
+        if is_api(D) and (ST == "none" or (ST == "past" and not rate)):
+            return ("این مصرف از اعتبار API پرداخت شده است", f"{API_NOTE} هزینهٔ آن در این پنجره {usd(cost_total)} است.")
         if ST == "none":
             miss = []
             if not O:
@@ -779,13 +790,15 @@ def _make(D):
             sf = C.get("snapshot_fetched_at")
             m2 += (f" برای این پنجره اندازهٔ رسمی ثبت نشده و ضریب از اندازهٔ پنجرهٔ دیگری ({jfull(T(sf))}، ساعت {hm(T(sf))}) گرفته شده است." if sf else "")
     else:
-        m2 = "ضریب تبدیل ساخته نشده است، پس همهٔ مقدارها به دلار (معادل API) آمده‌اند."
+        m2 = ("مصرف از اعتبار API سقف هفتگی ندارد، پس همهٔ مقدارها به دلار آمده‌اند." if is_api(D)
+              else "ضریب تبدیل ساخته نشده است، پس همهٔ مقدارها به دلار (معادل API) آمده‌اند.")
     METHOD = ([("دلارهای این صفحه", f"هر مبلغ دلاری این صفحه هزینهٔ واقعی است، یعنی سهم همان مصرف از پولی که برای اشتراک پرداخت می‌شود: "
                                      f"درصدی که از ظرفیت این {wk} برده، ضرب‌در هزینهٔ هر ۱ درصد آن ({usd2(crate)}). سهم هفته از اشتراک برابر مبلغ ماهانه × ۱۲ ÷ ۳۶۵ "
                                      "برای هر روز است، و بخش مصرف‌نشدهٔ ظرفیت جدا می‌ماند (بخش «هزینهٔ واقعی»).")] if REAL() and crate else []) + [
         ("ارزش معادل API", "هر پاسخ Claude Code بر پایهٔ مدل و نوع توکن (ورودی، خروجی، نوشتن در حافظهٔ نهان، خواندن از آن) با قیمت‌های API به دلار تبدیل می‌شود. "
                            + ("این دلار پرداخت واقعی نیست و در این صفحه فقط وزن نسبی پاسخ‌ها را می‌سنجد، تا روشن شود هر پاسخ چند درصد از سقف را برده است."
-                              if REAL() else "این دلار پرداخت واقعی نیست و فقط وزن نسبی مصرف را می‌سنجد.")),
+                              if REAL() else "این مصرف با کلید API انجام شده، پس همین دلار مبلغی است که از اعتبار API کم شده است."
+                              if is_api(D) else "این دلار پرداخت واقعی نیست و فقط وزن نسبی مصرف را می‌سنجد.")),
         ("تبدیل به درصد سقف", m2),
         ("درصد شمارنده و درصد ظرفیت", "در این صفحه دو گونه درصد هست. عدد رسمی، برآورد اکنون، آهنگ مصرف و پیش‌بینی درصد شمارندهٔ سقف هفتگی Claude‌اند، "
                                       "همان که Claude Code نشان می‌دهد. بقیهٔ درصدها (سهم پروژه‌ها، روزها، ساعت‌ها، مدل‌ها و نشست‌ها) از ظرفیت این هفته‌اند: "
@@ -865,7 +878,7 @@ def _make(D):
                  + (f" (از {usd2(sp_['min'])} تا {usd2(sp_['max'])})" if snaps > 1 and sp_ else "")
                  + ("، گرفته‌شده از پنجرهٔ دیگر." if fallback else "."))
     else:
-        calib = "ضریب تبدیل ساخته نشده است."
+        calib = "مصرف از اعتبار API سقف هفتگی ندارد، پس درصد و پیش‌بینی ندارد." if is_api(D) else "ضریب تبدیل ساخته نشده است."
     if rate and kcap > 1:
         calib += f" ظرفیت این هفته {fa(kcap)} سقف است، پس هر ۱ درصد از ظرفیت آن ≈ {usd2(crate)}."
     if breakdown:
@@ -1675,7 +1688,8 @@ def _mmake(D):
         gap = PCE["pct"][-1] - (u_ - a_).total_seconds() / max((pe - a_).total_seconds(), 1) * 100
         vline += (f"؛ مصرف {fa(abs(gap), 1)} واحد {'جلوتر' if gap > 0 else 'عقب‌تر'} از گذشت زمان است" if abs(gap) >= 0.05
                   else "؛ مصرف هم‌پای گذشت زمان است")
-    vline += "." if weeks_eq is not None else ". برای بخشی از هفته‌ها ضریب تبدیلی در دسترس نبود، پس درصد ظرفیت محاسبه نشد."
+    vline += ("." if weeks_eq is not None else ". این مصرف از اعتبار API پرداخت شده و سقف هفتگی ندارد، پس درصد ظرفیت ندارد." if is_api(D)
+              else ". برای بخشی از هفته‌ها ضریب تبدیلی در دسترس نبود، پس درصد ظرفیت محاسبه نشد.")
     cost_txt = (f"سهم این {plabel} از اشتراک {usd2(SB['period_cost_usd'])} است ({plan_txt}). هر ۱ درصد از ظرفیت آن "
                 f"{usd2(SB['per_pct_usd'] or 0)} هزینه دارد و ارزش معادل API همین مصرف {fa(SB['value_multiple'] or 0)} برابر هزینهٔ واقعی است."
                 if SB.get("period_cost_usd") is not None else "")
@@ -1698,7 +1712,7 @@ def _mmake(D):
                      "آن تاریخ را یک بار ثبت کنید تا دوره‌ها از همان روز آغاز شوند.")
     if any(w.get("calibration") == "borrowed" for w in D.get("weeks") or []):
         notes.append("برای هفته‌هایی که عدد رسمی ثبت نشده است (ثبت از ۱۳ مهر ۱۴۰۵ آغاز شد)، ضریب از نزدیک‌ترین اندازهٔ رسمی گرفته شده و درصد آن‌ها تقریبی است.")
-    if SB.get("plan_assumed_before_first_seen"):
+    if SB.get("plan_assumed_before_first_seen") and not is_api(D):
         notes.append("طرح اشتراک برای بخشی از این بازه ثبت نشده بود و همان طرحی فرض شده که نخستین بار دیده شد.")
     lf = Pd.get("ledger_first")
     if lf and T(lf) > ps:
@@ -1723,8 +1737,9 @@ def _mmake(D):
                           "سهم هر روز از اشتراک برابر مبلغ ماهانه × ۱۲ ÷ ۳۶۵ است و سهم بازه جمع روزهای آن است. ")
                          + "هر ۱ درصد از ظرفیت یک‌صدم هزینهٔ بازه است؛ اگر بیش از ظرفیت مصرف شده باشد، هزینه به نسبت مصرف تقسیم می‌شود."
                          + (" هر مبلغ دلاری این صفحه همین هزینهٔ واقعی است: درصدی که از ظرفیت برده ضرب‌در هزینهٔ هر ۱ درصد." if REAL() else "")),
-        ("ارزش معادل API", "قیمت همین توکن‌ها اگر از API خریده می‌شد. پرداخت واقعی نیست و فقط وزن نسبی مصرف را می‌سنجد"
-                           + ("، تا روشن شود هر پاسخ چند درصد از سقف را برده است." if REAL() else ".")),
+        ("ارزش معادل API", "قیمت همین توکن‌ها اگر از API خریده می‌شد. "
+                           + ("این مصرف با کلید API انجام شده، پس همین دلار مبلغی است که از اعتبار API کم شده است." if is_api(D) else
+                              "پرداخت واقعی نیست و فقط وزن نسبی مصرف را می‌سنجد" + ("، تا روشن شود هر پاسخ چند درصد از سقف را برده است." if REAL() else "."))),
         ("سیستم‌ها", f"این گزارش ثبت‌های سیستم‌های {'، '.join(D['central']['systems'])} را دارد که خلاصهٔ مصرف خود را به مرکز می‌فرستند.")
         if (D.get("central") or {}).get("systems") else ("دستگاه‌های دیگر", "این گزارش فقط ثبت‌های همین سیستم را دارد."),
     ]
@@ -1878,7 +1893,7 @@ def _sessions_html(D, g, unit_pct):
 def _cur_window_html(D):
     """The current Claude window on a period page, one line under the verdict line (2026-10-13; in the summary tiles before)."""
     cw = D.get("current_window")
-    if not cw:
+    if not cw or is_api(D):  # usage paid from API credit has no weekly limit
         return ""
     t = f"پنجرهٔ هفتگی جاری Claude (تا {jfull(T(cw['end']))}، {hm(T(cw['end']))}): برآورد اکنون {P(cw['now_pct'], 1) if cw.get('now_pct') is not None else '—'}"
     if cw.get("at_reset_pct") is not None:

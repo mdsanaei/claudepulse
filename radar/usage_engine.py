@@ -600,7 +600,7 @@ def ingest(conn, stats):
         stats["efficiency_backfill"] = True
     if not conn.execute("SELECT 1 FROM meta WHERE key='accounts_v1'").fetchone():
         stats["account_lines_backfilled"] = backfill_accounts(conn)
-    new_orgs = set()
+    new_orgs, touched = set(), set()
     known = {r[0]: r for r in conn.execute("SELECT path,size,mtime,offset FROM files")}
     # a slug's folder; one that does not give the slug (a session started elsewhere) is looked for again in new files
     have_path = {p for p, cwd in conn.execute("SELECT project, cwd FROM project_paths") if cwd and cwd_slug(cwd).lower() == p.lower()}
@@ -647,6 +647,7 @@ def ingest(conn, stats):
         if ext["min_ts"] and (stats["min_new_ts"] is None or ext["min_ts"] < stats["min_new_ts"]):
             stats["min_new_ts"] = ext["min_ts"]
         if rows:
+            touched.add(sess)
             c0 = conn.total_changes
             conn.executemany(UPSERT, rows)
             stats["_changes"] += conn.total_changes - c0
@@ -679,6 +680,11 @@ def ingest(conn, stats):
     n1 = conn.execute("SELECT count(*) FROM responses").fetchone()[0]
     stats["responses_added"] = n1 - n0
     assign_accounts(conn, new_orgs)
+    if conn.execute("SELECT 1 FROM meta WHERE key='api_v1'").fetchone():
+        stats["api_marked"] = mark_api(conn, touched | new_orgs)
+    else:  # once (2026-10-18): every session already in the ledger
+        stats["api_marked"] = mark_api(conn)
+        conn.execute("INSERT OR REPLACE INTO meta VALUES ('api_v1', ?)", (datetime.now().strftime(FMT),))
     return stats
 
 
@@ -746,6 +752,77 @@ def assign_accounts(conn, sessions=()):
             (SELECT s.account FROM session_accounts s WHERE s.session={t}.session ORDER BY s.ts LIMIT 1),
             (SELECT p.account FROM plan_history p WHERE p.account IS NOT NULL AND p.observed_utc<={t}.ts ORDER BY p.observed_utc DESC LIMIT 1),
             ?) WHERE account IS NULL""", (last,))
+
+
+# ---------------------------------------------------------------- usage paid from API credit (2026-10-18)
+def api_account(a):
+    """The account that usage paid from API credit (an API key in place of the subscription login) goes by: one per
+    subscription account it was sent beside, hashed like account_id, the same on every system."""
+    return hashlib.sha256(("claude-api:" + (a or "")).encode("utf-8")).hexdigest()[:16]
+
+
+def api_ids(conn):
+    """{API account id: the account it belongs beside} for every account the ledger knows (and rows without one). Kept in
+    meta too, since an account whose every response was paid by key is then nowhere else in the ledger."""
+    r = conn.execute("SELECT value FROM meta WHERE key='api_accounts'").fetchone()
+    known = json.loads(r[0]) if r else {}
+    base = {None}
+    for t in ACCOUNT_TABLES:
+        base.update(a for (a,) in conn.execute(f"SELECT DISTINCT account FROM {t}") if a not in known)
+    return {**{api_account(a): a for a in base}, **known}
+
+
+def save_api_ids(conn, rev, used):
+    """Remember the API accounts in use (`used`) with the account each belongs beside."""
+    r = conn.execute("SELECT value FROM meta WHERE key='api_accounts'").fetchone()
+    known = json.loads(r[0]) if r else {}
+    new = {a: rev[a] for a in used if a not in known}
+    if new:
+        conn.execute("INSERT OR REPLACE INTO meta VALUES ('api_accounts', ?)", (json.dumps({**known, **new}),))
+
+
+def mark_api(conn, sessions=None, keep=()):
+    """Give the responses paid from API credit their API account, and give back the subscription account to rows that are
+    not (any more). The logs do not say how a request was paid, but the cache does: signed in with the subscription,
+    Claude Code writes the main session's cache for 1 hour; with an API key it cannot, so it writes it for 5 minutes
+    (subagents always write 5 minutes). Every main-session response that writes the cache is so a signal; each response
+    of the session (its subagents' and those that write nothing too) follows the last signal at or before it, else the
+    first after it, else counts as the subscription's. Checked on 2026-10-18 against every system: all but a couple of the
+    main-session responses on the subscription wrote 1 hour, and one of those was the one response really paid by key.
+    `sessions`: only these (None: every session); `keep`: accounts left alone (the central server's own rules)."""
+    rev = api_ids(conn)
+    sql = "SELECT key, ts, session, is_subagent, cache_write_5m, cache_write_1h, account FROM responses"
+    if sessions is None:
+        rows = conn.execute(sql).fetchall()
+    else:
+        sessions, rows = sorted(s for s in sessions if s), []
+        for i in range(0, len(sessions), 500):
+            ch = sessions[i:i + 500]
+            rows += conn.execute(sql + f" WHERE session IN ({','.join('?' * len(ch))})", ch).fetchall()
+    by = {}
+    for r in rows:
+        by.setdefault(r[2], []).append(r)
+    upd, used = [], set()
+    for xs in by.values():
+        xs.sort(key=lambda r: r[1] or "")
+        sig = [(r[1] or "", (r[4] or 0) > 0 and not r[5]) for r in xs if not r[3] and ((r[4] or 0) > 0 or (r[5] or 0) > 0)]
+        j, cur = 0, (sig[0][1] if sig else False)
+        for r in xs:
+            while j < len(sig) and sig[j][0] <= (r[1] or ""):
+                cur = sig[j][1]
+                j += 1
+            if r[6] in keep:
+                continue
+            base = rev.get(r[6], r[6])
+            want = api_account(base) if cur else base
+            if cur:
+                rev[want] = base
+                used.add(want)
+            if want != r[6]:
+                upd.append((want, r[0]))
+    conn.executemany("UPDATE responses SET account=? WHERE key=?", upd)
+    save_api_ids(conn, rev, used)
+    return len(upd)
 
 
 def snapshot_account(conn, account_uuid):
@@ -960,12 +1037,17 @@ def default_account(conn, ids, now=None):
     """The account a page shows when none is chosen: the one with the most responses in the last 7 days, else the last used."""
     if len(ids) <= 1:
         return ids[0] if ids else None
+    api = set(api_ids(conn))  # usage paid from API credit has no limit of its own to show: never the default
+    if all(a in api for a in ids):
+        api = set()
+    ids = [a for a in ids if a not in api]
     since = to_utc_str((now or datetime.now()) - timedelta(days=7))
-    rows = conn.execute("SELECT account, COUNT(*) FROM responses WHERE ts>=? AND account IS NOT NULL GROUP BY account", (since,)).fetchall()
+    rows = [r for r in conn.execute("SELECT account, COUNT(*) FROM responses WHERE ts>=? AND account IS NOT NULL GROUP BY account",
+                                    (since,)).fetchall() if r[0] not in api]
     if rows:
         return max(rows, key=lambda r: (r[1], -ids.index(r[0]) if r[0] in ids else -len(ids)))[0]
-    r = conn.execute("SELECT account FROM responses WHERE account IS NOT NULL ORDER BY ts DESC LIMIT 1").fetchone()
-    return r[0] if r else ids[0]
+    r = max(((conn.execute("SELECT MAX(ts) FROM responses WHERE account=?", (a,)).fetchone()[0] or "", a) for a in ids), default=None)
+    return r[1] if r else None
 
 
 def account_scope(conn, settings, now=None):
@@ -1001,10 +1083,17 @@ def fa_digits(x):
 
 
 def account_names(conn, ids=None):
-    """{account id: name}: the name given with `--name-account` (ACCOUNT_NAMES_FILE), else «حساب n» in order of first use."""
+    """{account id: name}: the name given with `--name-account` (ACCOUNT_NAMES_FILE), else «حساب n» in order of first use,
+    or «اعتبار API» for usage paid from API credit (with its account's name when more than one account has some)."""
     ids = account_ids(conn) if ids is None else ids
     own = load_json(ACCOUNT_NAMES_FILE, {}) or {}
-    return {a: str(own.get(a) or "").strip() or f"حساب {fa_digits(i + 1)}" for i, a in enumerate(ids)}
+    rev = api_ids(conn)
+    api = [a for a in ids if a in rev]
+    out = {a: str(own.get(a) or "").strip() or f"حساب {fa_digits(i + 1)}" for i, a in enumerate(x for x in ids if x not in rev)}
+    for a in api:
+        b = rev[a]
+        out[a] = str(own.get(a) or "").strip() or "اعتبار API" + (f" · {out.get(b) or 'بی‌حساب'}" if len(api) > 1 else "")
+    return out
 
 
 def save_account_name(conn, prefix, name):
@@ -1076,7 +1165,8 @@ def account_block(conn, af, settings):
                      (af.id,)).fetchone()
     p = plan_info({"tier": h[0], "org_type": h[1]}, settings) if h else None
     return {"id": af.id, "name": names.get(af.id), "plan": (p or {}).get("name") or (h[0] if h else None),
-            "sub_created": h[2] if h else None, "count": len(af.ids), "default": af.id == af.default}
+            "sub_created": h[2] if h else None, "count": len(af.ids), "default": af.id == af.default,
+            "api": af.id in api_ids(conn)}
 
 
 # ---------------------------------------------------------------- window
