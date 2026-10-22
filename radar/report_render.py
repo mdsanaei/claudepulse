@@ -1931,6 +1931,8 @@ CMP_CSS = """<style>
 .lc svg{position:absolute;left:0;top:0;width:100%;height:100%;overflow:visible}
 .lc svg path{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
 .lc svg path.s1{stroke:var(--s1)}.lc svg path.s2{stroke:var(--s2)}.lc svg path.s3{stroke:var(--s3)}.lc svg path.s4{stroke:var(--s4)}.lc svg path.so{stroke:var(--so)}
+.lc svg path.s5{stroke:var(--s5)}.lc svg path.s6{stroke:var(--s6)}.lc svg path.s7{stroke:var(--s7)}.lc svg path.s8{stroke:var(--s8)}.lc svg path.s9{stroke:var(--s9)}.lc svg path.s10{stroke:var(--s10)}
+.s5{background:var(--s5)}.s6{background:var(--s6)}.s7{background:var(--s7)}.s8{background:var(--s8)}.s9{background:var(--s9)}.s10{background:var(--s10)}
 .lc .ep{position:absolute;width:9px;height:9px;border-radius:50%;transform:translate(-50%,50%);box-shadow:0 0 0 2px var(--surface);pointer-events:none}
 .lc .el{position:absolute;margin-left:10px;transform:translateY(50%);font-size:.76rem;line-height:1.2;white-space:nowrap;pointer-events:none}
 .lc .el span{color:var(--muted)}
@@ -2316,6 +2318,9 @@ def compare_html(D, pc, pct, ctx):
     return "".join(out)
 
 
+FCUM_LINES = 10  # projects with a line of their own in «مسیر مصرف پروژه‌ها» on the central report (s1 … s10)
+
+
 def _funds_html(D, ctx):
     """The tab «پروژه‌ها» of the central report (2026-10-08; until then «منابع مالی», split by funding source): each project's
     share of the period and its % of the weekly limit, under the name given on the page /projects or its alias, and the recent
@@ -2390,11 +2395,35 @@ def _funds_html(D, ctx):
                 + (f'<td class="n" data-c="{round(pval(g), 3 if pct else 2)}">{fmt(pval(g))}</td>' if has_prev else "")
                 + (f'<td class="n chg" data-c="{round(d, 3 if pct else 2)}">{"—" if abs(d) < 0.005 else ("▲ " if d > 0 else "▼ ") + fmt(abs(d))}</td>' if chg else "")
                 + f'<td class="n" data-c="{g["sessions"]}">{fa(g["sessions"])}</td></tr>')
+    # a row «جمع» that adds the rows up as shown (2026-10-22, the owner's request: «واقعا جمع بزند که اگر خطایی هست مشخص
+    # باشد»), and under it whether those sums agree with the page's own totals, which the engine counts from the records
+    # apart from the projects: a project lost or counted twice would show here
+    r2 = lambda x: round(x, 3 if pct else 2)
+    sv, sc, ss = sum(val(g) for g in G), sum(g["cost_usd"] for g in G), sum(g["share"] for g in G)
+    sp, sn = sum(pval(g) for g in G), sum(g["sessions"] for g in G)
+    tfoot = (f'<tfoot><tr><td data-c="جمع">جمع</td><td data-c="">{fa(len(G))} پروژه</td><td class="n" data-c="{r2(sv)}">{fmt(sv)}</td>'
+             + (f'<td class="n" data-c="{sc:.2f}">{usd(sc)}</td>' if pct else "")
+             + f'<td class="n" data-c="{round(ss * 100, 2)}">{P(ss * 100, 1)}</td>'
+             + (f'<td class="n" data-c="{r2(sp)}">{fmt(sp)}</td>' if has_prev else "")
+             + (f'<td class="n chg" data-c="{r2(sv - sp)}">{("▲ " if sv > sp else "▼ ") + fmt(abs(sv - sp))}</td>' if chg else "")
+             + f'<td class="n" data-c="{sn}">{fa(sn)}</td></tr></tfoot>')
+    TT = D.get("totals") or {}
+    bad = []
+    if TT.get("cost_usd") is not None and abs(sc - TT["cost_usd"]) > 0.01 + 0.005 * len(G):
+        bad.append(f"جمع ستون {VAL()} {usd(sc)} است ولی {VAL()} کل این صفحه {usd(TT['cost_usd'])}")
+    if pct and TT.get("pct_points") is not None and abs(sv - TT["pct_points"]) > 0.01 + 0.0005 * len(G):
+        bad.append(f"جمع درصدها {P(sv, 2)} است ولی کل این صفحه {P(TT['pct_points'], 2)} از ظرفیت {CW()}")
+    if sc > 0 and abs(ss - 1) > 0.002 + 0.00005 * len(G):
+        bad.append(f"جمع سهم‌ها {P(ss * 100, 1)} است، نه ۱۰۰٪")
+    check = (f'<p class="tchk bad">ناهمخوانی: {"؛ ".join(bad)}.</p>' if bad else
+             f'<p class="tchk">جمع ردیف‌ها با جمع کل همین صفحه، که جدا از پروژه‌ها از روی پاسخ‌ها شمرده می‌شود، یکی است ({usd(TT["cost_usd"])}'
+             + (f"، {P(TT['pct_points'], 1)} از ظرفیت {CW()}" if pct and TT.get("pct_points") is not None else "") + ').</p>'
+             if TT.get("cost_usd") is not None else "")
     unit = "٪" if pct else "دلار"
     table = (f'<div class="inner"><table id="funds-t"><thead><tr><th>سیستم</th><th>پروژه</th><th>{"از ظرفیت " + CW() + " (٪)" if pct else VAL() + " (دلار)"}</th>'
              + (f"<th>{VAL()} (دلار)</th>" if pct else "") + '<th>سهم از مصرف (٪)</th>'
              + (f"<th>{esc(prev_l)} ({'کامل، ' if running else ''}{unit})</th>" if has_prev else "") + (f"<th>تغییر ({unit})</th>" if chg else "")
-             + f'<th>نشست‌ها</th></tr></thead><tbody>{trs}</tbody></table></div>'
+             + f'<th>نشست‌ها</th></tr></thead><tbody>{trs}</tbody>{tfoot}</table></div>{check}'
              + f'<p class="tcsv"><button type="button" class="csv" data-for="funds-t" data-name="{esc(_csv_name(D, "project-shares"))}">دانلود جدول (CSV)</button></p>')
     can = (D.get("central") or {}).get("can_name")
     note = ('<p class="note">هر پروژه با نامی آمده است که در صفحهٔ «نام‌گذاری پروژه‌ها» به آن داده شده، و پروژهٔ بی‌نام با نام مستعارش، مانند «PC1 · پروژهٔ ۳». '
@@ -2405,19 +2434,24 @@ def _funds_html(D, ctx):
     if fser and FP.get("n", 0) >= 2:
         fpct = pct and FP.get("has_pct")
         k = "pct" if fpct else "usd"
-        flines, other, on = [], None, []
-        for key in [x for x in top if x in fser] + [x for x in fser if x not in top]:
-            v = fser[key][k] or fser[key]["usd"]
-            if slots[key] == "so":
-                other = v if other is None else [x + y for x, y in zip(other, v)]
-                on.append(key)
-            else:
-                flines.append((names_of.get(key, key), slots[key], v))
-        if other is not None:
+        # the ten projects with the most usage in the span each have a line of their own colour (2026-10-22, the owner's
+        # request; four until then): the four of the tab's colours keep theirs, the next six take s5 … s10
+        fv = lambda key: (fser[key][k] or fser[key]["usd"])
+        mine = [x for x in top if x in fser and slots[x] != "so" and fv(x)[-1] > 0]
+        mine += sorted((x for x in fser if x not in mine and fv(x)[-1] > 0), key=lambda x: -fv(x)[-1])[:FCUM_LINES - len(mine)]
+        extra = iter(f"s{i}" for i in range(5, FCUM_LINES + 1))
+        flines = [(names_of.get(x, x), slots[x] if slots[x] != "so" else next(extra), fv(x)) for x in mine]
+        other, on = None, []
+        for key in [x for x in fser if x not in mine]:
+            v = fv(key)
+            other = v if other is None else [x + y for x, y in zip(other, v)]
+            on.append(key)
+        if other is not None and other[-1] > 0:
             flines.append(("سایر پروژه‌ها" if len(on) > 1 else names_of.get(on[0], on[0]), "so", other))
+        nmine = {4: "چهار", 5: "پنج", 6: "شش", 7: "هفت", 8: "هشت", 9: "نه", 10: "ده"}.get(len(mine), fa(len(mine)))
         flede = ((f"درصد از ظرفیت {CW()}" if fpct else f"{VAL()} (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
                  "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود."
-                 + (f" چهار پروژهٔ پرمصرف‌تر رنگ خود را دارند و {fa(len(on))} پروژهٔ دیگر یک خط خاکستری «سایر پروژه‌ها»اند." if len(on) > 1 else ""))
+                 + (f" {nmine} پروژهٔ پرمصرف‌تر رنگ خود را دارند و {fa(len(on))} پروژهٔ دیگر یک خط خاکستری «سایر پروژه‌ها»اند." if len(on) > 1 and other[-1] > 0 else ""))
         fcum = _path_chart("fcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", flede, flines, T(FP["start"]), T(FP["end"]), ctx["pend"],
                            FP["step_hours"], FP["n"], fpct, fmt if fpct else (lambda v: usd(v or 0)), lat=False, keep=True)
     else:
@@ -2606,9 +2640,9 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
         vals = sorted(((v[e], nm) for nm, _, v in lines), reverse=True)
         tip = f"تا {jfull(t1)}، ساعت {hm(t1)}\n" + "\n".join(f"{nm}: {F(x)}" for x, nm in vals)
         hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" data-tip="{esc(tip)}"></div>'
-    lg = legend_html([(c, f'{bd}{esc(nm)}</bdi>') for nm, c, _ in lines])
+    # no legend (2026-10-22, the owner: every line has its name at its end already)
     k0, k1 = ("<!--keep-->", "<!--/keep-->") if keep else ("", "")
-    return (f'<section id="{sid}">{k0}<h2>{esc(title)}</h2><p class="lede">{esc(lede)}</p>{lg}'
+    return (f'<section id="{sid}">{k0}<h2>{esc(title)}</h2><p class="lede">{esc(lede)}</p>'
             f'<div class="lc"><div class="pl">{grid}{xs}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">{paths}</svg>'
             f'{now}{ends}{hz}</div></div>{k1}</section>')
 
@@ -3680,6 +3714,8 @@ details.fold[open]>summary{margin-bottom:10px}
 @media print{.tmore tr.xr{display:table-row}.tmb{display:none}}
 @media print{.vt{display:none}.vp[hidden]{display:block}}
 #funds-t td{white-space:nowrap}
+#funds-t tfoot td{font-weight:700;border-top:2px solid var(--axis);border-bottom:0}
+.tchk{margin:8px 0 0;font-size:.8rem;color:var(--muted)}.tchk.bad{color:var(--crit);font-weight:700}
 .tcsv{margin:8px 0 0;text-align:left}
 button.csv{font:inherit;font-size:.8rem;line-height:1.6;padding:3px 12px;border-radius:6px;border:1px solid var(--s1);background:transparent;color:var(--ink);cursor:pointer}
 button.csv:hover{background:var(--s1);color:#fff}
@@ -3859,6 +3895,7 @@ TEMPLATE = r'''
   color-scheme:light;
   --page:#f9f9f7; --surface:#fcfcfb; --ink:#0b0b0b; --ink2:#52514e; --muted:#6e6c66; --grid:#e1e0d9; --axis:#c3c2b7; --border:rgba(11,11,11,.10);
   --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --so:#898781; --bar:#6f6e69;
+  --s5:#8b5cd6; --s6:#0e9fb8; --s7:#d23f5a; --s8:#9c6b3c; --s9:#c44fae; --s10:#6f9a1a;
   --crit:#d03b3b; --crit-bg:#fbeaea; --crit-ink:#8f1f1f; --warn-bg:#fdf3dc; --ok-bg:#e8f4ea; --neutral-bg:#efeeea;
   --hatch:rgba(11,11,11,.0);
   --font:Vazirmatn,"Segoe UI",Tahoma,"Noto Sans Arabic","Noto Naskh Arabic",system-ui,-apple-system,sans-serif;
@@ -3867,12 +3904,14 @@ TEMPLATE = r'''
   color-scheme:dark;
   --page:#0d0d0d; --surface:#1a1a19; --ink:#ffffff; --ink2:#c3c2b7; --muted:#a09f96; --grid:#2c2c2a; --axis:#383835; --border:rgba(255,255,255,.10);
   --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --so:#898781; --bar:#a8a79c;
+  --s5:#a47de6; --s6:#26b4cc; --s7:#e45c74; --s8:#b98a5a; --s9:#d873c3; --s10:#8db83a;
   --crit:#e25d5d; --crit-bg:#2b1717; --crit-ink:#ffb4b4; --warn-bg:#2b2412; --ok-bg:#14261a; --neutral-bg:#222221;
 }}
 :root[data-theme="dark"]{
   color-scheme:dark;
   --page:#0d0d0d; --surface:#1a1a19; --ink:#ffffff; --ink2:#c3c2b7; --muted:#a09f96; --grid:#2c2c2a; --axis:#383835; --border:rgba(255,255,255,.10);
   --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --so:#898781; --bar:#a8a79c;
+  --s5:#a47de6; --s6:#26b4cc; --s7:#e45c74; --s8:#b98a5a; --s9:#d873c3; --s10:#8db83a;
   --crit:#e25d5d; --crit-bg:#2b1717; --crit-ink:#ffb4b4; --warn-bg:#2b2412; --ok-bg:#14261a; --neutral-bg:#222221;
 }
 *{box-sizing:border-box}
