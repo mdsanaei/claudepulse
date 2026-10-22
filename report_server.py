@@ -51,6 +51,8 @@ WARM_FOR = 24 * 3600  # a period viewed in the last day is kept built like the p
 MAX_AGE = 5 * 60      # a current period older than this is rebuilt in the background ...
 MAX_AGE_SYNC = 10 * 60  # ... and older than this before it is served
 STALE_MAX = 30 * 60   # a dirty or aged entry built less than this long ago is served at once and rebuilt behind the page
+ACTIVE_GAP = 0        # a stale entry viewed in the last ACTIVE_FOR is rebuilt in the background at most this often ...
+IDLE_GAP = 0          # ... and one not viewed since at most this often (both 0 here; the central server's in its setup, 2026-10-22)
 ONE = threading.RLock()  # one build at a time (2026-10-22): each holds weeks of records, and two at once stacked their memory
 WAITING = [0]         # requests waiting for ONE: the background thread lets them go first
 WAKE = threading.Event()  # tells the background thread to rebuild now (a stale page was just served)
@@ -813,7 +815,10 @@ def background():
                 while WAITING[0]:  # a visitor is waiting for a build: theirs first
                     time.sleep(0.05)
                 with LOCK:
-                    stale = not usable(CACHE.get(k), now, MAX_AGE if active else MAX_AGE_SYNC)
+                    e = CACHE.get(k)
+                    stale = not usable(e, now, MAX_AGE if active else MAX_AGE_SYNC)
+                    if stale and servable(e, now):  # it is still shown at once: rebuild it only when it is old enough
+                        stale = time.time() - e["built"] >= (ACTIVE_GAP if started - e["used"] < ACTIVE_FOR else IDLE_GAP)
                 if stale:
                     build(k, now)
                     built = True

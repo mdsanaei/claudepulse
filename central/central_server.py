@@ -1461,6 +1461,10 @@ def setup(data_dir):
     cf.FILE[0] = os.path.join(data_dir, "funds.json")
     cf.MARK[0] = MARK
     rs.settings_stamp = central_settings_stamp
+    # every push (each system's, every 5 minutes) makes the current pages stale, and rebuilding them all at once kept one core
+    # busy 38 % of the day (2026-10-22): a page someone is viewing is rebuilt at most every 10 minutes, one nobody is
+    # viewing once an hour, and such a page stays servable for 75 minutes, so a visitor still gets one at once
+    rs.ACTIVE_GAP, rs.IDLE_GAP, rs.STALE_MAX = 10 * 60, 60 * 60, 75 * 60
     eng.read_live_snapshot = central_live
     rs.refresh = central_refresh
     rs.page_data = central_page_data

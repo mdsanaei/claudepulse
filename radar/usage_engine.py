@@ -1262,7 +1262,11 @@ def find_resets(events, recs, snaps_in, start, end):
             clusters[-1].append(t)
         else:
             clusters.append([t])
-    real = [r["ts"] for r in recs if r["ok"] and sum(r["v"]) > 0]
+    # only the window and the 6 hours after it can decide (`recs` are sorted): a build calibrates dozens of windows on the
+    # same records, and reading all of them for each took a tenth of a month's build (2026-10-22)
+    lo = bisect.bisect_left(recs, start, key=lambda r: r["ts"]) if clusters else 0
+    hi = bisect.bisect_left(recs, end + timedelta(hours=6), key=lambda r: r["ts"]) if clusters else 0
+    real = [r["ts"] for r in recs[lo:hi] if r["ok"] and sum(r["v"]) > 0]
     resets = []
     for cl in clusters:
         i = bisect.bisect_right(real, cl[-1])
@@ -1558,6 +1562,52 @@ def model_time(per, a, b, upto, names, wfun):
     return {"step_hours": step, "buckets": buckets, "projects": out}
 
 
+TREND_MEMO = collections.OrderedDict()  # a closed window's summary for trend_weeks, kept across builds (2026-10-22)
+TREND_MEMO_MAX = 256
+
+
+def pricer_print(pricer):
+    """What a record's prices depend on: prices.json as loaded and learnt, and when each model was first used (successor)."""
+    return hash(repr((sorted(pricer.models.items()), sorted(pricer.seen.items()), pricer.m5, pricer.m1, pricer.fast)))
+
+
+def window_key(conn, wa, wb, snaps, events, af, scen, pp):
+    """The memo key of the closed window [wa, wb) of trend_weeks: its records as SQL sums them per account and project (a late
+    push, a moved account or an updated response changes it), over the window and the hours after it that find_resets reads,
+    with the window's official numbers and weekly-limit refusals, the account, the «what if» view and the prices."""
+    rows = tuple(r for r in conn.execute(
+        "SELECT account,project,count(*),total(input),total(output),total(cache_write_5m),total(cache_write_1h),total(cache_read),"
+        "max(rowid) FROM responses WHERE ts>=? AND ts<? GROUP BY account,project",
+        (to_utc_str(wa - timedelta(hours=1)), to_utc_str(wb + timedelta(hours=7)))) if af is None or af.ok(r[0]))
+    sn = tuple((s["fetched_ms"], s["percent"], s["share"], s["window_start"]) for s in snaps if wa <= fetched_local(s) < wb)
+    ev = tuple(e["at"] for e in events if e["kind"] == "weekly" and wa <= e["at"] < wb)
+    db = conn.execute("PRAGMA database_list").fetchone()[2]
+    return (db, wa, wb, (af.sel, af.default) if af is not None else None, scen, pp, rows, sn, ev)
+
+
+def window_summary(rs, cal, now):
+    """A window of trend_weeks as its page needs it: its own rate, the free resets, every record's API-equivalent dollars, and per
+    project, session and model shown the records, dollars and what the old models cost beyond the newer ones. A page applies
+    its own projects, names and groups to it (show and group read only `proj`, `sess` and `model`)."""
+    agg = {}
+    tot = 0.0
+    for r in rs:
+        c, c0, cs = api(r), api(r, "cost0"), api(r, "cs")
+        k = (r["proj"], r["sess"], r.get("model") or "?")
+        a = agg.get(k)
+        if a is None:
+            a = agg[k] = [0, 0.0, 0.0]
+        a[0] += 1
+        a[1] += c
+        if c0 > cs:
+            a[2] += c0 - cs
+        tot += c
+    # a borrowed rate is another window's (the latest official number's), so the page works it out itself (trend_weeks)
+    return {"usd": cal["usd_per_pct"] if cal["source"] != "borrowed" else None, "source": cal["source"],
+            "nres": len([x for x in cal["resets"] if x["resumed_at"] <= now]),
+            "total": tot, "rows": [(Rec(proj=p, sess=s, model=m), n, c, lo) for (p, s, m), (n, c, lo) in agg.items()]}
+
+
 def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, names, count=8, af=None, group=None):
     """The last `count` Claude windows up to the one holding `end_at`, each with every project's usage (2026-10-07): the trend
     chart of the comparison tab. Each window is calibrated on its own, as the period pages' «هفته‌های این بازه» are. Since
@@ -1571,21 +1621,36 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, na
     wins = [(ws0 + timedelta(days=7 * k), ws0 + timedelta(days=7 * (k + 1))) for k in range(last - count + 1, last + 1)]
     have_from = recs[0]["ts"] if recs else min(end_at, now)
     scen = settings.get("scenario") == "new"
+    events = load_limit_events(conn, wins[0][0], max(end_at, now) + timedelta(days=1), af)
+    # a window closed long enough ago (find_resets reads 6 hours past its end) is summed once and kept in TREND_MEMO until
+    # its records, official numbers or refusals change (2026-10-22: the chart's older weeks were three quarters of a week
+    # page's build, and loading their records the largest part of it); only the windows not kept need records
+    pp = pricer_print(pricer)
+    keys, need = {}, None
+    for wa, wb in wins:
+        if wb + timedelta(hours=7) <= now:
+            keys[wa] = window_key(conn, wa, wb, snaps, events, af, scen, pp)
+            if keys[wa] in TREND_MEMO:
+                TREND_MEMO.move_to_end(keys[wa])
+                continue
+        if need is None:
+            need = wa
+    bf = borrowed_from(snaps)
+    load_from = min(need, bf) if (need is not None and bf is not None and bf >= wins[0][0]) else need
     older = []
-    if wins[0][0] < have_from:
+    if load_from is not None and load_from < have_from:
         S = {}.setdefault  # one copy of each repeated string (2026-10-22, see Rec)
         for (ts, proj, sess, model, speed, i, o, w5, w1, rd, acct) in conn.execute(
                 "SELECT ts,project,session,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,account FROM responses WHERE ts>=? AND ts<?",
-                (to_utc_str(wins[0][0] - timedelta(hours=1)), to_utc_str(have_from))):
+                (to_utc_str(load_from - timedelta(hours=1)), to_utc_str(have_from))):
             t = local_s(ts)
-            if t < wins[0][0] or t >= have_from or (af is not None and not af.ok(acct)):
+            if t < load_from or t >= have_from or (af is not None and not af.ok(acct)):
                 continue
             c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
             older.append(Rec(ts=t, proj=S(proj, proj), sess=S(sess, sess), acct=S(acct, acct), v=[i, o, w5, w1, rd], ok=ok,
                              **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)))
         older.sort(key=lambda r: r["ts"])
     allr = older + [r for r in recs if r["ts"] <= now]
-    events = load_limit_events(conn, wins[0][0], max(end_at, now) + timedelta(days=1), af)
     tss = [r["ts"] for r in allr]
     cum = [0.0]
     for r in allr:
@@ -1595,36 +1660,55 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, na
     def cost_range(x, y):
         return cum[bisect.bisect_left(tss, y)] - cum[bisect.bisect_left(tss, x)]
 
+    borrowed = []
+
+    def rate(sm):
+        """The window's own rate, or the one every window without an official number or a refusal borrows: that of the
+        latest official number's window (calibrate's fallback), worked out once."""
+        if sm["source"] != "borrowed":
+            return sm["usd"]
+        if not borrowed:
+            ch = [s for s in snaps if s["percent"] is not None and s["percent"] >= 5][-1]
+            borrowed.append(calibrate(local(ch["window_start"]), local(ch["window_end"]), now, snaps, events, allr, cost_range)["usd_per_pct"])
+        return borrowed[0]
+
     out = []
     for wa, wb in wins:
-        lo, hi = bisect.bisect_left(tss, wa), bisect.bisect_left(tss, min(wb, now))
-        vis = [r for r in allr[lo:hi] if show(r)]
+        sm = TREND_MEMO.get(keys.get(wa))
+        if sm is None:
+            lo, hi = bisect.bisect_left(tss, wa), bisect.bisect_left(tss, min(wb, now))
+            sm = window_summary(allr[lo:hi], calibrate(wa, wb, now, snaps, events, allr, cost_range), now)
+            if wa in keys and sm["source"] is not None:  # no rate at all: there may be one once an official number comes
+                TREND_MEMO[keys[wa]] = sm
+                while len(TREND_MEMO) > TREND_MEMO_MAX:
+                    TREND_MEMO.popitem(last=False)
+        vis = [x for x in sm["rows"] if show(x[0])]
         if not vis and not out:
             continue  # before the ledger's first record
-        cal = calibrate(wa, wb, now, snaps, events, allr, cost_range)
-        nres = len([x for x in cal["resets"] if x["resumed_at"] <= now])
-        u = cal["usd_per_pct"] * (1 + nres) if cal["usd_per_pct"] else None  # % of the window's capacity (2026-10-09)
+        nres = sm["nres"]
+        usd = rate(sm)
+        u = usd * (1 + nres) if usd else None  # % of the window's capacity (2026-10-09)
         bp = collections.defaultdict(float)
         bm = collections.defaultdict(float)  # every model's usage (2026-10-13, the weeks section's «by model» view)
         lost = collections.defaultdict(float)  # what the old models cost beyond the newer ones (chart «مدل قدیمی در هفته‌های اخیر»)
-        for r in vis:
+        for r, _, c, lo_ in vis:
             n = names.get(r["proj"], short(r["proj"]))
-            bp[n] += api(r)
-            bm[r.get("model") or "?"] += api(r)
-            if api(r, "cost0") > api(r, "cs"):
-                lost[n] += api(r, "cost0") - api(r, "cs")
+            bp[n] += c
+            bm[r["model"]] += c
+            if lo_:
+                lost[n] += lo_
         tot = sum(bp.values())
         lt = sum(lost.values())
         # real dollars per API-equivalent dollar in this window (2026-10-11): 1 % of its capacity costs its share of the
         # subscription ÷ 100, or ÷ what was used when more than the capacity was; the builder applies it (trend_real)
         wcost = subscription_cost(plan_segments(hist, wa, wb, settings, price)[0])
-        used = sum(api(r) for r in allr[lo:hi]) / u if u else None
+        used = sm["total"] / u if u else None
         per_w = wcost / max(100.0, used) if (wcost is not None and used is not None) else None
         out.append({"start": wa.strftime(FMT), "end": wb.strftime(FMT), "partial": wb > now,
-                    "usd_per_pct": round(cal["usd_per_pct"], 2) if u else None, "usd_per_capacity_pct": round(u, 4) if u else None,
-                    "calibration": None if not u else {"official": "measured"}.get(cal["source"], cal["source"]),
+                    "usd_per_pct": round(usd, 2) if u else None, "usd_per_capacity_pct": round(u, 4) if u else None,
+                    "calibration": None if not u else {"official": "measured"}.get(sm["source"], sm["source"]),
                     "cost_usd": round(tot, 2), "pct_points": round(tot / u, 2) if u else None,
-                    "limit_pct_points": round(tot / cal["usd_per_pct"], 2) if u else None,
+                    "limit_pct_points": round(tot / usd, 2) if u else None,
                     "resets": nres, "capacity_weeks": 1 + nres,
                     "by_project": {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None}
                                    for k, v in sorted(bp.items(), key=lambda kv: -kv[1])},
@@ -1637,8 +1721,8 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, na
                     "real_per_api": per_w / u if per_w is not None else None})
         if group:
             bg = collections.defaultdict(float)
-            for r in vis:
-                bg[group(r)] += api(r)
+            for r, _, c, _ in vis:
+                bg[group(r)] += c
             out[-1]["by_group"] = {k: {"cost_usd": round(v, 2), "pct_points": round(v / u, 3) if u else None} for k, v in bg.items()}
     return out
 
@@ -2491,8 +2575,8 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         nres = len([x for x in cal["resets"] if x["resumed_at"] <= now])
         capw[(a, b)] = 1 + nres
         src = None if not u else {"official": "measured"}.get(cal["source"], cal["source"])
-        for r in recs:
-            if a <= r["ts"] < b and (pps <= r["ts"] < ppe or ps <= r["ts"] < pe):
+        for r in recs[bisect.bisect_left(tss, a):bisect.bisect_left(tss, b)]:
+            if pps <= r["ts"] < ppe or ps <= r["ts"] < pe:
                 r["w"] = 1 / u if u else None  # weekly limits for now; turned into % of the period's capacity below
         if b <= ps:
             continue  # a window of the previous period only: its rate was needed, its row is not shown
@@ -2610,9 +2694,10 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     days = []
     day_hours = []
     d = ps.replace(hour=0, minute=0, second=0, microsecond=0)
+    cts = [r["ts"] for r in cur]  # sorted: each day's records by bisection, not a pass over the period per day (2026-10-22)
     while d < pe:
         nd = d + timedelta(days=1)
-        rs = [r for r in cur if d <= r["ts"] < nd]
+        rs = cur[bisect.bisect_left(cts, d):bisect.bisect_left(cts, nd)]
         bp = collections.defaultdict(float)
         hh = [0.0] * 24
         for r in rs:
