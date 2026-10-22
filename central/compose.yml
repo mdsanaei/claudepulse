@@ -21,7 +21,10 @@ services:
       - /tmp
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # No swap (memswap_limit = mem_limit, 2026-10-22): a full container is killed and restarted, from the saved page cache,
+    # instead of swapping as it did for three days in October 2026 with the ledger read from disk on every build.
     mem_limit: 1g
+    memswap_limit: 1g
     pids_limit: 64
     restart: unless-stopped
     networks: [radar_net]

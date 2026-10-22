@@ -17,6 +17,7 @@ stays right. A background thread reads new log lines every minute while the view
 otherwise) and rebuilds the current and previous period of every type, so a page usually comes from memory.
 """
 import argparse
+import ctypes
 import hashlib
 import html
 import json
@@ -50,8 +51,14 @@ WARM_FOR = 24 * 3600  # a period viewed in the last day is kept built like the p
 MAX_AGE = 5 * 60      # a current period older than this is rebuilt in the background ...
 MAX_AGE_SYNC = 10 * 60  # ... and older than this before it is served
 STALE_MAX = 30 * 60   # a dirty or aged entry built less than this long ago is served at once and rebuilt behind the page
-BUILDING = {}         # key -> Event while that period is being built, so two requests for it share one build
+ONE = threading.RLock()  # one build at a time (2026-10-22): each holds weeks of records, and two at once stacked their memory
+WAITING = [0]         # requests waiting for ONE: the background thread lets them go first
 WAKE = threading.Event()  # tells the background thread to rebuild now (a stale page was just served)
+MEM_WARN = 0.8        # a line in the run log when the container's memory passes this share of its limit (mem_status)
+try:  # glibc keeps the memory a build freed; malloc_trim hands it back (on Linux only, where the central server runs)
+    TRIM = ctypes.CDLL("libc.so.6").malloc_trim if sys.platform.startswith("linux") else None
+except (OSError, AttributeError):
+    TRIM = None
 FONT_URL = "/font/vazirmatn.woff2"  # served pages load the font from here; a saved page embeds it
 
 # The bar above a page (2026-10-13, rows 26 to 28 of the site plan): a site line with the site's name on the right and the
@@ -617,19 +624,22 @@ def compute(key, now):
 
 
 def build(key, now):
-    """Build one period into the cache; a second caller for the same period waits for the first build instead of repeating it."""
+    """Build one period into the cache. Builds run one at a time (ONE, 2026-10-22: until then two requests and the
+    background thread could build at once, each holding weeks of records); a caller that waited while another built the
+    same period takes that build instead of repeating it."""
+    asked = time.time()
     with LOCK:
-        ev = BUILDING.get(key)
-        mine = ev is None
-        if mine:
-            ev = BUILDING[key] = threading.Event()
-    if not mine:
-        ev.wait()
+        WAITING[0] += 1
+    try:
+        ONE.acquire()
+    finally:
         with LOCK:
-            e = CACHE.get(key)
-        return e if e is not None and not e["dirty"] else build(key, now)  # the other build failed: try here
+            WAITING[0] -= 1
     try:
         with LOCK:
+            e = CACHE.get(key)
+            if e is not None and not e["dirty"] and e["built"] >= asked:
+                return e
             marks = STATE["marks"]
         e = compute(key, now)
         with LOCK:
@@ -641,11 +651,43 @@ def build(key, now):
             if len(CACHE) > CACHE_MAX:
                 for k in sorted(CACHE, key=lambda k: CACHE[k]["used"])[:len(CACHE) - CACHE_MAX]:
                     CACHE.pop(k, None)
+        if TRIM:
+            TRIM(0)
         return e
     finally:
-        with LOCK:
-            BUILDING.pop(key, None)
-        ev.set()
+        ONE.release()
+
+
+def mem_status():
+    """The container's memory from its cgroup (2026-10-22: the central server filled its limit and swapped for three days
+    without a sign, private/radar-memory-incident-2026-10-21.md): bytes used, the limit, swap used and the times the kernel
+    had to reclaim at the limit or kill a process. None outside a container with a limit (the local viewer on Windows)."""
+    def read(name):
+        try:
+            with open(os.path.join("/sys/fs/cgroup", name)) as f:
+                return f.read()
+        except OSError:
+            return None
+    cur, top = read("memory.current"), read("memory.max")
+    if cur is None or top is None or not top.strip().isdigit():
+        return None
+    ev = dict(line.split() for line in (read("memory.events") or "").splitlines() if len(line.split()) == 2)
+    swap = read("memory.swap.current")
+    return {"current": int(cur), "max": int(top), "swap": int(swap) if swap and swap.strip().isdigit() else None,
+            "events_max": int(ev.get("max", 0)), "oom_kill": int(ev.get("oom_kill", 0))}
+
+
+def mem_check():
+    """One line in the run log when the memory passes MEM_WARN of the limit or swap is in use, and one when it is back."""
+    m = mem_status()
+    if m is None:
+        return
+    high = m["current"] >= MEM_WARN * m["max"] or bool(m["swap"])
+    if high != STATE.get("mem_high", False):
+        STATE["mem_high"] = high
+        mb = lambda b: f"{(b or 0) / 2**20:,.0f} MB"
+        eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} memory {'HIGH' if high else 'back to normal'}: {mb(m['current'])} of "
+                     f"{mb(m['max'])}, swap {mb(m['swap'])}, reclaims at the limit {m['events_max']:,}, killed {m['oom_kill']}")
 
 
 def usable(e, now, max_age):
@@ -768,6 +810,8 @@ def background():
             with LOCK:  # the period viewed last first
                 order = sorted(set(keys), key=lambda k: CACHE[k]["used"] if k in CACHE else 0, reverse=True)
             for k in order:
+                while WAITING[0]:  # a visitor is waiting for a build: theirs first
+                    time.sleep(0.05)
                 with LOCK:
                     stale = not usable(CACHE.get(k), now, MAX_AGE if active else MAX_AGE_SYNC)
                 if stale:
@@ -775,6 +819,7 @@ def background():
                     built = True
             if built:
                 save_cache()
+            mem_check()
         except Exception:
             eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} viewer background FAILED\n{traceback.format_exc()}")
         WAKE.wait(max(5.0, (60 if active else 600) - (time.time() - started)))
@@ -842,6 +887,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/status":  # what is in memory, for checking the cache
             with LOCK:
                 st = {"refreshed": time.ctime(STATE["refreshed"]), "used": time.ctime(STATE["used"]), "live_ms": STATE["live_ms"],
+                  "memory": mem_status(),
                       "entries": [{"key": list(k), "end": str(e["end"]), "current": e["current"], "dirty": e["dirty"],
                                    "built": time.ctime(e["built"]), "used": time.ctime(e["used"])} for k, e in CACHE.items()]}
             body = json.dumps(st, ensure_ascii=False, indent=1).encode("utf-8")

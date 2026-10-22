@@ -1347,7 +1347,7 @@ class Handler(rs.Handler):
             if role != "owner":
                 return self._send(403, locked_page())
             with rs.LOCK:
-                st = {"systems": push_status(), "cache": [{"key": list(k), "end": str(e["end"]), "current": e["current"],
+                st = {"systems": push_status(), "memory": rs.mem_status(), "cache": [{"key": list(k), "end": str(e["end"]), "current": e["current"],
                                                            "dirty": e["dirty"], "built": time.ctime(e["built"])} for k, e in rs.CACHE.items()]}
             return self._send(200, json.dumps(st, ensure_ascii=False, indent=1), "application/json; charset=utf-8")
         if u.path == "/systems":

@@ -280,6 +280,40 @@ class Pricer:
         return None
 
 
+class Rec:
+    """One response as a build holds it (2026-10-22): fixed fields in place of a dict of twenty-odd keys, read and written
+    like one (`r["cost"]`, `r.get("w")`, `"rf" in r`, `r.pop("_ctx", None)`). A build holds every response of several
+    windows at once; as dicts they took about 2 KB each (to_real's four keys made every dict double its table) and a single
+    build reached 300 MB, which filled the central server's memory (private/radar-memory-incident-2026-10-21.md)."""
+    __slots__ = ("ts", "proj", "sess", "sub", "speed", "v", "ok", "web", "src", "eff", "th", "skill", "acct", "model", "m0", "mn",
+                 "cost", "cost0", "cs", "tc", "rf", "cost_api", "cost0_api", "cs_api", "w", "_ctx")
+    __getitem__ = object.__getattribute__
+    __setitem__ = object.__setattr__
+
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            object.__setattr__(self, k, v)
+
+    def __contains__(self, k):
+        return hasattr(self, k)
+
+    def get(self, k, d=None):
+        return getattr(self, k, d)
+
+    def pop(self, k, d=None):
+        v = getattr(self, k, d)
+        if hasattr(self, k):
+            delattr(self, k)
+        return v
+
+
+def borrowed_from(snaps):
+    """Where the window of the official number begins that a window without one of its own borrows its rate from
+    (calibrate: the latest of at least 5 %), or None: a build must load that window's records too."""
+    s = [s for s in snaps if s["percent"] is not None and s["percent"] >= 5]
+    return local(s[-1]["window_start"]) if s else None
+
+
 def what_if(pricer, model, t, v, speed, c, scen):
     """A record's model and cost, real and «what if» (2026-10-07, private/designs/model-upgrade-scenario-design.md): `cs` is what the
     response would have cost on the newest model of its family already out when it was sent, on the same tokens. `cost` and
@@ -1539,6 +1573,7 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, na
     scen = settings.get("scenario") == "new"
     older = []
     if wins[0][0] < have_from:
+        S = {}.setdefault  # one copy of each repeated string (2026-10-22, see Rec)
         for (ts, proj, sess, model, speed, i, o, w5, w1, rd, acct) in conn.execute(
                 "SELECT ts,project,session,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,account FROM responses WHERE ts>=? AND ts<?",
                 (to_utc_str(wins[0][0] - timedelta(hours=1)), to_utc_str(have_from))):
@@ -1546,8 +1581,8 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, na
             if t < wins[0][0] or t >= have_from or (af is not None and not af.ok(acct)):
                 continue
             c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
-            older.append({"ts": t, "proj": proj, "sess": sess, "acct": acct, "v": [i, o, w5, w1, rd], "ok": ok,
-                          **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
+            older.append(Rec(ts=t, proj=S(proj, proj), sess=S(sess, sess), acct=S(acct, acct), v=[i, o, w5, w1, rd], ok=ok,
+                             **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)))
         older.sort(key=lambda r: r["ts"])
     allr = older + [r for r in recs if r["ts"] <= now]
     events = load_limit_events(conn, wins[0][0], max(end_at, now) + timedelta(days=1), af)
@@ -1715,24 +1750,25 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
         snaps.append({k: extra_snap[k] for k in ("fetched_ms", "window_start", "window_end", "percent", "share", "rows")})
     snaps = [s for s in snaps if s["fetched_ms"] / 1000 <= real_now.timestamp()]
 
-    load_from = prev_start
-    for s in snaps:
-        if s["percent"] is not None:
-            load_from = min(load_from, local(s["window_start"]))
+    # this window, the previous one and the window a window without an official number borrows its rate from; trend_weeks
+    # reads the older windows of its chart itself. Until 2026-10-22 every window since the first official number was loaded,
+    # so a build grew with the ledger's history.
+    load_from = min(x for x in (prev_start, borrowed_from(snaps)) if x is not None)
 
     recs = []
     lo = to_utc_str(load_from - timedelta(hours=1))
     unknown = collections.Counter()
-    for (key, ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, wsr, wfr, src, eff, th, skill, acct) in conn.execute(
-            "SELECT key,ts,project,session,is_subagent,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,"
+    S = {}.setdefault  # one copy of each repeated string (2026-10-22, see Rec)
+    for (ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, wsr, wfr, src, eff, th, skill, acct) in conn.execute(
+            "SELECT ts,project,session,is_subagent,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,"
             "web_search,web_fetch,source,effort,thinking,skill,account FROM responses WHERE ts>=? ORDER BY ts", (lo,)):
         t = local_s(ts)
         if t < load_from or t > real_now or not af.ok(acct):
             continue
         c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
-        recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "speed": speed, "v": [i, o, w5, w1, rd], "ok": ok,
-                     "web": (wsr, wfr), "src": src, "eff": eff, "th": th, "skill": skill, "acct": acct,
-                     **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
+        recs.append(Rec(ts=t, proj=S(proj, proj), sess=S(sess, sess), sub=bool(sub), speed=S(speed, speed), v=[i, o, w5, w1, rd],
+                        ok=ok, web=(wsr, wfr), src=S(src, src), eff=S(eff, eff), th=th, skill=S(skill, skill), acct=S(acct, acct),
+                        **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)))
     recs.sort(key=lambda r: r["ts"])
     settings, showr = shown_rows(settings, recs, af)
     cur_all = [r for r in recs if start <= r["ts"] < end and r["ts"] <= now]
@@ -2416,18 +2452,21 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         windows.append((ws0 + timedelta(days=7 * k), ws0 + timedelta(days=7 * (k + 1))))
         k += 1
     snaps = [s for s in load_snapshots(conn, af) if fetched_local(s) <= now]
-    lo = min([lo_need, windows[0][0]] + [local(s["window_start"]) for s in snaps])
+    # the windows the period and the previous one touch, and the window a window without an official number borrows its rate
+    # from (until 2026-10-22: every window since the first official number, see build_data)
+    lo = min(x for x in (lo_need, windows[0][0], borrowed_from(snaps)) if x is not None)
     recs = []
-    for (key, ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, src, eff, th, skill, acct) in conn.execute(
-            "SELECT key,ts,project,session,is_subagent,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,"
+    S = {}.setdefault  # one copy of each repeated string (2026-10-22, see Rec)
+    for (ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, src, eff, th, skill, acct) in conn.execute(
+            "SELECT ts,project,session,is_subagent,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,"
             "source,effort,thinking,skill,account FROM responses WHERE ts>=? ORDER BY ts", (to_utc_str(lo - timedelta(hours=1)),)):
         t = local_s(ts)
         if t < lo or t > now or not af.ok(acct):
             continue
         c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
-        recs.append({"ts": t, "proj": proj, "sess": sess, "sub": bool(sub), "speed": speed, "v": [i, o, w5, w1, rd], "ok": ok,
-                     "src": src, "eff": eff, "th": th, "skill": skill, "acct": acct,
-                     **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)})
+        recs.append(Rec(ts=t, proj=S(proj, proj), sess=S(sess, sess), sub=bool(sub), speed=S(speed, speed), v=[i, o, w5, w1, rd],
+                        ok=ok, src=S(src, src), eff=S(eff, eff), th=th, skill=S(skill, skill), acct=S(acct, acct),
+                        **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)))
     recs.sort(key=lambda r: r["ts"])
     settings, showr = shown_rows(settings, recs, af)
     tss = [r["ts"] for r in recs]
