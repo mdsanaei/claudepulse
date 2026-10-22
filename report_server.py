@@ -21,6 +21,7 @@ import ctypes
 import hashlib
 import html
 import json
+import math
 import os
 import pickle
 import re
@@ -212,8 +213,6 @@ AUTO_MIN = 3
 AUTO_JS = """<script>
 (function(){
  var EVERY=@@MS@@,QUIET=60000,K="radar-scroll",at=Date.now(),last=0;
- try{var v=JSON.parse(sessionStorage.getItem(K)||"null");sessionStorage.removeItem(K);
-  if(v&&v.u===location.href)window.addEventListener("load",function(){window.scrollTo(0,v.y)});}catch(e){}
  ["scroll","click","keydown","touchstart"].forEach(function(t){window.addEventListener(t,function(){last=Date.now()},{passive:true})});
  setInterval(function(){
   if(document.hidden||Date.now()-at<EVERY||Date.now()-last<QUIET)return;
@@ -224,6 +223,70 @@ AUTO_JS = """<script>
  },10000);
 })();
 </script>"""
+
+
+# The scroll position a reload saved (AUTO_JS, FRESH_JS) is put back on every page, since the page a reload brings may be one
+# without either script.
+SCROLL_JS = """<script>
+(function(){try{var K="radar-scroll",v=JSON.parse(sessionStorage.getItem(K)||"null");sessionStorage.removeItem(K);
+ if(v&&v.u===location.href)window.addEventListener("load",function(){window.scrollTo(0,v.y)});}catch(e){}})();
+</script>"""
+
+
+# A page served from the cache after new data arrived (the entry is dirty; the background thread rebuilds it, on the central
+# server at most every ACTIVE_GAP) says so under the picker (2026-10-22, the owner's request): when it was made, about when
+# the fresh one will be ready, and a button «همین حالا بساز» that builds it at once (/rebuild) and reloads. While it waits it
+# asks /fresh every 20 seconds, and when the background thread has built a newer one it offers to show it.
+FRESH_CSS = """<style>
+.fresh{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;background:#fff6e0;color:#4a3500;border:1px solid #f2c96b;border-radius:12px;
+ padding:8px 14px;margin:-8px 0 18px;font-size:.92rem;line-height:1.7}
+.fresh .ft{flex:1;min-width:14em}.fresh .fs{font-weight:700}
+.fresh button{font:inherit;font-size:.9rem;font-weight:700;cursor:pointer;border-radius:9px;padding:5px 14px;border:0;background:#1d4f91;color:#fff;white-space:nowrap}
+.fresh button:disabled{opacity:.6;cursor:progress}
+.fresh.ready{background:#e6f4ea;color:#0f3d1c;border-color:#8cc79c}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .fresh{background:#3a2c08;color:#f6e3b0;border-color:#7a5d17}
+ :root:where(:not([data-theme="light"])) .fresh.ready{background:#123222;color:#c8ecd3;border-color:#2f6b43}}
+:root[data-theme="dark"] .fresh{background:#3a2c08;color:#f6e3b0;border-color:#7a5d17}
+:root[data-theme="dark"] .fresh.ready{background:#123222;color:#c8ecd3;border-color:#2f6b43}
+@media print{.fresh{display:none}}
+</style>"""
+FRESH_JS = """<script>
+(function(){
+ var n=document.getElementById("fresh");if(!n)return;
+ var F="۰۱۲۳۴۵۶۷۸۹",b=n.querySelector("button"),s=n.querySelector(".fs"),built=+n.getAttribute("data-built"),ready=false;
+ function fa(x){return String(x).replace(/[0-9]/g,function(d){return F[d]})}
+ function go(){try{sessionStorage.setItem("radar-scroll",JSON.stringify({u:location.href,y:window.scrollY}))}catch(e){}location.reload()}
+ b.addEventListener("click",function(){
+  if(ready)return go();
+  b.disabled=true;var t0=Date.now();s.textContent="نسخهٔ تازه در حال ساخته شدن است…";
+  var tm=setInterval(function(){s.textContent="نسخهٔ تازه در حال ساخته شدن است… ("+fa(Math.floor((Date.now()-t0)/1000))+" ثانیه)"},1000);
+  fetch(n.getAttribute("data-rebuild"),{credentials:"same-origin",cache:"no-store"}).then(function(r){if(!r.ok)throw r;return r.json()})
+   .then(function(){clearInterval(tm);go()},function(){clearInterval(tm);b.disabled=false;s.textContent="ساختن نسخهٔ تازه نشد؛ دوباره امتحان کنید."})});
+ setInterval(function(){
+  if(document.hidden||b.disabled||ready)return;
+  fetch(n.getAttribute("data-fresh"),{credentials:"same-origin",cache:"no-store"}).then(function(r){return r.json()}).then(function(j){
+   if(j.built>built&&!j.dirty){ready=true;n.classList.add("ready");s.textContent="نسخهٔ تازه آماده است.";b.textContent="نمایش نسخهٔ تازه"}},function(){})},20000);
+})();
+</script>"""
+
+
+def fresh_html(key, view, now):
+    """The note above the report when the cached page is older than the data (FRESH_JS), or ''."""
+    with LOCK:
+        e = CACHE.get(key)
+        if NO_BG[0] or e is None or not e["dirty"]:
+            return ""
+        built, took = e["built"], e.get("took", 10)
+    # the background thread takes it once ACTIVE_GAP has passed since the last build, on its next round (every minute while
+    # the viewer is in use, half a minute on average), and the build itself takes about as long as the last one
+    wait = max(0.0, built + ACTIVE_GAP - time.time()) + 30 + took
+    mins = math.ceil(wait / 60)
+    eta = "تا حدود یک دقیقهٔ دیگر" if mins <= 1 else f"حدود {report_render.fa(mins)} دقیقهٔ دیگر"
+    cur = same_period(key, view)
+    return (f'{FRESH_CSS}<div class="fresh" id="fresh" role="status" data-built="{built:.3f}" data-rebuild="{html.escape(q(cur, "/rebuild"))}" '
+            f'data-fresh="{html.escape(q(cur, "/fresh"))}"><span class="ft">این صفحه ساعت {report_render.hm(datetime.fromtimestamp(built))} ساخته شده '
+            f'و پس از آن دادهٔ تازه رسیده است. <span class="fs">نسخهٔ تازهٔ تحلیل {eta} آماده می‌شود.</span></span>'
+            '<button type="button">همین حالا بساز</button></div>')
 
 
 def is_running(key, now):
@@ -443,9 +506,20 @@ def scenario_href(key, view):
     return q({**cur, "m": None if cur.get("m") == "new" else "new"}, "/")
 
 
+def first_day(var, now):
+    """The first day of the account's records as a Jalali date, at most 399 days back (a custom range is at most 400 days)."""
+    v = accounts()
+    a = var_account(var) or v["default"]
+    first = next((x["first"] for x in v["accounts"] if x["id"] == a and x["first"]), None)
+    return jalali.fmt_jdate(max(eng.local(first) if first else now, now - timedelta(days=399)))
+
+
 def resolved(params, now):
     """The period the request names, with custom dates filled in: (type, offset, from, to, variant)."""
     t = params.get("type") or "claude_week"
+    if t == "all":  # «از ابتدا تا امروز» (2026-10-22): the account's whole history so far, as a custom range
+        var = variant(params)
+        return "custom", 0, first_day(var, now), jalali.fmt_jdate(now), var
     if t not in eng.VIEW_TYPES:
         t = "claude_week"
     try:
@@ -495,8 +569,10 @@ def nav_html(params, key, now, fname, error=None):
     view = params.get("view") or "full"
     path = "/"
     base = {"type": t, "view": view if view == "system" else None, **var_params(var)}
-    opts = "".join(f'<option value="{k}"{" selected" if k == t else ""}>{lab}</option>' for k, lab in TYPES)
     today = jalali.fmt_jdate(now)
+    whole = t == "custom" and tj == today and fj == first_day(var, now)  # the range «از ابتدا تا امروز» gave
+    opts = "".join(f'<option value="{k}"{" selected" if k == t and not whole else ""}>{lab}</option>' for k, lab in TYPES)
+    opts += f'<option value="all"{" selected" if whole else ""}>از ابتدا تا امروز</option>'
     if t == "custom":
         dates = (f'<label>از <input name="from" value="{html.escape(fj)}" placeholder="1405-07-01" inputmode="numeric"></label>'
                  f'<label>تا <input name="to" value="{html.escape(tj)}" placeholder="1405-07-14" inputmode="numeric"></label>'
@@ -608,6 +684,7 @@ def refresh(force=False):
 def compute(key, now):
     """Build one period from the ledger. No lock is held: the cache keeps serving while it runs."""
     t, off, fj, tj, var = key
+    t0 = time.time()
     settings = settings_for(var)
     pricer = eng.Pricer(eng.load_prices())
     live = eng.read_live_snapshot()
@@ -622,7 +699,7 @@ def compute(key, now):
     if t != "custom":
         anchor = end if off == 0 else get((t, 0, None, None, var), now, touch=False)["end"]
     return {"data": data, "end": end, "current": bool(end and end > now), "anchor": anchor, "built": time.time(),
-            "used": time.time(), "dirty": False}
+            "used": time.time(), "dirty": False, "took": time.time() - t0}
 
 
 def build(key, now):
@@ -786,9 +863,10 @@ def render(params, download=False):
            else out.replace('href="#scn"', f'href="{html.escape(scenario_href(key, view))}"'))
     if not download:  # the site line carries the site's name, so the header's own line goes
         out = re.sub(r'<p class="brand">.*?</p>\s*', "", out, count=1, flags=re.S)
-        out = out.replace('<div class="wrap">', '<div class="wrap">' + nav_html(params, key, now, fname, error), 1)
+        note = fresh_html(key, view, now)
+        out = out.replace('<div class="wrap">', '<div class="wrap">' + nav_html(params, key, now, fname, error) + note, 1)
         auto = AUTO_JS.replace("@@MS@@", str(AUTO_MIN * 60000)) if is_running(key, now) else ""
-        out = out.replace("</body>", DL_JS + LOAD_JS + auto + "</body>", 1)
+        out = out.replace("</body>", DL_JS + LOAD_JS + SCROLL_JS + (FRESH_JS if note else "") + auto + "</body>", 1)
     return out, fname
 
 
@@ -898,6 +976,31 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps(st, ensure_ascii=False, indent=1).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if u.path in ("/rebuild", "/fresh"):  # FRESH_JS: build this page's period now / when it was built last
+            try:
+                key = resolved(params, datetime.now())
+                if u.path == "/rebuild":
+                    with LOCK:
+                        STATE["used"] = time.time()
+                        refresh()
+                    e = build(key, datetime.now())
+                else:
+                    with LOCK:
+                        e = CACHE.get(key)
+                code, out = 200, {"built": e["built"] if e else 0, "dirty": bool(e and e["dirty"])}
+            except ValueError:
+                code, out = 400, {"error": "bad dates"}
+            except Exception:
+                eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} viewer FAILED {self.path}\n{traceback.format_exc()}")
+                code, out = 500, {"error": "failed"}
+            body = json.dumps(out).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

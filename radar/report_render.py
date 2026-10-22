@@ -2373,18 +2373,29 @@ def _funds_html(D, ctx):
             f'<div class="sht">{fmt(tnow)}</div></div>') if tnow > 0 else ""
     lg = legend_html([(slots[k], f"<bdi>{esc(names_of.get(k, k))}</bdi>") for k in top if slots[k] != "so"]
                      + ([("so", "سایر")] if len(seen) > len(top) else []))
+    # the system and the project in columns of their own, the dollars beside the % and the whole table as a CSV file
+    # (2026-10-22, the owner's request): an alias «SY · پروژهٔ n» loses its «SY · » when SY is the system column already;
+    # each cell's data-c is what the file gets, plain numbers a spreadsheet can add up (VT_JS writes the file)
     trs = ""
     chg = has_prev and not running  # a running period against the whole previous one would show a fall that is only time
     for g in G:
-        sy = "، ".join(f'<bdi class="lat">{esc(n)}</bdi>' for n in g.get("by_system") or {}) or "—"
+        ss = list(g.get("by_system") or {})
+        sy = "، ".join(f'<bdi class="lat">{esc(n)}</bdi>' for n in ss) or "—"
+        pn = g["name"][len(ss[0]) + 3:] if len(ss) == 1 and g["name"].startswith(ss[0] + " · ") else g["name"]
         d = val(g) - pval(g)
-        trs += (f'<tr><td><span class="dot {slots[g["key"]]}"></span>{nm(g)}</td><td>{sy}</td><td class="n">{fmt(val(g))}</td><td class="n">{share(g["share"])}</td>'
-                + (f'<td class="n">{fmt(pval(g))}</td>' if has_prev else "")
-                + (f'<td class="n chg">{"—" if abs(d) < 0.005 else ("▲ " if d > 0 else "▼ ") + fmt(abs(d))}</td>' if chg else "")
-                + f'<td class="n">{fa(g["sessions"])}</td></tr>')
-    table = (f'<div class="inner"><table><thead><tr><th>پروژه</th><th>سیستم‌ها</th><th>{"از ظرفیت " + CW() if pct else VAL()}</th><th>سهم از مصرف</th>'
-             + (f"<th>{esc(prev_l + (' (کامل)' if running else ''))}</th>" if has_prev else "") + ("<th>تغییر</th>" if chg else "")
-             + f'<th>نشست‌ها</th></tr></thead><tbody>{trs}</tbody></table></div>')
+        trs += (f'<tr><td data-c="{esc("، ".join(ss))}">{sy}</td><td data-c="{esc(pn)}"><span class="dot {slots[g["key"]]}"></span><bdi>{esc(pn)}</bdi></td>'
+                + f'<td class="n" data-c="{round(val(g), 3 if pct else 2)}">{fmt(val(g))}</td>'
+                + (f'<td class="n" data-c="{g["cost_usd"]:.2f}">{usd(g["cost_usd"])}</td>' if pct else "")
+                + f'<td class="n" data-c="{round(g["share"] * 100, 2)}">{share(g["share"])}</td>'
+                + (f'<td class="n" data-c="{round(pval(g), 3 if pct else 2)}">{fmt(pval(g))}</td>' if has_prev else "")
+                + (f'<td class="n chg" data-c="{round(d, 3 if pct else 2)}">{"—" if abs(d) < 0.005 else ("▲ " if d > 0 else "▼ ") + fmt(abs(d))}</td>' if chg else "")
+                + f'<td class="n" data-c="{g["sessions"]}">{fa(g["sessions"])}</td></tr>')
+    unit = "٪" if pct else "دلار"
+    table = (f'<div class="inner"><table id="funds-t"><thead><tr><th>سیستم</th><th>پروژه</th><th>{"از ظرفیت " + CW() + " (٪)" if pct else VAL() + " (دلار)"}</th>'
+             + (f"<th>{VAL()} (دلار)</th>" if pct else "") + '<th>سهم از مصرف (٪)</th>'
+             + (f"<th>{esc(prev_l)} ({'کامل، ' if running else ''}{unit})</th>" if has_prev else "") + (f"<th>تغییر ({unit})</th>" if chg else "")
+             + f'<th>نشست‌ها</th></tr></thead><tbody>{trs}</tbody></table></div>'
+             + f'<p class="tcsv"><button type="button" class="csv" data-for="funds-t" data-name="{esc(_csv_name(D, "project-shares"))}">دانلود جدول (CSV)</button></p>')
     can = (D.get("central") or {}).get("can_name")
     note = ('<p class="note">هر پروژه با نامی آمده است که در صفحهٔ «نام‌گذاری پروژه‌ها» به آن داده شده، و پروژهٔ بی‌نام با نام مستعارش، مانند «PC1 · پروژهٔ ۳». '
             'پروژه‌ای که روی دو سیستم یک نام گرفته، یک‌جا شمرده می‌شود.'
@@ -2414,6 +2425,13 @@ def _funds_html(D, ctx):
     out = fcum + (f'<section id="funds"><!--keep--><h2>سهم هر پروژه از مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{bars}{table}{note}<!--/keep--></section>')
 
     return out
+
+
+def _csv_name(D, base):
+    """A table's CSV file name: `base` and the page's span, the way the viewer names a saved page."""
+    w = D.get("window") or D.get("period") or {}
+    stamp = lambda s: (s or "")[:10]
+    return f"{base}-{stamp(w.get('start'))}_to_{stamp(w.get('end'))}.csv"
 
 
 def _fold(vals, pc, D):
@@ -3661,6 +3679,11 @@ details.fold>summary h2{margin:0}
 details.fold[open]>summary{margin-bottom:10px}
 @media print{.tmore tr.xr{display:table-row}.tmb{display:none}}
 @media print{.vt{display:none}.vp[hidden]{display:block}}
+#funds-t td{white-space:nowrap}
+.tcsv{margin:8px 0 0;text-align:left}
+button.csv{font:inherit;font-size:.8rem;line-height:1.6;padding:3px 12px;border-radius:6px;border:1px solid var(--s1);background:transparent;color:var(--ink);cursor:pointer}
+button.csv:hover{background:var(--s1);color:#fff}
+@media print{.tcsv{display:none}}
 </style>"""
 
 VT_JS = r"""<script>(function(){document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest(".vt button[data-v]");if(!b)return;
@@ -3671,6 +3694,12 @@ try{window.dispatchEvent(new Event("resize"))}catch(err){}});
 document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest("button.tmb");if(!b)return;
 var o=b.parentNode.classList.toggle("open");b.textContent=b.getAttribute(o?"data-few":"data-all");b.setAttribute("aria-expanded",o?"true":"false")});
 window.addEventListener("beforeprint",function(){[].forEach.call(document.querySelectorAll("details.fold"),function(d){d.open=true})});
+document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest("button.csv");if(!b)return;
+var t=document.getElementById(b.getAttribute("data-for"));if(!t)return;
+function q(s){s=String(s).replace(/\s+/g," ").trim();return /[",]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s}
+var rows=[].map.call(t.querySelectorAll("tr"),function(r){return [].map.call(r.children,function(c){return q(c.hasAttribute("data-c")?c.getAttribute("data-c"):c.textContent)}).join(",")});
+var u=URL.createObjectURL(new Blob(["﻿"+rows.join("\r\n")+"\r\n"],{type:"text/csv;charset=utf-8"})),a=document.createElement("a");
+a.href=u;a.download=b.getAttribute("data-name")||"table.csv";document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(u)},2000)});
 })();</script>"""
 
 TAB_JS = r"""<script>(function(){
