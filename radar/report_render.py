@@ -2639,12 +2639,8 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
     `keep`: the text is about projects, not systems, so the central server must not swap the word."""
     if not lines or n < 2:
         return ""
-    span = (pend - a).total_seconds()
     step = dt.timedelta(hours=step_h)
     times = [min(a + step * (i + 1), upto) for i in range(n)]
-
-    def X(t):
-        return max(0.0, min(1.0, (t - a).total_seconds() / span))
     top = max(max(v) for _, _, v in lines) or 1
     ys = _nice(top)
     ymax = math.ceil(top / ys - 1e-9) * ys
@@ -2653,13 +2649,7 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
         y = i * ys
         grid += (f'<div class="gl{" z" if i == 0 else ""}" style="bottom:{y / ymax * 100:.2f}%"></div>'
                  f'<span class="yl" style="bottom:{y / ymax * 100:.2f}%">{fa(y, 1 if ys < 1 else 0)}{"٪" if pctc else ""}</span>')
-    xs = _xticks(a, pend, X)
-    paths, labels = "", []
-    for nm, c, v in lines:
-        d = "M0 1000" + "".join(f"L{X(tt) * 1000:.1f} {1000 - vv / ymax * 1000:.1f}" for tt, vv in zip(times, v))
-        paths += f'<path class="{c}" d="{d}"/>'
-        labels.append([v[-1] / ymax, nm, c, v[-1]])
-    labels.sort(key=lambda r: r[0])
+    labels = sorted([v[-1] / ymax, nm, c, v[-1]] for nm, c, v in lines)
     for i in range(1, len(labels)):
         labels[i][0] = max(labels[i][0], labels[i - 1][0] + 0.045)
     over = labels[-1][0] - 1.0 if labels else 0
@@ -2667,26 +2657,45 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
         for r in labels:
             r[0] -= over
     bd = '<bdi class="lat">' if lat else '<bdi dir="rtl">'
-    xe = X(upto) * 100
-    ends = "".join(f'<span class="ep {c}" style="left:{xe:.2f}%;bottom:{v / ymax * 100:.2f}%"></span>' for nm, c, v in [(r[1], r[2], r[3]) for r in labels])
-    ends += "".join(f'<span class="el" style="left:{xe:.2f}%;bottom:{y * 100:.2f}%">{bd}{esc(nm)}</bdi> <span dir="rtl">{F(v)}</span></span>' for y, nm, c, v in labels)
-    # «اکنون» above the plot, on the side of the line away from the end labels (2026-10-10: on top of the highest label it hid
-    # the name), and on the right only near the start, where the left would run into the axis
-    now = (f'<div class="now{" r" if xe < 12 else ""}" style="left:{xe:.2f}%"><span dir="rtl">اکنون</span></div>' if upto < pend else "")
-    nb = min(n, 84)
-    per = math.ceil(n / nb)
-    hz = ""
-    for b0 in range(0, n, per):
-        e = min(b0 + per, n) - 1
-        t0, t1 = a + step * b0, times[e]
-        vals = sorted(((v[e], nm) for nm, _, v in lines), reverse=True)
-        tip = f"تا {jfull(t1)}، ساعت {hm(t1)}\n" + "\n".join(f"{nm}: {F(x)}" for x, nm in vals)
-        hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" data-tip="{esc(tip)}"></div>'
+
+    def plot(pe):  # the frame with its x axis running to `pe`: the span's end, or now
+        span = (pe - a).total_seconds()
+
+        def X(t):
+            return max(0.0, min(1.0, (t - a).total_seconds() / span))
+        xs = _xticks(a, pe, X)
+        paths = "".join(f'<path class="{c}" d="M0 1000' + "".join(f"L{X(tt) * 1000:.1f} {1000 - vv / ymax * 1000:.1f}" for tt, vv in zip(times, v))
+                        + '"/>' for nm, c, v in lines)
+        xe = X(upto) * 100
+        ends = "".join(f'<span class="ep {c}" style="left:{xe:.2f}%;bottom:{v / ymax * 100:.2f}%"></span>' for _, nm, c, v in labels)
+        ends += "".join(f'<span class="el" style="left:{xe:.2f}%;bottom:{y * 100:.2f}%">{bd}{esc(nm)}</bdi> <span dir="rtl">{F(v)}</span></span>' for y, nm, c, v in labels)
+        # «اکنون» above the plot, on the side of the line away from the end labels (2026-10-10: on top of the highest label it hid
+        # the name), and on the right only near the start, where the left would run into the axis
+        now = (f'<div class="now{" r" if xe < 12 else ""}" style="left:{xe:.2f}%"><span dir="rtl">اکنون</span></div>' if upto < pe else "")
+        nb = min(n, 84)
+        per = math.ceil(n / nb)
+        hz = ""
+        for b0 in range(0, n, per):
+            e = min(b0 + per, n) - 1
+            t0, t1 = a + step * b0, times[e]
+            vals = sorted(((v[e], nm) for nm, _, v in lines), reverse=True)
+            tip = f"تا {jfull(t1)}، ساعت {hm(t1)}\n" + "\n".join(f"{nm}: {F(x)}" for x, nm in vals)
+            hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" data-tip="{esc(tip)}"></div>'
+        return (f'<div class="pl">{grid}{xs}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">{paths}</svg>'
+                f'{now}{ends}{hz}</div>')
     # no legend (2026-10-22, the owner: every line has its name at its end already)
     k0, k1 = ("<!--keep-->", "<!--/keep-->") if keep else ("", "")
-    return (f'<section id="{sid}">{k0}<h2>{esc(title)}</h2><p class="lede">{esc(lede)}</p>'
-            f'<div class="lc"><div class="pl">{grid}{xs}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">{paths}</svg>'
-            f'{now}{ends}{hz}</div></div>{k1}</section>')
+    # while the span runs, the x axis runs to its end or only to now (2026-10-23, the owner's request: early in a month the lines
+    # were a sliver at the start); the axis runs on past now by 30 % of the time gone, so the end labels keep their room; VT_JS
+    # switches every path chart of the page together and remembers the choice
+    if a < upto < pend:
+        chart = ('<div class="vt lcz" role="group"><span>محور زمان</span>'
+                 '<button type="button" data-z="all" class="on" aria-pressed="true">کل بازه</button>'
+                 '<button type="button" data-z="now" aria-pressed="false">تا اکنون</button></div>'
+                 f'<div class="lc" data-z="all">{plot(pend)}</div><div class="lc" data-z="now" hidden>{plot(min(pend, upto + (upto - a) * 0.3))}</div>')
+    else:
+        chart = f'<div class="lc">{plot(pend)}</div>'
+    return f'<section id="{sid}">{k0}<h2>{esc(title)}</h2><p class="lede">{esc(lede)}</p>{chart}{k1}</section>'
 
 
 MCUM_CSS = """<style>
@@ -3769,6 +3778,11 @@ var box=b.parentNode,ps=box.nextElementSibling,v=b.getAttribute("data-v");
 [].forEach.call(box.querySelectorAll("button[data-v]"),function(x){var on=x===b;x.classList.toggle("on",on);x.setAttribute("aria-pressed",on?"true":"false")});
 if(ps)[].forEach.call(ps.children,function(p){p.hidden=p.getAttribute("data-v")!==v});
 try{window.dispatchEvent(new Event("resize"))}catch(err){}});
+function lcz(z){[].forEach.call(document.querySelectorAll(".lcz button[data-z]"),function(x){var on=x.getAttribute("data-z")===z;x.classList.toggle("on",on);x.setAttribute("aria-pressed",on?"true":"false")});
+[].forEach.call(document.querySelectorAll(".lc[data-z]"),function(p){p.hidden=p.getAttribute("data-z")!==z})}
+document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest(".lcz button[data-z]");if(!b)return;var z=b.getAttribute("data-z");lcz(z);
+try{localStorage.setItem("radar-lcz",z)}catch(err){}});
+try{var z0=localStorage.getItem("radar-lcz");if(z0==="now")lcz(z0)}catch(err){}
 document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest("button.tmb");if(!b)return;
 var o=b.parentNode.classList.toggle("open");b.textContent=b.getAttribute(o?"data-few":"data-all");b.setAttribute("aria-expanded",o?"true":"false")});
 window.addEventListener("beforeprint",function(){[].forEach.call(document.querySelectorAll("details.fold"),function(d){d.open=true})});
