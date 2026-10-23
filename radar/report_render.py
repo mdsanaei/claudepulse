@@ -125,47 +125,75 @@ def dur_dhm(minutes):
 
 
 WBAR_CSS = """<style>
-.wbar{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px 20px 14px;margin:0 0 16px}
-.wb-hero{display:flex;flex-wrap:wrap;gap:12px 18px;margin:0 0 14px;padding:0 0 14px;border-bottom:1px solid var(--grid)}
-.wb-hero>div{flex:1 1 15em;display:flex;flex-direction:column;line-height:1.35;min-width:0}
-.wb-big{font-size:2.15rem;font-weight:800;white-space:nowrap;font-variant-numeric:tabular-nums}
-.wb-sub{font-size:.84rem;color:var(--ink2);margin-top:2px}
+.wbar{--lw:5.6rem;--rh:20px;--bh:12px;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px 20px 16px;margin:0 0 16px;
+ display:grid;grid-template-columns:var(--lw) minmax(0,1fr);column-gap:12px;grid-template-rows:auto auto var(--rh) var(--rh) auto;line-height:1.35}
+.wb-k{font-size:.8rem;color:var(--muted)}
+.wb-big{font-size:2.15rem;font-weight:800;line-height:1.3;white-space:nowrap;font-variant-numeric:tabular-nums;min-height:1.3em}
+.wb-sub{font-size:.84rem;color:var(--ink2)}
 .wb-cost{font-size:.88rem;font-weight:600;color:var(--ink);margin-top:3px}
-.wb-use .wb-big{color:var(--ink)}.wb-use.ok .wb-big{color:var(--s3)}.wb-use.warning .wb-big{color:var(--s4)}.wb-use.critical .wb-big{color:var(--crit)}
-.wb-meter{position:relative;display:block;height:6px;border-radius:3px;background:var(--grid);margin:6px 0 2px;max-width:22em}
-.wb-meter i{position:absolute;top:0;bottom:0;inset-inline-start:0;border-radius:3px;background:var(--ink2)}
-.wb-use.ok .wb-meter i{background:var(--s3)}.wb-use.warning .wb-meter i{background:var(--s4)}.wb-use.critical .wb-meter i{background:var(--crit)}
-.wb-use+.wb-cd{border-inline-start:1px solid var(--grid);padding-inline-start:18px}
-.wb-cd .wb-big{color:var(--h5)}.wbar.done .wb-cd .wb-big{color:var(--ink2)}
+/* time, above the bars */
+.wb-head{grid-column:1/-1;grid-row:1;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:6px 18px;margin-bottom:12px}
+.wb-cd{display:flex;flex-direction:column;min-width:0}
+.wb-cd .wb-big{color:var(--h5)}
+.wbar.done .wb-cd .wb-big{color:var(--ink2)}
 .wb-cd bdi{direction:ltr;unicode-bidi:isolate}
-.wb-cd .wb-meter i{background:var(--h3)}
-.wb-tp b{font-weight:800;font-size:1rem;color:var(--h5);font-variant-numeric:tabular-nums}
-.wbar:not(.live) .wb-tl,.wbar:not(.live) .wb-tp{display:none}
-.wb-row{display:grid;grid-template-columns:auto minmax(120px,1fr) auto;grid-template-areas:"a m b";gap:10px 22px;align-items:center}
-.wb-a{grid-area:a}.wb-b{grid-area:b}.wb-m{grid-area:m}
-.wb-pt{display:flex;flex-direction:column;line-height:1.45;white-space:nowrap}
-.wb-k{font-size:.78rem;color:var(--muted)}
-.wb-d{font-weight:700;font-size:.98rem}
-.wb-t{font-size:.86rem;color:var(--ink2)}.wb-t b{font-weight:600;color:var(--ink);font-size:.98rem}
-.wb-b{text-align:end;align-items:flex-end}
-.wb-track{position:relative;height:8px;border-radius:4px;background:var(--grid);margin:4px 0}
-.wb-fill{position:absolute;top:0;bottom:0;inset-inline-start:0;border-radius:4px;background:var(--h3)}
-.wb-now{position:absolute;top:50%;width:16px;height:16px;margin-inline-start:-8px;border-radius:50%;background:var(--h4);border:3px solid var(--surface);
- transform:translateY(-50%);box-shadow:0 0 0 1px var(--h4)}
-.wb-cap{font-size:.76rem;color:var(--muted);text-align:center;margin-top:6px;white-space:nowrap}
-.wbar.done .wb-fill{background:var(--muted);opacity:.45}.wbar.done .wb-now{display:none}
-.wbar.wait .wb-now{display:none}
-.wb-pre{position:absolute;top:0;bottom:0;inset-inline-start:0;border-radius:4px;background:repeating-linear-gradient(45deg,var(--muted) 0 2px,transparent 2px 5px);opacity:.6}
-.wb-rs{position:absolute;top:-5px;bottom:-5px;width:2px;margin-inline-start:-1px;background:var(--ink2);border-radius:1px}
-.wb-rc{font-size:.76rem;color:var(--ink2);text-align:center;white-space:nowrap;margin-top:1px}
+.wb-el{display:flex;flex-direction:column;align-items:flex-end;text-align:end;font-size:.84rem;color:var(--ink2);padding-bottom:6px;gap:1px}
+.wb-tz{font-size:.78rem;color:var(--muted)}
+.wb-rc{font-size:.8rem;color:var(--ink);display:flex;align-items:center;gap:6px}
+.wb-rc::before{content:"";width:16px;height:8px;border-radius:2px;background:repeating-linear-gradient(45deg,var(--muted) 0 2px,transparent 2px 5px);border:1px solid var(--axis)}
+.wb-ends{grid-column:2;grid-row:2;display:flex;justify-content:space-between;gap:12px;margin-bottom:8px}
+.wb-pt{display:flex;flex-direction:column;line-height:1.45;min-width:0}
+.wb-pt.wb-a{border-inline-start:2px solid var(--axis);padding-inline-start:8px}
+.wb-pt.wb-b{border-inline-end:2px solid var(--axis);padding-inline-end:8px;text-align:end;align-items:flex-end}
+.wb-d{font-weight:700;font-size:.95rem}
+.wb-t{font-size:.84rem;color:var(--ink2)}.wb-t b{font-weight:600;color:var(--ink)}
+/* the two bars, one scale */
+.wb-lab{display:flex;align-items:center;justify-content:space-between;gap:4px;white-space:nowrap;font-size:.8rem;color:var(--muted)}
+.wb-lab b{font-size:.92rem;font-weight:800;font-variant-numeric:tabular-nums}
+.wb-lt{grid-column:1;grid-row:3}.wb-lu{grid-column:1;grid-row:4}
+.wb-lt b{color:var(--h4)}
+.wb-tr{position:relative;align-self:center;height:var(--bh);border-radius:calc(var(--bh)/2);background:var(--grid)}
+.wb-tt{grid-column:2;grid-row:3}.wb-ut{grid-column:2;grid-row:4}
+.wb-fill{position:absolute;top:0;bottom:0;inset-inline-start:0;border-radius:inherit;background:var(--h3)}
+.wb-pre{position:absolute;top:0;bottom:0;inset-inline-start:0;border-radius:inherit;background:repeating-linear-gradient(45deg,var(--muted) 0 2px,transparent 2px 5px);opacity:.6}
+.wb-rs{position:absolute;top:-4px;bottom:-4px;width:2px;margin-inline-start:-1px;background:var(--ink2);border-radius:1px}
+.wb-ufill{position:absolute;top:0;bottom:0;inset-inline-start:0;border-radius:inherit;background:var(--ink2)}
+.wbar.use-ok .wb-ufill{background:var(--s3)}.wbar.use-warning .wb-ufill{background:var(--s4)}.wbar.use-critical .wb-ufill{background:var(--crit)}
+.wbar.use-ok .wb-lu b,.wbar.use-ok .wb-uv{color:var(--s3)}.wbar.use-warning .wb-lu b,.wbar.use-warning .wb-uv{color:var(--s4)}.wbar.use-critical .wb-lu b,.wbar.use-critical .wb-uv{color:var(--crit)}
+.wbar.over .wb-ufill{background:repeating-linear-gradient(-45deg,var(--crit) 0 5px,var(--crit-ink) 5px 8px)}
+.wbar.over .wb-ut{outline:2px solid var(--crit);outline-offset:1px}
+.wbar.done .wb-fill{background:var(--muted);opacity:.45}
+.wbar.done .wb-lt b{color:var(--muted)}
+/* the guide: now, across both bars */
+.wb-gl{grid-column:2;grid-row:3/span 2;position:relative;pointer-events:none;z-index:2}
+.wbar.nometer .wb-gl{grid-row:3}
+.wb-guide{position:absolute;top:2px;bottom:2px;width:2px;margin-inline-start:-1px;background:var(--ink);border-radius:1px;box-shadow:0 0 0 1px var(--surface)}
+.wb-guide i{position:absolute;top:1px;inset-inline-start:-6px;width:14px;height:14px;border-radius:50%;background:var(--h4);border:3px solid var(--surface);box-shadow:0 0 0 1px var(--h4)}
+.wbar.done .wb-gl,.wbar.wait .wb-gl{display:none}
+.wbar.nometer .wb-guide{bottom:auto;height:16px;top:2px}
+/* usage, below the bars */
+.wb-use{grid-column:1/-1;grid-row:5;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:6px 18px;margin-top:12px}
+.wb-uh{display:flex;flex-direction:column;min-width:0}
+.wb-uv{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.wb-use .wb-big{color:var(--ink)}
+.wbar.use-ok .wb-use .wb-big{color:var(--s3)}.wbar.use-warning .wb-use .wb-big{color:var(--s4)}.wbar.use-critical .wb-use .wb-big{color:var(--crit)}
+.wb-ud{display:flex;flex-direction:column;align-items:flex-end;text-align:end;padding-top:20px;max-width:34em}
+.wb-over{font-size:.8rem;font-weight:700;color:var(--crit-ink);background:var(--crit-bg);border-radius:999px;padding:1px 10px;white-space:nowrap}
+.wbar.nometer .wb-use{margin-top:14px;padding-top:12px;border-top:1px solid var(--grid)}
 @media (max-width:760px){
- .wbar{padding:12px 14px}
+ .wbar{padding:12px 14px;--lw:5.2rem}
  .wb-big{font-size:1.75rem}
- .wb-use+.wb-cd{border-inline-start:0;padding-inline-start:0}
- .wb-row{grid-template-columns:1fr 1fr;grid-template-areas:"a b" "m m";gap:8px 14px}
- .wb-d{font-size:.9rem}
+ .wb-ends{grid-column:1/-1;grid-row:2}
+ .wb-ends .wb-d{font-size:.9rem}
+ .wb-ud{padding-top:0;align-items:flex-start;text-align:start;flex:1 1 100%}
+ .wb-el{align-items:flex-start;text-align:start;padding-bottom:0;flex:1 1 100%}
 }
-@media (max-width:480px){.wb-cd .wb-big{font-size:1.45rem;white-space:normal}}
+@media (max-width:480px){
+ .wbar{column-gap:12px;--lw:5.4rem}.wb-lab{font-size:.74rem}.wb-lab b{font-size:.85rem}
+ .wb-cd .wb-big,.wb-use .wb-big{font-size:1.45rem}
+ .wb-cd .wb-big{white-space:normal}
+ .wb-t{display:block}
+}
 </style>"""
 
 WBAR_JS = r"""<script>(function(){var b=document.querySelector(".wbar.live,.wbar.wait");if(!b)return;var F="۰۱۲۳۴۵۶۷۸۹";
@@ -176,12 +204,12 @@ function cd(x){return dhm(x/6e4)}
 function f1(x){return fa(x.toFixed(1)).replace(".","٫")}
 var a=P(b.getAttribute("data-s")),e=P(b.getAttribute("data-e")),tot=(e-a)/6e4,q=function(c){return b.querySelector(c)};
 function up(){var now=new Date(),el=Math.min(Math.max((now-a)/6e4,0),tot),f=tot?el/tot:1,pc=(f*100).toFixed(2)+"%";
-q(".wb-fill").style.width=pc;q(".wb-now").style.insetInlineStart=pc;
+q(".wb-fill").style.width=pc;q(".wb-guide").style.insetInlineStart=pc;
 if(now>=e){b.classList.remove("live","wait");b.classList.add("done");q(".wb-cd .wb-k").textContent="وضعیت";q(".wb-cd .wb-big").textContent="پایان یافته";
- q(".wb-cap").textContent=dhm(tot)+"، کامل گذشته است";clearInterval(t);return}
+ q(".wb-tp").textContent="۱۰۰٪";q(".wb-cap").textContent=dhm(tot)+"، کامل گذشته است";clearInterval(t);return}
 if(now<a){q(".wb-cd .wb-big").textContent=cd(a-now);return}
 if(b.classList.contains("wait")){b.classList.remove("wait");b.classList.add("live");q(".wb-cd .wb-k").textContent=b.getAttribute("data-until")}
-q(".wb-cd .wb-big").textContent=cd(e-now);q(".wb-tl i").style.width=pc;q(".wb-tp b").textContent=f1(f*100)+"٪";q(".wb-cap").textContent=dhm(el)+" از "+dhm(tot)+" گذشته ("+f1(f*100)+"٪)"}
+q(".wb-cd .wb-big").textContent=cd(e-now);q(".wb-tp").textContent=f1(f*100)+"٪";q(".wb-cap").textContent=dhm(el)+" از "+dhm(tot)+" گذشته"}
 var t=setInterval(up,1000);up()})();</script>"""
 
 
@@ -398,11 +426,16 @@ def cd_text(seconds):
 
 
 def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None, usage=None, b_exact=None):
-    """The bar at the top of every page. Its first row, in large type: the usage so far (`usage`: label, value, sub, meter
-    percent, status class) and the time left, counting down by the second while the page is open. Its second row: start and
-    end (date and time) of the window or period and how far through it we are. `day_end`: the period ends at midnight, so the
-    end is shown as the last day at 24:00. `reset`: the moment the weekly meter was restarted mid-window; the part before it
-    is hatched and a marker shows the moment. `b_exact`: the end to the second, for the countdown (a window ends at :59)."""
+    """The bar at the top of every page (2026-10-23, the owner's request: two full-width bars, time above and usage below, so
+    they can be compared). One grid with a label column («زمان», «مصرف» and their percentages) and one scale for both bars. Top:
+    the time left, counting down by the second while the page is open (`until`), and how far through the span we are. Then the
+    start and end (date and time) of the window or period over the two ends of the bars, the time bar, the usage bar and a
+    guide across both at the position of now, so a usage fill reaching past the guide reads as ahead of time. Under them the
+    usage in large type (`usage`: label, value, sub, cost, meter percent, status class). Without `usage` or its `meter` the
+    usage bar goes and the dollar figure, if any, sits under the time bar. Over 100 % the fill is clamped to the scale, striped
+    red, and a pill says by how much. `day_end`: the period ends at midnight, so the end is shown as the last day at 24:00.
+    `reset`: the moment the weekly meter was restarted mid-window; the part before it is hatched and a marker shows the
+    moment. `b_exact`: the end to the second, for the countdown (a window ends at :59). WBAR_JS keeps it current."""
     total = max((b - a).total_seconds() / 60, 1)
     el = min(max((gen - a).total_seconds() / 60, 0), total)
     frac = el / total
@@ -412,42 +445,51 @@ def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None, usage=None
     else:
         bd, bt = b, hm(b)
     if gen >= b:
-        state, key, val, cap = "done", "وضعیت", "پایان یافته", f"{dur_dhm(total)}، کامل گذشته است"
+        state, key, val, cap, tp = "done", "وضعیت", "پایان یافته", f"{dur_dhm(total)}، کامل گذشته است", "۱۰۰٪"
     elif gen < a:
-        state, key, val, cap = "wait", "مانده تا آغاز", cd_text((a - gen).total_seconds()), f"{dur_dhm(total)}، هنوز آغاز نشده است"
+        state, key, val, cap, tp = "wait", "مانده تا آغاز", cd_text((a - gen).total_seconds()), f"{dur_dhm(total)}، هنوز آغاز نشده است", "۰٪"
     else:
-        state, key, val = "live", until, cd_text((be - gen).total_seconds())
-        cap = f"{dur_dhm(el)} از {dur_dhm(total)} گذشته ({fa(frac * 100, 1)}٪)"
+        state, key, val, tp = "live", until, cd_text((be - gen).total_seconds()), f"{fa(frac * 100, 1)}٪"
+        cap = f"{dur_dhm(el)} از {dur_dhm(total)} گذشته"
     pc = f"{frac * 100:.2f}%"
-    # the share of the span gone by, a meter beside the usage meter so the two read against each other (2026-10-10, the
-    # owner's request); shown only while the span runs, and kept current by WBAR_JS
-    tl = f'<span class="wb-meter wb-tl"><i style="width:{pc}"></i></span>'
-    tp = f'<span class="wb-tp"><b>{fa(frac * 100, 1)}٪</b> از زمان {esc(word)} گذشته · </span>'
     rs, rc = "", ""
     if reset and a < reset < b:
         rp = f"{(reset - a).total_seconds() / 60 / total * 100:.2f}%"
         rs = (f'<i class="wb-pre" style="width:{rp}"></i><b class="wb-rs" style="inset-inline-start:{rp}" '
               f'data-tip="بازنشانی رایگان {jfull(reset)}، ساعت {hm(reset)}&#10;مصرف پیش از آن دیگر حساب نمی‌شود"></b>')
-        rc = f'<div class="wb-rc">شمارش از {jdm(reset)}، {hm(reset)}</div>'
+        rc = f'<span class="wb-rc">شمارش از {jdm(reset)}، {hm(reset)}</span>'
+    meter = (usage or {}).get("meter")
+    cls = [state]
+    if usage and usage.get("cls"):
+        cls.append("use-" + esc(usage["cls"]))
+    if meter is not None and meter > 100:
+        cls.append("over")
+    if meter is None:
+        cls.append("nometer")
+    bars = ""
+    if meter is not None:
+        bars = (f'<div class="wb-lab wb-lu">مصرف<b>{fa(meter, 1)}٪</b></div>'
+                f'<div class="wb-tr wb-ut"><i class="wb-ufill" style="width:{min(max(meter, 0), 100):.1f}%"></i></div>')
     use = ""
     if usage:
-        meter = ""
-        if usage.get("meter") is not None:
-            meter = f'<span class="wb-meter"><i style="width:{min(max(usage["meter"], 0), 100):.1f}%"></i></span>'
-        use = (f'<div class="wb-use {esc(usage.get("cls") or "")}"><span class="wb-k">{"<!--keep-->" + esc(usage["label"]) + "<!--/keep-->" if usage.get("keep") else esc(usage["label"])}</span>'
-               f'<span class="wb-big">{esc(usage["value"])}</span>{meter}'
-               + (f'<span class="wb-sub">{esc(usage["sub"])}</span>' if usage.get("sub") else "")
-               + (f'<span class="wb-cost">{esc(usage["cost"])}</span>' if usage.get("cost") else "") + '</div>')
-    return (f'{WBAR_CSS}<div class="wbar {state}" data-s="{a:%Y-%m-%dT%H:%M:%S}" data-e="{be:%Y-%m-%dT%H:%M:%S}" data-until="{esc(until)}" '
-            f'role="group" aria-label="مصرف و زمان مانده">'
-            f'<div class="wb-hero">{use}<div class="wb-cd"><span class="wb-k">{key}</span><span class="wb-big">{val}</span>{tl}'
-            f'<span class="wb-sub">{tp}{esc(tz)}</span></div></div>'
-            f'<div class="wb-row">'
-            f'<div class="wb-pt wb-a"><span class="wb-k">آغاز {word}</span><span class="wb-d">{jfullyear(a)}</span><span class="wb-t">ساعت <b>{hm(a)}</b></span></div>'
-            f'<div class="wb-m"><div class="wb-track"><i class="wb-fill" style="width:{pc}"></i>{rs}<b class="wb-now" style="inset-inline-start:{pc}"></b></div>'
-            f'<div class="wb-cap">{cap}</div>{rc}</div>'
-            f'<div class="wb-pt wb-b"><span class="wb-k">پایان {word}</span><span class="wb-d">{jfullyear(bd)}</span><span class="wb-t">ساعت <b>{bt}</b></span></div>'
-            f'</div></div>' + (WBAR_JS if state in ("live", "wait") else ""))
+        label = f'<!--keep-->{esc(usage["label"])}<!--/keep-->' if usage.get("keep") else esc(usage["label"])
+        over = f'<span class="wb-over">{fa(meter - 100, 1)}٪ بیش از ظرفیت</span>' if meter is not None and meter > 100 else ""
+        det = (f'<span class="wb-sub">{esc(usage["sub"])}</span>' if usage.get("sub") else "") \
+            + (f'<span class="wb-cost">{esc(usage["cost"])}</span>' if usage.get("cost") else "")
+        use = (f'<div class="wb-use"><div class="wb-uh"><span class="wb-k">{label}</span>'
+               f'<span class="wb-uv"><span class="wb-big">{esc(usage["value"])}</span>{over}</span></div><div class="wb-ud">{det}</div></div>')
+    return (f'{WBAR_CSS}<div class="wbar {" ".join(cls)}" data-s="{a:%Y-%m-%dT%H:%M:%S}" data-e="{be:%Y-%m-%dT%H:%M:%S}" '
+            f'data-until="{esc(until)}" role="group" aria-label="مصرف و زمان مانده">'
+            f'<div class="wb-head"><div class="wb-cd"><span class="wb-k">{key}</span><span class="wb-big">{val}</span></div>'
+            f'<div class="wb-el"><span class="wb-cap">{cap}</span><span class="wb-tz">{esc(tz)}</span>{rc}</div></div>'
+            f'<div class="wb-ends"><div class="wb-pt wb-a"><span class="wb-k">آغاز {word}</span><span class="wb-d">{jfullyear(a)}</span>'
+            f'<span class="wb-t">ساعت <b>{hm(a)}</b></span></div>'
+            f'<div class="wb-pt wb-b"><span class="wb-k">پایان {word}</span><span class="wb-d">{jfullyear(bd)}</span>'
+            f'<span class="wb-t">ساعت <b>{bt}</b></span></div></div>'
+            f'<div class="wb-lab wb-lt">زمان<b class="wb-tp">{tp}</b></div>'
+            f'<div class="wb-tr wb-tt"><i class="wb-fill" style="width:{pc}"></i>{rs}</div>{bars}'
+            f'<div class="wb-gl"><b class="wb-guide" style="inset-inline-start:{pc}"><i></i></b></div>{use}</div>'
+            + (WBAR_JS if state in ("live", "wait") else ""))
 
 
 def hlab(i):
