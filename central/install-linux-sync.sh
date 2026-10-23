@@ -10,7 +10,8 @@
 # `loginctl enable-linger` is set for them). Desktop alerts and the local viewer are Windows-only; this sends only.
 set -e
 DIR=$(cd "$(dirname "$0")/.." && pwd)
-NAME=claude-usage-radar-sync
+NAME=claudepulse-sync
+OLD=claude-usage-radar-sync  # the timer's name until 2026-10-23; removed when found
 if [ "$(id -u)" = 0 ]; then
     UNITS=/etc/systemd/system; SC="systemctl"; WANTED=timers.target
     RUN_AS="User=$(stat -c %U "$DIR")"
@@ -18,6 +19,13 @@ else
     UNITS="$HOME/.config/systemd/user"; SC="systemctl --user"; WANTED=timers.target
     RUN_AS=""
 fi
+
+for N in $OLD; do
+    [ -f "$UNITS/$N.timer" ] || continue
+    $SC disable --now "$N.timer" 2>/dev/null || true
+    rm -f "$UNITS/$N.service" "$UNITS/$N.timer"
+    echo "removed the old $N"
+done
 
 if [ "$1" = "--remove" ]; then
     $SC disable --now "$NAME.timer" 2>/dev/null || true
@@ -33,7 +41,7 @@ mkdir -p "$UNITS"
 
 cat > "$UNITS/$NAME.service" <<EOF
 [Unit]
-Description=Send Claude Code usage to the central report (Claude Usage Radar)
+Description=Send Claude Code usage to the central report (ClaudePulse)
 After=network-online.target
 
 [Service]

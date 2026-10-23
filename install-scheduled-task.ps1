@@ -18,11 +18,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$TaskName = "Claude Usage Radar"
-$ViewerTaskName = "Claude Usage Radar Viewer"
-$SyncTaskName = "Claude Usage Radar Sync"
-# The names before the project was renamed Claude Usage Radar (2026-10-06); removed when found.
-$OldTaskNames = @("Claude Code Weekly Usage Report", "Claude Code Usage Report Viewer")
+$TaskName = "ClaudePulse"
+$ViewerTaskName = "ClaudePulse Viewer"
+$SyncTaskName = "ClaudePulse Sync"
+# Earlier names of the tasks (Claude Code Weekly Usage Report until 2026-10-06, Claude Usage Radar until 2026-10-23); removed when found.
+$OldTaskNames = @("Claude Code Weekly Usage Report", "Claude Code Usage Report Viewer", "Claude Usage Radar", "Claude Usage Radar Viewer", "Claude Usage Radar Sync")
 
 if ($Remove) {
     foreach ($Name in @($TaskName, $ViewerTaskName, $SyncTaskName) + $OldTaskNames) {
@@ -44,7 +44,7 @@ foreach ($Name in $OldTaskNames) {
 }
 
 $ScriptDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ReportScript = Join-Path $ScriptDirectory "claude_weekly_report.py"
+$ReportScript = Join-Path $ScriptDirectory "claudepulse.py"
 $ViewerScript = Join-Path $ScriptDirectory "report_server.py"
 $SyncScript = Join-Path $ScriptDirectory "central_sync.py"
 $CentralConfig = Join-Path $ScriptDirectory "data\central.json"

@@ -17,10 +17,19 @@
 set -e
 KEEP=${KEEP:-3}
 LEDGER_DAYS=${LEDGER_DAYS:-30}
-NAME=claude-usage-radar-prune
+NAME=claudepulse-prune
+OLD=claude-usage-radar-prune  # the timer's name until 2026-10-23; removed by --install and --remove
 UNITS=/etc/systemd/system
 
+drop_old() {
+    [ -f "$UNITS/$OLD.timer" ] || return 0
+    systemctl disable --now "$OLD.timer" 2>/dev/null || true
+    rm -f "$UNITS/$OLD.service" "$UNITS/$OLD.timer"
+    echo "removed the old $OLD"
+}
+
 if [ "$1" = "--remove" ]; then
+    drop_old
     systemctl disable --now "$NAME.timer" 2>/dev/null || true
     rm -f "$UNITS/$NAME.service" "$UNITS/$NAME.timer"
     systemctl daemon-reload
@@ -39,10 +48,11 @@ DIR=$(cd "$1" && pwd)
 
 if [ -n "$INSTALL" ]; then
     [ "$(id -u)" = 0 ] || { echo "--install needs root"; exit 1; }
+    drop_old
     SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
     cat > "$UNITS/$NAME.service" <<EOF
 [Unit]
-Description=Remove old backups of the central report (Claude Usage Radar)
+Description=Remove old backups of the central report (ClaudePulse)
 
 [Service]
 Type=oneshot

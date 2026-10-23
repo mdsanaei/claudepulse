@@ -280,7 +280,7 @@ def span_title(D):
 
 # One name for the site (2026-10-13, row 30 of the site plan): the site line, the browser tab, a saved file and the sign-in
 # page all say it; before, the pages said «گزارش هفتگی مصرف Claude Code», the sign-in page «گزارش مرکزی مصرف Claude».
-SITE_NAME = "رادار مصرف Claude"
+SITE_NAME = "ClaudePulse"
 SITE_ICON = ('<svg class="ico" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" '
              'stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="5.2" opacity=".5"/>'
              '<path d="M12 12 18.6 5.4"/><circle cx="15.6" cy="8.9" r="1.7" fill="currentColor" stroke="none"/></svg>')
@@ -3812,8 +3812,8 @@ function lcz(z){[].forEach.call(document.querySelectorAll(".lcz button[data-z]")
 [].forEach.call(document.querySelectorAll(".zv[data-z]"),function(p){p.hidden=p.getAttribute("data-z")!==z});
 document.documentElement.setAttribute("data-lcz",z);try{window.dispatchEvent(new Event("resize"))}catch(err){}}
 document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest(".lcz button[data-z]");if(!b)return;var z=b.getAttribute("data-z");lcz(z);
-try{localStorage.setItem("radar-lcz",z)}catch(err){}});
-try{var z0=localStorage.getItem("radar-lcz");if(z0==="now"&&document.querySelector(".lcz"))lcz(z0)}catch(err){}
+try{localStorage.setItem("pulse-lcz",z)}catch(err){}});
+try{var z0=localStorage.getItem("pulse-lcz");if(z0==="now"&&document.querySelector(".lcz"))lcz(z0)}catch(err){}
 document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest("button.tmb");if(!b)return;
 var o=b.parentNode.classList.toggle("open");b.textContent=b.getAttribute(o?"data-few":"data-all");b.setAttribute("aria-expanded",o?"true":"false")});
 window.addEventListener("beforeprint",function(){[].forEach.call(document.querySelectorAll("details.fold"),function(d){d.open=true})});

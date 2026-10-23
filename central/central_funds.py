@@ -24,8 +24,8 @@ import os
 import threading
 from datetime import datetime, timedelta
 
-from radar import report_render as rr
-from radar import usage_engine as eng
+from pulse import report_render as rr
+from pulse import usage_engine as eng
 
 FILE = [None]
 SEP = "|"              # "<system>|<project hash>", the key of a project in funds.json
@@ -361,9 +361,9 @@ function draw(box){
  box.querySelector(".tlidle").textContent=idle.length?"بی‌کار در این بازه: "+idle.join("، ")+".":""}
 function all(){document.querySelectorAll(".tlc").forEach(draw)}
 function pick(k){SPAN=k;document.querySelectorAll(".tlbar button").forEach(function(b){b.setAttribute("aria-pressed",b.getAttribute("data-span")===k?"true":"false")});
- try{localStorage.setItem("radar-tl-span",k)}catch(e){}all()}
+ try{localStorage.setItem("pulse-tl-span",k)}catch(e){}all()}
 document.querySelectorAll(".tlbar button").forEach(function(b){b.addEventListener("click",function(){pick(b.getAttribute("data-span"))})});
-try{var k=localStorage.getItem("radar-tl-span");if(k&&document.querySelector('.tlbar button[data-span="'+k+'"]'))SPAN=k}catch(e){}
+try{var k=localStorage.getItem("pulse-tl-span");if(k&&document.querySelector('.tlbar button[data-span="'+k+'"]'))SPAN=k}catch(e){}
 pick(SPAN);
 var tm=null;
 Object.keys(NAME).forEach(function(k){NAME[k].addEventListener("input",function(){clearTimeout(tm);tm=setTimeout(all,250)})});

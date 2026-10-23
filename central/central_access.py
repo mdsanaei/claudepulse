@@ -25,7 +25,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from radar import report_render as rr
+from pulse import report_render as rr
 
 USERS = [None]   # DIR/users.json, set by central_server.setup()
 SESS = [None]    # DIR/sessions.json
@@ -36,7 +36,7 @@ LOCK = threading.Lock()
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
 SYS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 ALPHA = "abcdefghjkmnpqrstuvwxyz23456789"   # no 0/o, 1/l/i: a password is often read off a screen and typed
-REPO = "https://github.com/mdsanaei/claude-usage-radar.git"
+REPO = "https://github.com/mdsanaei/claudepulse.git"
 FAILS = {}       # ("ip", address) or ("u", name) -> times of wrong passwords
 FLASH = {}       # id -> (expires, kind, html): the one-time message after a POST to /access
 _SEEN = {}       # name -> when its «seen» was last written
@@ -232,9 +232,9 @@ def take_flash(fid):
 def commands(base, key, fresh):
     """(linux, windows): a whole install for a system that never sent anything, else only the new key, in the tool's folder."""
     if fresh:
-        lin = (f"cd ~ && {{ [ -d claude-usage-radar ] || git clone {REPO}; }} && cd claude-usage-radar && git pull -q && "
+        lin = (f"cd ~ && {{ [ -d claudepulse ] || git clone {REPO}; }} && cd claudepulse && git pull -q && "
                f"python3 central_sync.py --setup {base} {key} && sh central/install-linux-sync.sh")
-        win = (f"cd $HOME; if (-not (Test-Path claude-usage-radar)) {{ git clone {REPO} }}; cd claude-usage-radar; git pull -q; "
+        win = (f"cd $HOME; if (-not (Test-Path claudepulse)) {{ git clone {REPO} }}; cd claudepulse; git pull -q; "
                f"python central_sync.py --setup {base} {key}; powershell -NoProfile -ExecutionPolicy Bypass -File .\\install-scheduled-task.ps1")
     else:
         lin = f"python3 central_sync.py --setup {base} {key}"

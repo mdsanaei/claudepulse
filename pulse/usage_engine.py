@@ -19,7 +19,7 @@ import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the repository folder (this file is in radar/)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the repository folder (this file is in pulse/)
 HOME = os.path.expanduser("~")
 LOGS = os.path.join(HOME, ".claude", "projects")
 CONFIG = os.path.join(HOME, ".claude.json")
@@ -284,7 +284,7 @@ class Rec:
     """One response as a build holds it (2026-10-22): fixed fields in place of a dict of twenty-odd keys, read and written
     like one (`r["cost"]`, `r.get("w")`, `"rf" in r`, `r.pop("_ctx", None)`). A build holds every response of several
     windows at once; as dicts they took about 2 KB each (to_real's four keys made every dict double its table) and a single
-    build reached 300 MB, which filled the central server's memory (private/radar-memory-incident-2026-10-21.md)."""
+    build reached 300 MB, which filled the central server's memory (private/memory-incident-2026-10-21.md)."""
     __slots__ = ("ts", "proj", "sess", "sub", "speed", "v", "ok", "web", "src", "eff", "th", "skill", "acct", "model", "m0", "mn",
                  "cost", "cost0", "cs", "tc", "rf", "cost_api", "cost0_api", "cs_api", "w", "_ctx")
     __getitem__ = object.__getattribute__
@@ -3000,7 +3000,7 @@ def write_report_files(data, folder, stem, render=True):
     try:
         from . import report_render as renderer
     except ImportError:
-        out("WARNING: radar/report_render.py not found: no summary written")
+        out("WARNING: pulse/report_render.py not found: no summary written")
     pages = renderer is not None and render
     if pages:
         data["files"] += [f"{stem}.html"]
@@ -3078,7 +3078,7 @@ def process_alerts(conn, data, settings, enabled):
     now_pct = data["_raw"]["now_pct_exact"]
     wend = data["window"]["end"]
     sent = {k for (k,) in conn.execute("SELECT kind FROM alerts_sent WHERE window_end=?", (wend,))}
-    title = "Claude Usage Radar — مصرف هفتگی"
+    title = "مصرف هفتگی — ClaudePulse"
     todo = []
     if settings.get("old_model_alerts", True):
         thr = float(settings.get("old_model_min_pct_points", 1.0))

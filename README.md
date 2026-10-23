@@ -1,6 +1,6 @@
 > **راهنمای پروژه: آنچه این ابزار می‌سنجد، روش اجرا و معنای عددهای گزارش.**
 
-# رادار مصرف Claude (Claude Usage Radar)
+# ClaudePulse
 
 گزارش مصرف Claude Code: سهم هر پروژه از سقف هفتگی، هزینهٔ واقعی هر پروژه از اشتراک، پیش‌بینی پر شدن سقف و جاهای صرفه‌جویی.
 
@@ -21,7 +21,7 @@
 
 ## اجرای دستی
 
-فایل [run-claude-weekly-report.bat](run-claude-weekly-report.bat) را با دوبار کلیک اجرا کنید. پنجره‌ای باز می‌شود که خلاصهٔ وضعیت را نشان می‌دهد: درصد مصرف، پیش‌بینی، سهم هر پروژه و محل گزارش. اجرا معمولاً حدود یک ثانیه طول می‌کشد و پس از آن پنجره با زدن یک کلید بسته می‌شود.
+فایل [claudepulse.bat](claudepulse.bat) را با دوبار کلیک اجرا کنید. پنجره‌ای باز می‌شود که خلاصهٔ وضعیت را نشان می‌دهد: درصد مصرف، پیش‌بینی، سهم هر پروژه و محل گزارش. اجرا معمولاً حدود یک ثانیه طول می‌کشد و پس از آن پنجره با زدن یک کلید بسته می‌شود.
 
 گزارش هر هفته در پوشه‌ای جدا زیر `reports/weekly` ساخته می‌شود و گزارش ماهانهٔ هر دورهٔ اشتراک زیر `reports/monthly`. نام هر پوشه بازهٔ همان هفته است، مثلاً `2026-09-29_1729_to_2026-10-06_1729`. هر بار اجرا، گزارش هفتهٔ جاری را با عددهای همان لحظه بازنویسی می‌کند.
 
@@ -29,19 +29,19 @@
 
 | دستور | کار |
 | --- | --- |
-| `run-claude-weekly-report.bat` | به‌روز کردن بایگانی و گزارش هفتهٔ جاری، همراه با هشدارها |
-| `run-claude-weekly-report.bat --weeks-ago 1` | ساختن دوبارهٔ گزارش هفتهٔ قبل (عدد ۲ برای دو هفته پیش و به همین ترتیب) |
-| `run-claude-weekly-report.bat --months-ago 1` | ساختن گزارش ماهانهٔ دورهٔ اشتراک قبلی (عدد ۰ برای دورهٔ جاری) |
-| `run-claude-weekly-report.bat --from 1405-07-01 --to 1405-07-14` | ساختن فایل گزارش برای روزهای کامل یک بازهٔ شمسی، در پوشهٔ `reports/custom` |
-| `run-claude-weekly-report.bat --renews 2026-11-03` | ثبت تاریخ تمدید بعدی اشتراک، از صفحهٔ صورت‌حساب Claude، تا ماه اشتراک درست بریده شود |
-| `run-claude-weekly-report.bat --no-alerts` | اجرا بدون فرستادن هشدار |
-| `run-claude-weekly-report.bat --test-toast` | فرستادن یک اعلان آزمایشی برای اطمینان از کار کردن هشدارها |
+| `claudepulse.bat` | به‌روز کردن بایگانی و گزارش هفتهٔ جاری، همراه با هشدارها |
+| `claudepulse.bat --weeks-ago 1` | ساختن دوبارهٔ گزارش هفتهٔ قبل (عدد ۲ برای دو هفته پیش و به همین ترتیب) |
+| `claudepulse.bat --months-ago 1` | ساختن گزارش ماهانهٔ دورهٔ اشتراک قبلی (عدد ۰ برای دورهٔ جاری) |
+| `claudepulse.bat --from 1405-07-01 --to 1405-07-14` | ساختن فایل گزارش برای روزهای کامل یک بازهٔ شمسی، در پوشهٔ `reports/custom` |
+| `claudepulse.bat --renews 2026-11-03` | ثبت تاریخ تمدید بعدی اشتراک، از صفحهٔ صورت‌حساب Claude، تا ماه اشتراک درست بریده شود |
+| `claudepulse.bat --no-alerts` | اجرا بدون فرستادن هشدار |
+| `claudepulse.bat --test-toast` | فرستادن یک اعلان آزمایشی برای اطمینان از کار کردن هشدارها |
 
 ## اجرای خودکار
 
-اجرای دستی معمولاً لازم نیست. وظیفه‌ای در Task Scheduler ویندوز با نام «Claude Usage Radar» این ابزار را هر ساعت و یک بار هم سه‌شنبه‌ها ساعت ۱۷:۱۵، بی‌آنکه پنجره‌ای باز شود، اجرا می‌کند. این وظیفه فقط وقتی اجرا می‌شود که کاربر وارد ویندوز شده باشد. اگر کامپیوتر خاموش یا در حالت خواب بوده باشد، اجرای جامانده پس از روشن شدن انجام می‌شود. وظیفهٔ دوم، «Claude Usage Radar Viewer»، هنگام ورود به ویندوز برنامهٔ نمایش گزارش در مرورگر را روشن می‌کند.
+اجرای دستی معمولاً لازم نیست. وظیفه‌ای در Task Scheduler ویندوز با نام «ClaudePulse» این ابزار را هر ساعت و یک بار هم سه‌شنبه‌ها ساعت ۱۷:۱۵، بی‌آنکه پنجره‌ای باز شود، اجرا می‌کند. این وظیفه فقط وقتی اجرا می‌شود که کاربر وارد ویندوز شده باشد. اگر کامپیوتر خاموش یا در حالت خواب بوده باشد، اجرای جامانده پس از روشن شدن انجام می‌شود. وظیفهٔ دوم، «ClaudePulse Viewer»، هنگام ورود به ویندوز برنامهٔ نمایش گزارش در مرورگر را روشن می‌کند.
 
-اگر این سیستم به گزارش مرکزی وصل شده باشد (بخش بعد)، وظیفهٔ سوم، «Claude Usage Radar Sync»، هر پنج دقیقه مصرف تازه را به سرور مرکزی می‌فرستد.
+اگر این سیستم به گزارش مرکزی وصل شده باشد (بخش بعد)، وظیفهٔ سوم، «ClaudePulse Sync»، هر پنج دقیقه مصرف تازه را به سرور مرکزی می‌فرستد.
 
 برای ثبت دوبارهٔ این وظیفه‌ها یا حذف آن‌ها، در PowerShell:
 
@@ -49,6 +49,8 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install-scheduled-task.ps1           # ثبت
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install-scheduled-task.ps1 -Remove   # حذف
 ```
+
+نام این ابزار تا ۱ آبان ۱۴۰۵ «رادار مصرف Claude» (Claude Usage Radar) بود و برنامهٔ اصلی‌اش `claude_weekly_report.py`. اگر وظیفه‌ها روی این سیستم پیش از آن ثبت شده‌اند، پس از `git pull` یک بار دستور ثبت بالا را اجرا کنید: وظیفه‌های نام قدیم را برمی‌دارد و وظیفه‌های تازه را ثبت می‌کند. تا آن موقع گزارش ساعتی این سیستم ساخته نمی‌شود، ولی ارسال به گزارش مرکزی کار می‌کند.
 
 نتیجهٔ هر اجرای خودکار، و خطا اگر رخ داده باشد، در یک سطر به `data/run-log.txt` افزوده می‌شود.
 
@@ -61,7 +63,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-scheduled-task.ps1
 **سرور.** پوشهٔ [central](central) کد سرور ([central_server.py](central/central_server.py)) و پیکربندی آن را دارد: فایل [compose.yml](central/compose.yml) سرور را در یک کانتینر پایتون، فقط‌خواندنی و با حافظهٔ محدود، اجرا می‌کند، و [Caddyfile.snippet](central/Caddyfile.snippet) نمونهٔ تنظیم Caddy برای دامنه است. کانتینر کل مخزن را از پوشهٔ `app` کنار خودش می‌خواند. ورود به صفحه‌ها با نام کاربری و گذرواژه است، و صاحب حساب یک بار روی خود سرور ساخته می‌شود:
 
 ```sh
-docker exec radar python /app/central/central_server.py --data /data --user NAME --owner   # گذرواژه‌ای می‌سازد و نشان می‌دهد
+docker exec claudepulse python /app/central/central_server.py --data /data --user NAME --owner   # گذرواژه‌ای می‌سازد و نشان می‌دهد
 ```
 
 بقیهٔ کارها در صفحهٔ «دسترسی‌ها» (`https://report.example.ir/access`) است: ساختن بیننده‌ها (برای همهٔ سیستم‌ها یا فقط یک سیستم)، افزودن هر رایانه با یک دستور آماده که کلیدش را دارد، کلید تازه یا باطل کردن آن، و عوض کردن گذرواژه. هر صفحه‌ای بی‌ورود به صفحهٔ ورود می‌رود. گذرواژه‌ها درهم‌شده ذخیره می‌شوند و پس از چند گذرواژهٔ نادرست، ورود ده دقیقه بسته می‌شود.
@@ -96,10 +98,10 @@ python central_sync.py --include NAME              # بازگرداندن آن
 **حساب‌ها.** اگر سیستمی مدتی با حساب Claude دیگری کار کرده باشد، عددهای هر حساب جدا حساب می‌شوند و در نوار بالای صفحه گزینهٔ «حساب» پیدا می‌شود. برای حسابی که طرحش قیمت ندارد، یا ماه اشتراکش با صفحهٔ صورت‌حساب Claude نمی‌خواند، روی سرور:
 
 ```sh
-docker exec radar python /app/central/central_server.py --data /data --accounts                    # فهرست حساب‌ها و شناسهٔ هر کدام
-docker exec radar python /app/central/central_server.py --data /data --name-account ID "نام"
-docker exec radar python /app/central/central_server.py --data /data --price-account ID 100        # قیمت ماهانه به دلار
-docker exec radar python /app/central/central_server.py --data /data --renews-account ID 2026-11-03
+docker exec claudepulse python /app/central/central_server.py --data /data --accounts                    # فهرست حساب‌ها و شناسهٔ هر کدام
+docker exec claudepulse python /app/central/central_server.py --data /data --name-account ID "نام"
+docker exec claudepulse python /app/central/central_server.py --data /data --price-account ID 100        # قیمت ماهانه به دلار
+docker exec claudepulse python /app/central/central_server.py --data /data --renews-account ID 2026-11-03
 ```
 
 ## خواندن گزارش
@@ -174,12 +176,12 @@ docker exec radar python /app/central/central_server.py --data /data --renews-ac
 
 | فایل | نقش |
 | --- | --- |
-| [run-claude-weekly-report.bat](run-claude-weekly-report.bat) | اجرای دستی |
-| [claude_weekly_report.py](claude_weekly_report.py) | نقطهٔ شروع برنامه و گزینه‌های خط فرمان |
+| [claudepulse.bat](claudepulse.bat) | اجرای دستی |
+| [claudepulse.py](claudepulse.py) | نقطهٔ شروع برنامه و گزینه‌های خط فرمان |
 | [report_server.py](report_server.py) | نمایش گزارش در مرورگر با انتخاب بازه |
 | [central_sync.py](central_sync.py) | فرستادن مصرف این رایانه به سرور مرکزی، بی نام پروژه‌ها |
 | [install-scheduled-task.ps1](install-scheduled-task.ps1) | ثبت یا حذف اجرای خودکار، برنامهٔ نمایش و ارسال به سرور مرکزی |
-| [radar](radar) | هستهٔ ابزار: خواندن لاگ‌ها و بایگانی، قیمت‌گذاری، ضریب تبدیل، پیش‌بینی، هزینهٔ واقعی و فایل‌های CSV ([usage_engine.py](radar/usage_engine.py))، ساختن صفحهٔ HTML ([report_render.py](radar/report_render.py))، تحلیل کارایی ([efficiency.py](radar/efficiency.py))، تاریخ شمسی ([jalali.py](radar/jalali.py)) و قلم Vazirmatn صفحه‌ها با مجوز SIL OFL ([fonts](radar/fonts)) |
+| [pulse](pulse) | هستهٔ ابزار: خواندن لاگ‌ها و بایگانی، قیمت‌گذاری، ضریب تبدیل، پیش‌بینی، هزینهٔ واقعی و فایل‌های CSV ([usage_engine.py](pulse/usage_engine.py))، ساختن صفحهٔ HTML ([report_render.py](pulse/report_render.py))، تحلیل کارایی ([efficiency.py](pulse/efficiency.py))، تاریخ شمسی ([jalali.py](pulse/jalali.py)) و قلم Vazirmatn صفحه‌ها با مجوز SIL OFL ([fonts](pulse/fonts)) |
 | [central](central) | سرور گزارش مرکزی ([central_server.py](central/central_server.py))، ورود و صفحهٔ «دسترسی‌ها» ([central_access.py](central/central_access.py))، صفحهٔ «نام‌گذاری پروژه‌ها» ([central_funds.py](central/central_funds.py))، پیکربندی Docker Compose و Caddy، و زمان‌سنج ارسال در لینوکس |
 | [prices.json](prices.json) و [report-settings.json](report-settings.json) | تنظیمات (بخش بالا) |
 | [CLAUDE.md](CLAUDE.md) و [docs](docs) | راهنمای فنی برای Claude Code و برای هر کسی که روی کد کار می‌کند |

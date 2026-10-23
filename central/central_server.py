@@ -79,12 +79,12 @@ from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # central_access, central_funds
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # radar/, report_server
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # pulse/, report_server
 import central_access as ca  # noqa: E402
 import central_funds as cf  # noqa: E402
-from radar import report_render as rr  # noqa: E402
+from pulse import report_render as rr  # noqa: E402
 import report_server as rs  # noqa: E402
-from radar import usage_engine as eng  # noqa: E402
+from pulse import usage_engine as eng  # noqa: E402
 
 MAX_BODY = 8 * 1024 * 1024        # compressed
 MAX_JSON = 64 * 1024 * 1024       # after decompression
@@ -1226,7 +1226,7 @@ def systems_link(here=False):
 
 # ---------------------------------------------------------------- HTTP
 class Handler(rs.Handler):
-    server_version = "radar"
+    server_version = "ClaudePulse"
     sys_version = ""
 
     def _send(self, code, body, ctype="text/html; charset=utf-8", headers=None):  # headers: a dict, or pairs when a name repeats

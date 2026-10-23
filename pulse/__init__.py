@@ -1,0 +1,1 @@
+"""The shared library of ClaudePulse: the engine (ledger, periods, pricing, calibration, report data), the page renderer, the efficiency analysis and Jalali dates. The commands at the repository root and the central server in central/ import it."""

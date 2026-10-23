@@ -1,6 +1,6 @@
 """Weekly Claude Code usage report: update the ledger, build the report for a window, send alerts.
 
-  python claude_weekly_report.py [--weeks-ago N | --months-ago N | --from 1405-07-01 --to 1405-07-14] [--no-alerts] [--quiet] [--test-toast]
+  python claudepulse.py [--weeks-ago N | --months-ago N | --from 1405-07-01 --to 1405-07-14] [--no-alerts] [--quiet] [--test-toast]
 
 A normal run also rewrites the monthly report of the current billing month (reports/monthly/).
 """
@@ -12,7 +12,7 @@ import traceback
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from radar import usage_engine as eng  # noqa: E402
+from pulse import usage_engine as eng  # noqa: E402
 
 
 def main(argv=None):
@@ -36,7 +36,7 @@ def main(argv=None):
             pass
     eng._quiet[0] = a.quiet
     if a.test_toast:
-        ok = eng.toast("Claude Usage Radar", "اعلان آزمایشی: هشدارها کار می‌کنند.")
+        ok = eng.toast("ClaudePulse", "اعلان آزمایشی: هشدارها کار می‌کنند.")
         eng.out("test toast: " + ("sent" if ok else "FAILED"), force=True)
         return 0 if ok else 1
     if a.renews is not None:

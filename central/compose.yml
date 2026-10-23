@@ -1,12 +1,12 @@
 # The central report as one container behind an existing reverse proxy (Caddy here). It publishes no port: the proxy
-# reaches it as radar:8000 over the external network radar_net, which is created once by hand
-# (docker network create radar_net; docker network connect radar_net caddy) so that `docker compose down` never removes
+# reaches it as claudepulse:8000 over the external network claudepulse_net, which is created once by hand
+# (docker network create claudepulse_net; docker network connect claudepulse_net caddy) so that `docker compose down` never removes
 # a network the proxy depends on. Code is mounted read-only from ./app, data (ledger, keys, settings) lives in ./data.
-name: radar
+name: claudepulse
 services:
-  radar:
+  claudepulse:
     image: python:3.12-slim
-    container_name: radar
+    container_name: claudepulse
     command: ["python", "/app/central/central_server.py", "--data", "/data", "--host", "0.0.0.0", "--port", "8000"]
     user: "65534:65534"
     environment:
@@ -27,7 +27,7 @@ services:
     memswap_limit: 1g
     pids_limit: 64
     restart: unless-stopped
-    networks: [radar_net]
+    networks: [claudepulse_net]
 networks:
-  radar_net:
+  claudepulse_net:
     external: true

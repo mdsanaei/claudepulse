@@ -45,7 +45,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from radar import usage_engine as eng  # noqa: E402
+from pulse import usage_engine as eng  # noqa: E402
 
 CONFIG_FILE = os.path.join(eng.ROOT, "data", "central.json")
 BATCH = 3000
@@ -205,7 +205,7 @@ def post(cfg, payload):
     SENT_BYTES[0] += len(body)
     req = urllib.request.Request(cfg["url"].rstrip("/") + "/api/push", data=body, method="POST", headers={
         "Content-Type": "application/json", "Content-Encoding": "gzip", "Authorization": "Bearer " + cfg["key"],
-        "User-Agent": "claude-usage-radar-sync/1"})
+        "User-Agent": "claudepulse-sync/1"})
     with urllib.request.urlopen(req, timeout=60) as resp:
         return json.loads(resp.read().decode("utf-8"))
 

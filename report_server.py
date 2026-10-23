@@ -35,8 +35,8 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from radar import jalali, report_render  # noqa: E402
-from radar import usage_engine as eng  # noqa: E402
+from pulse import jalali, report_render  # noqa: E402
+from pulse import usage_engine as eng  # noqa: E402
 
 LOCK = threading.RLock()  # the cache and the ledger refresh; builds run outside it (2026-10-07), so a page never waits for another one's build
 LEDGER = [eng.LEDGER]
@@ -212,7 +212,7 @@ body.loading nav.pick{opacity:.7;pointer-events:none}
 AUTO_MIN = 3
 AUTO_JS = """<script>
 (function(){
- var EVERY=@@MS@@,QUIET=60000,K="radar-scroll",at=Date.now(),last=0;
+ var EVERY=@@MS@@,QUIET=60000,K="pulse-scroll",at=Date.now(),last=0;
  ["scroll","click","keydown","touchstart"].forEach(function(t){window.addEventListener(t,function(){last=Date.now()},{passive:true})});
  setInterval(function(){
   if(document.hidden||Date.now()-at<EVERY||Date.now()-last<QUIET)return;
@@ -228,7 +228,7 @@ AUTO_JS = """<script>
 # The scroll position a reload saved (AUTO_JS, FRESH_JS) is put back on every page, since the page a reload brings may be one
 # without either script.
 SCROLL_JS = """<script>
-(function(){try{var K="radar-scroll",v=JSON.parse(sessionStorage.getItem(K)||"null");sessionStorage.removeItem(K);
+(function(){try{var K="pulse-scroll",v=JSON.parse(sessionStorage.getItem(K)||"null");sessionStorage.removeItem(K);
  if(v&&v.u===location.href)window.addEventListener("load",function(){window.scrollTo(0,v.y)});}catch(e){}})();
 </script>"""
 
@@ -255,7 +255,7 @@ FRESH_JS = """<script>
  var n=document.getElementById("fresh");if(!n)return;
  var F="۰۱۲۳۴۵۶۷۸۹",b=n.querySelector("button"),s=n.querySelector(".fs"),built=+n.getAttribute("data-built"),ready=false;
  function fa(x){return String(x).replace(/[0-9]/g,function(d){return F[d]})}
- function go(){try{sessionStorage.setItem("radar-scroll",JSON.stringify({u:location.href,y:window.scrollY}))}catch(e){}location.reload()}
+ function go(){try{sessionStorage.setItem("pulse-scroll",JSON.stringify({u:location.href,y:window.scrollY}))}catch(e){}location.reload()}
  b.addEventListener("click",function(){
   if(ready)return go();
   b.disabled=true;var t0=Date.now();s.textContent="نسخهٔ تازه در حال ساخته شدن است…";
@@ -552,7 +552,7 @@ def downloads_dir():
 def file_name(data, key, view):
     w = data.get("window") or data.get("period") or {}
     stamp = lambda s: (s or "")[:16].replace(" ", "_").replace(":", "")
-    name = f"claude-usage-radar-{key[0]}-{stamp(w.get('start'))}_to_{stamp(w.get('end'))}"
+    name = f"claudepulse-{key[0]}-{stamp(w.get('start'))}_to_{stamp(w.get('end'))}"
     scen = (data.get("scenario") or {}).get("mode") == "new"  # a saved «what if» page must not pass for the real one
     pp = var_params(key[4]).get("p")
     return (name + ("-system" if view == "system" else "") + ("-scenario" if scen else "")
@@ -739,7 +739,7 @@ def build(key, now):
 
 def mem_status():
     """The container's memory from its cgroup (2026-10-22: the central server filled its limit and swapped for three days
-    without a sign, private/radar-memory-incident-2026-10-21.md): bytes used, the limit, swap used and the times the kernel
+    without a sign, private/memory-incident-2026-10-21.md): bytes used, the limit, swap used and the times the kernel
     had to reclaim at the limit or kill a process. None outside a container with a limit (the local viewer on Windows)."""
     def read(name):
         try:

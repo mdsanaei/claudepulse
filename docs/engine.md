@@ -8,7 +8,7 @@ Reference for working on the code: what each part does, the identifiers it uses 
 
 ## Efficiency analysis
 
-[efficiency.py](../radar/efficiency.py) (added 2026-10-06) is the efficiency analysis: `analyze(conn, cur, names, titles, pricer, settings, a, b, wfun, old_models, span_label)` returns `(efficiency dict, agent runs)` for any span, with agents (by type and model, top 10 by cost and by span), context size buckets and high-context sessions, compactions, the costliest responses, cache rebuilds after a pause of more than 5 minutes, effort and thinking, skills, tools and API errors, active time and lines changed, and `problems` (old_model, inherited_agents, long_context, cache_rebuilds, tool_errors, each with an English prompt to paste into Claude Code); thresholds come from `report-settings.json` → `efficiency` over `DEFAULTS`. `build_data` and `build_period` both call it (`data["efficiency"]`).
+[efficiency.py](../pulse/efficiency.py) (added 2026-10-06) is the efficiency analysis: `analyze(conn, cur, names, titles, pricer, settings, a, b, wfun, old_models, span_label)` returns `(efficiency dict, agent runs)` for any span, with agents (by type and model, top 10 by cost and by span), context size buckets and high-context sessions, compactions, the costliest responses, cache rebuilds after a pause of more than 5 minutes, effort and thinking, skills, tools and API errors, active time and lines changed, and `problems` (old_model, inherited_agents, long_context, cache_rebuilds, tool_errors, each with an English prompt to paste into Claude Code); thresholds come from `report-settings.json` → `efficiency` over `DEFAULTS`. `build_data` and `build_period` both call it (`data["efficiency"]`).
 
 ## Ledger
 
@@ -24,7 +24,7 @@ Reference for working on the code: what each part does, the identifiers it uses 
 
 ## Billing day
 
-*(2026-10-11.)* Claude's billing page gave the owner's renewal day as a week after `subscriptionCreatedAt`, so the billing month had been drawn a week early. The owner can give an account its next renewal date: `claude_weekly_report.py --renews YYYY-MM-DD` for the default account locally, `central_server.py --renews-account ID YYYY-MM-DD` on the server (an empty date removes it; `"YYYY-MM-DD HH:MM"` gives the time too), kept as `renews` in the account settings file, read by `account_renewal(settings, af)`; `billing_period(hist, now, months_ago, renews)` then anchors on it (`period.anchor = "renewal"`), taking the subscription's time of day when none is given. Without it the subscription date is used and a billing page's notes say the renewal date can be given.
+*(2026-10-11.)* Claude's billing page gave the owner's renewal day as a week after `subscriptionCreatedAt`, so the billing month had been drawn a week early. The owner can give an account its next renewal date: `claudepulse.py --renews YYYY-MM-DD` for the default account locally, `central_server.py --renews-account ID YYYY-MM-DD` on the server (an empty date removes it; `"YYYY-MM-DD HH:MM"` gives the time too), kept as `renews` in the account settings file, read by `account_renewal(settings, af)`; `billing_period(hist, now, months_ago, renews)` then anchors on it (`period.anchor = "renewal"`), taking the subscription's time of day when none is given. Without it the subscription date is used and a billing page's notes say the renewal date can be given.
 
 ## Real cost
 
