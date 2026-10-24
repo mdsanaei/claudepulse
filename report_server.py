@@ -45,7 +45,8 @@ TYPES = [("claude_week", "پنجرهٔ هفتگی اشتراک"), ("billing", "�
 
 CACHE = {}           # key -> {"data", "end", "current", "anchor", "built", "used", "dirty"}
 CACHE_MAX = 40       # entries; a month's data dict is a few MB
-STATE = {"refreshed": 0.0, "stamp": None, "live_ms": None, "used": 0.0, "marks": 0}  # marks: bumped whenever entries are marked dirty
+STATE = {"refreshed": 0.0, "stamp": None, "live_ms": None, "used": 0.0, "marks": 0,  # marks: bumped whenever entries are marked dirty
+         "req": 0.0, "last_key": None}  # req: when a page request last began or ended; last_key: the period it showed
 NO_BG = [True]        # no background thread (--no-prewarm): nothing would rebuild a stale page, so it is rebuilt before it is served
 ACTIVE_FOR = 30 * 60  # the viewer counts as in use for this long after a request
 WARM_FOR = 24 * 3600  # a period viewed in the last day is kept built like the prewarmed ones (a system's own page, an older month)
@@ -54,6 +55,8 @@ MAX_AGE_SYNC = 10 * 60  # ... and older than this before it is served
 STALE_MAX = 30 * 60   # a dirty or aged entry built less than this long ago is served at once and rebuilt behind the page
 ACTIVE_GAP = 0        # a stale entry viewed in the last ACTIVE_FOR is rebuilt in the background at most this often ...
 IDLE_GAP = 0          # ... and one not viewed since at most this often (both 0 here; the central server's in its setup, 2026-10-22)
+WARM_GAP = 10 * 60    # a period kept built only because it was viewed in the last WARM_FOR, not the one viewed last, at most this often
+QUIET = 3.0           # the background thread starts no build within this many seconds of a request (2026-10-24, see background)
 ONE = threading.RLock()  # one build at a time (2026-10-22): each holds weeks of records, and two at once stacked their memory
 WAITING = [0]         # requests waiting for ONE: the background thread lets them go first
 WAKE = threading.Event()  # tells the background thread to rebuild now (a stale page was just served)
@@ -688,7 +691,7 @@ def compute(key, now):
     settings = settings_for(var)
     pricer = eng.Pricer(eng.load_prices())
     live = eng.read_live_snapshot()
-    conn = eng.open_ledger(LEDGER[0])
+    conn = eng.mirror_conn(eng.open_ledger(LEDGER[0]), LEDGER[0])
     try:
         data = eng.view_data(conn, t, now, live, settings, pricer, offset=off, from_j=fj, to_j=tj)
     finally:
@@ -821,14 +824,18 @@ def page_data(params, now):
     key = resolved(params, now)
     error = None
     with LOCK:
-        STATE["used"] = time.time()
+        STATE["used"] = STATE["req"] = time.time()
         refresh()
     try:
-        e = get(key, now)
-    except ValueError:
-        error = "تاریخ‌ها درست نیستند، پس گزارش پنجرهٔ جاری آمده است. تاریخ را به شکل 1405-07-14 بنویسید؛ بازه حداکثر ۴۰۰ روز است."
-        key = ("claude_week", 0, None, None, key[4])
-        e = get(key, now)
+        try:
+            e = get(key, now)
+        except ValueError:
+            error = "تاریخ‌ها درست نیستند، پس گزارش پنجرهٔ جاری آمده است. تاریخ را به شکل 1405-07-14 بنویسید؛ بازه حداکثر ۴۰۰ روز است."
+            key = ("claude_week", 0, None, None, key[4])
+            e = get(key, now)
+    finally:
+        STATE["req"] = time.time()
+    STATE["last_key"] = key
     data = dict(e["data"])  # the renderer reads it; the few keys set below must not reach the cache
     if data.get("kind") == "period":
         data["current_window"] = current_window_line(now, no_projects(key[4]))
@@ -883,20 +890,26 @@ def background():
         active = started - STATE["used"] < ACTIVE_FOR
         try:
             now = datetime.now()
+            prewarm = set(prewarm_keys(now))
             with LOCK:
                 refresh(force=True)
-                keys = prewarm_keys(now) + [k for k, e in CACHE.items() if started - e["used"] < WARM_FOR]
+                keys = list(prewarm) + [k for k, e in CACHE.items() if started - e["used"] < WARM_FOR]
             built = False
             with LOCK:  # the period viewed last first
                 order = sorted(set(keys), key=lambda k: CACHE[k]["used"] if k in CACHE else 0, reverse=True)
             for k in order:
-                while WAITING[0]:  # a visitor is waiting for a build: theirs first
+                # a visitor waiting for a build goes first, and so does one browsing (2026-10-24: a click that came while
+                # this thread was rebuilding the periods viewed earlier waited for that build first, up to 30 s in all)
+                while WAITING[0] or time.time() - STATE["req"] < QUIET:
                     time.sleep(0.05)
                 with LOCK:
                     e = CACHE.get(k)
                     stale = not usable(e, now, MAX_AGE if active else MAX_AGE_SYNC)
                     if stale and servable(e, now):  # it is still shown at once: rebuild it only when it is old enough
-                        stale = time.time() - e["built"] >= (ACTIVE_GAP if started - e["used"] < ACTIVE_FOR else IDLE_GAP)
+                        gap = ACTIVE_GAP if started - e["used"] < ACTIVE_FOR else IDLE_GAP
+                        if k not in prewarm and k != STATE["last_key"]:
+                            gap = max(gap, WARM_GAP)  # every period viewed today, rebuilt every minute, kept this thread busy
+                        stale = time.time() - e["built"] >= gap
                 if stale:
                     build(k, now)
                     built = True
@@ -1059,6 +1072,7 @@ def main(argv=None):
             webbrowser.open(url)
         return 0
     eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} viewer listening on {url}")
+    eng.use_mirror()  # the ledger kept in memory between builds (2026-10-24); not on the central server, whose memory is small
     if not a.no_prewarm:
         load_cache()
         NO_BG[0] = False

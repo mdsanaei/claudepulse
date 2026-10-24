@@ -15,6 +15,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -280,6 +281,9 @@ class Pricer:
         return None
 
 
+_new_rec = object.__new__
+
+
 class Rec:
     """One response as a build holds it (2026-10-22): fixed fields in place of a dict of twenty-odd keys, read and written
     like one (`r["cost"]`, `r.get("w")`, `"rf" in r`, `r.pop("_ctx", None)`). A build holds every response of several
@@ -294,6 +298,21 @@ class Rec:
         for k, v in kw.items():
             object.__setattr__(self, k, v)
 
+    @staticmethod
+    def of(t, proj, sess, acct, v, ok, wi, sub=None, speed=None, src=None, eff=None, th=None, skill=None, web=None, full=True):
+        """A record from a loaded row without the keyword constructor, which took most of a warm build's loading (2026-10-24):
+        the fields set are the same as `Rec(ts=t, …, **wi)` with or without the session-level ones (`full`), and `web` only
+        when given."""
+        r = _new_rec(Rec)
+        r.ts = t; r.proj = proj; r.sess = sess; r.acct = acct; r.v = v; r.ok = ok
+        r.model = wi["model"]; r.m0 = wi["m0"]; r.mn = wi["mn"]; r.cost = wi["cost"]; r.cost0 = wi["cost0"]; r.cs = wi["cs"]
+        r.tc = wi["tc"]
+        if full:
+            r.sub = sub; r.speed = speed; r.src = src; r.eff = eff; r.th = th; r.skill = skill
+        if web is not None:
+            r.web = web
+        return r
+
     def __contains__(self, k):
         return hasattr(self, k)
 
@@ -305,6 +324,199 @@ class Rec:
         if hasattr(self, k):
             delattr(self, k)
         return v
+
+
+ROW_COLS = ("ts,project,session,is_subagent,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,web_search,web_fetch,"
+            "source,effort,thinking,skill,account")
+
+
+def base_row(row, S):
+    """A `responses` row (ROW_COLS) as the builders read it: (ts, local time, project, session, subagent, model, speed, tokens,
+    web, source, effort, thinking, skill, account), with one copy of each repeated string (S)."""
+    ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, wsr, wfr, src, eff, th, skill, acct = row
+    return (ts, local_s(ts), S(proj, proj), S(sess, sess), bool(sub), S(model, model), S(speed, speed), [i, o, w5, w1, rd], (wsr, wfr),
+            S(src, src), S(eff, eff), th, S(skill, skill), S(acct, acct))
+
+
+def priced(pricer, b, scen):
+    """A base row's price: (known model, what_if's fields)."""
+    c, ok = pricer.cost(b[5], *b[7], b[6])
+    return ok, what_if(pricer, b[5], b[1], tuple(b[7]), b[6], c, scen)
+
+
+def load_rows(conn, pricer, scen, lo, hi=None):
+    """Every response with lo <= ts (< hi), UTC strings, in the ledger's order (ts, then rowid), each a base row (base_row)
+    plus its price (priced). From a Mirror when the build has one (2026-10-24), else from SQL."""
+    if isinstance(conn, MirrorConn):
+        yield from conn.mirror.rows(pricer, scen, lo, hi)
+        return
+    S = {}.setdefault  # one copy of each repeated string (2026-10-22, see Rec)
+    sql = f"SELECT {ROW_COLS} FROM responses WHERE ts>=?" + (" AND ts<?" if hi else "") + " ORDER BY ts"
+    for row in conn.execute(sql, (lo, hi) if hi else (lo,)):
+        b = base_row(row, S)
+        yield b + priced(pricer, b, scen)
+
+
+class QueryRows:
+    """A memoised query's rows, read like the cursor it stands for (iteration, fetchone, fetchall)."""
+    __slots__ = ("rows",)
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __iter__(self):
+        return iter(self.rows)
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class MirrorConn:
+    """A build's connection in a process that keeps a Mirror: its SELECTs are answered from the mirror's memo, and load_rows
+    takes the records from the mirror; anything else goes to the connection itself."""
+
+    def __init__(self, conn, mirror):
+        self._c, self.mirror = conn, mirror
+
+    def execute(self, sql, params=()):
+        head = sql.lstrip()[:6].upper()
+        if head == "SELECT" or (head == "PRAGMA" and "=" not in sql):
+            return self.mirror.query(self._c, sql, params)
+        return self._c.execute(sql, params)
+
+    def __getattr__(self, k):
+        return getattr(self._c, k)
+
+
+class Mirror:
+    """The ledger as a long-running process keeps it between builds (2026-10-24, after the owner waited up to 30 s for a page
+    once he changed its period or projects): every response read and converted once, priced once per set of prices and view,
+    and every SELECT a build makes answered once until the ledger changes. Until then every build read and priced from SQL
+    the records of every window it touched, 30,000 to 145,000 of them for any page, which was most of its time.
+
+    Changes are seen through `PRAGMA data_version` on the mirror's own connection (it changes whenever another connection
+    commits); then the memo is dropped, and the responses are compared per UTC day and account (count, rowids, token sums,
+    the fields an upsert may fill or raise, the seconds of their timestamps) and only the days that differ are read again.
+    Only the local viewer keeps one (`use_mirror`); the central server's memory is too small for it."""
+
+    MEMO_ROWS = 400_000  # rows the query memo holds at most
+    PRICED_MAX = 4       # sets of prices and views priced at once
+
+    FP_SQL = ("SELECT substr(ts,1,10) d,account,count(*),min(rowid),max(rowid),total(rowid),total(input),total(output),"
+              "total(cache_write_5m),total(cache_write_1h),total(cache_read),total(web_search),total(web_fetch),total(thinking),"
+              "count(model),count(speed),count(effort),count(skill),"
+              "total(CAST(substr(ts,12,2) AS INTEGER)*3600+CAST(substr(ts,15,2) AS INTEGER)*60+CAST(substr(ts,18) AS REAL)) "
+              "FROM responses GROUP BY d,account ORDER BY d,account")
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.RLock()
+        self.conn = sqlite3.connect(path, timeout=120, isolation_level=None, check_same_thread=False)
+        self.conn.execute("PRAGMA busy_timeout=120000")
+        self.ver = None
+        self.memo = collections.OrderedDict()
+        self.memo_rows = 0
+        self.days = {}   # UTC day -> (fingerprint, base rows in ledger order, their ts)
+        self.order = []  # the days, sorted
+        self.prices = collections.OrderedDict()  # (pricer_print, scen) -> {day: priced rows}
+        self.S = {}.setdefault
+
+    def sync(self):
+        """Catch up with the ledger: nothing to do while no connection has committed since the last look."""
+        with self.lock:
+            ver = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if ver == self.ver:
+                return
+            self.memo.clear()
+            self.memo_rows = 0
+            self.conn.execute("BEGIN")  # one snapshot: the sums and the rows read under them agree
+            try:
+                fps = collections.defaultdict(list)
+                for row in self.conn.execute(self.FP_SQL):
+                    fps[row[0]].append(row[1:])
+                for d in [d for d in self.days if d not in fps]:
+                    del self.days[d]
+                    for p in self.prices.values():
+                        p.pop(d, None)
+                for d, fp in fps.items():
+                    fp = tuple(fp)
+                    if d in self.days and self.days[d][0] == fp:
+                        continue
+                    nd = (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+                    rows = [base_row(r, self.S) for r in self.conn.execute(
+                        f"SELECT {ROW_COLS} FROM responses WHERE ts>=? AND ts<? ORDER BY ts, rowid", (d, nd))]
+                    self.days[d] = (fp, rows, [b[0] for b in rows])
+                    for p in self.prices.values():
+                        p.pop(d, None)
+            finally:
+                self.conn.execute("COMMIT")
+            self.order = sorted(self.days)
+            self.ver = ver
+
+    def query(self, conn, sql, params):
+        key = (sql, tuple(params))
+        with self.lock:
+            hit = self.memo.get(key)
+            if hit is not None:
+                self.memo.move_to_end(key)
+                return QueryRows(hit)
+        rows = tuple(conn.execute(sql, params))
+        if len(rows) <= self.MEMO_ROWS // 4:
+            with self.lock:
+                if key not in self.memo:
+                    self.memo[key] = rows
+                    self.memo_rows += len(rows) + 1
+                    while self.memo_rows > self.MEMO_ROWS and self.memo:
+                        self.memo_rows -= len(self.memo.popitem(last=False)[1]) + 1
+        return QueryRows(rows)
+
+    def rows(self, pricer, scen, lo, hi=None):
+        """load_rows from memory: the days that hold [lo, hi), each priced the first time this set of prices and view asks."""
+        pk = (pricer_print(pricer), bool(scen))
+        with self.lock:
+            pd = self.prices.get(pk)
+            if pd is None:
+                pd = self.prices[pk] = {}
+                while len(self.prices) > self.PRICED_MAX:
+                    self.prices.popitem(last=False)
+            self.prices.move_to_end(pk)
+            out = []
+            i = bisect.bisect_left(self.order, lo[:10])
+            while i < len(self.order) and (hi is None or self.order[i] <= hi[:10]):
+                d = self.order[i]
+                _, rows, tss = self.days[d]
+                pr = pd.get(d)
+                if pr is None:
+                    pr = pd[d] = [priced(pricer, b, scen) for b in rows]
+                a = bisect.bisect_left(tss, lo)
+                z = bisect.bisect_left(tss, hi) if hi is not None else len(tss)
+                out.extend(b + p for b, p in zip(rows[a:z], pr[a:z]))
+                i += 1
+        return out
+
+
+MIRRORS = {}           # ledger path -> Mirror, in a process that keeps them
+MIRROR_ON = [False]    # use_mirror() turns it on (the local viewer)
+
+
+def use_mirror(on=True):
+    MIRROR_ON[0] = on
+
+
+def mirror_conn(conn, path):
+    """The connection a build uses: wrapped in the ledger's Mirror (made on first use, caught up now) when this process keeps
+    one, else as it is."""
+    if not MIRROR_ON[0]:
+        return conn
+    path = os.path.abspath(path)
+    m = MIRRORS.get(path)
+    if m is None:
+        m = MIRRORS[path] = Mirror(path)
+    m.sync()
+    return MirrorConn(conn, m)
 
 
 def borrowed_from(snaps):
@@ -1639,16 +1851,11 @@ def trend_weeks(conn, now, live, settings, pricer, recs, snaps, end_at, show, na
     load_from = min(need, bf) if (need is not None and bf is not None and bf >= wins[0][0]) else need
     older = []
     if load_from is not None and load_from < have_from:
-        S = {}.setdefault  # one copy of each repeated string (2026-10-22, see Rec)
-        for (ts, proj, sess, model, speed, i, o, w5, w1, rd, acct) in conn.execute(
-                "SELECT ts,project,session,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,account FROM responses WHERE ts>=? AND ts<?",
-                (to_utc_str(load_from - timedelta(hours=1)), to_utc_str(have_from))):
-            t = local_s(ts)
+        for _, t, proj, sess, _, _, _, v, _, _, _, _, _, acct, ok, wi in load_rows(
+                conn, pricer, scen, to_utc_str(load_from - timedelta(hours=1)), to_utc_str(have_from)):
             if t < load_from or t >= have_from or (af is not None and not af.ok(acct)):
                 continue
-            c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
-            older.append(Rec(ts=t, proj=S(proj, proj), sess=S(sess, sess), acct=S(acct, acct), v=[i, o, w5, w1, rd], ok=ok,
-                             **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)))
+            older.append(Rec.of(t, proj, sess, acct, v, ok, wi, full=False))
         older.sort(key=lambda r: r["ts"])
     allr = older + [r for r in recs if r["ts"] <= now]
     tss = [r["ts"] for r in allr]
@@ -1842,17 +2049,10 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     recs = []
     lo = to_utc_str(load_from - timedelta(hours=1))
     unknown = collections.Counter()
-    S = {}.setdefault  # one copy of each repeated string (2026-10-22, see Rec)
-    for (ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, wsr, wfr, src, eff, th, skill, acct) in conn.execute(
-            "SELECT ts,project,session,is_subagent,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,"
-            "web_search,web_fetch,source,effort,thinking,skill,account FROM responses WHERE ts>=? ORDER BY ts", (lo,)):
-        t = local_s(ts)
+    for _, t, proj, sess, sub, _, speed, v, web, src, eff, th, skill, acct, ok, wi in load_rows(conn, pricer, scen, lo):
         if t < load_from or t > real_now or not af.ok(acct):
             continue
-        c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
-        recs.append(Rec(ts=t, proj=S(proj, proj), sess=S(sess, sess), sub=bool(sub), speed=S(speed, speed), v=[i, o, w5, w1, rd],
-                        ok=ok, web=(wsr, wfr), src=S(src, src), eff=S(eff, eff), th=th, skill=S(skill, skill), acct=S(acct, acct),
-                        **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)))
+        recs.append(Rec.of(t, proj, sess, acct, v, ok, wi, sub, speed, src, eff, th, skill, web))
     recs.sort(key=lambda r: r["ts"])
     settings, showr = shown_rows(settings, recs, af)
     cur_all = [r for r in recs if start <= r["ts"] < end and r["ts"] <= now]
@@ -2332,22 +2532,28 @@ def weight(r, upp):
 def token_breakdown(cur, names, upp):
     """Raw tokens next to their weight (API-equivalent cost and % of the limit), overall, per project and per model."""
     n = len(cur)
-    toks = [sum(r["v"][i] for r in cur) for i in range(5)]
-    costs = [sum(r["tc"][i] for r in cur) for i in range(5)]
+    vs, tcs = [r["v"] for r in cur], [r["tc"] for r in cur]
+    toks = [sum(c) for c in zip(*vs)] or [0] * 5
+    costs = [sum(c) for c in zip(*tcs)] or [0] * 5
     tt, ct = sum(toks), sum(costs)
-    pts = [sum(r["tc"][i] * weight(r, upp) for r in cur) if all(weight(r, upp) is not None for r in cur) else None for i in range(5)]
+    ws = [weight(r, upp) for r in cur]
+    pts = [sum(tc[i] * w for tc, w in zip(tcs, ws)) for i in range(5)] if all(w is not None for w in ws) else [None] * 5
     by_type = [{"type": TOKEN_TYPES[i], "tokens": toks[i], "token_share": round(toks[i] / tt, 4) if tt else 0,
                 "cost_usd": round(costs[i], 2), "cost_share": round(costs[i] / ct, 4) if ct else 0,
                 "pct_points": round(pts[i], 2) if pts[i] is not None and cur else None} for i in range(5)]
 
     def split(key):
-        out = collections.defaultdict(lambda: [0.0] * 5)
-        tk = collections.defaultdict(lambda: [0] * 5)
-        for r in cur:
+        out, tk = {}, {}
+        for r, tc, v in zip(cur, tcs, vs):
             k = key(r)
+            o = out.get(k)
+            if o is None:
+                o, t = out[k], tk[k] = [0.0] * 5, [0] * 5
+            else:
+                t = tk[k]
             for i in range(5):
-                out[k][i] += r["tc"][i]
-                tk[k][i] += r["v"][i]
+                o[i] += tc[i]
+                t[i] += v[i]
         return {k: {"cost_usd": {TOKEN_TYPES[i]: round(v[i], 2) for i in range(5)},
                     "tokens": {TOKEN_TYPES[i]: tk[k][i] for i in range(5)}}
                 for k, v in sorted(out.items(), key=lambda kv: -sum(kv[1]))}
@@ -2540,17 +2746,11 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     # from (until 2026-10-22: every window since the first official number, see build_data)
     lo = min(x for x in (lo_need, windows[0][0], borrowed_from(snaps)) if x is not None)
     recs = []
-    S = {}.setdefault  # one copy of each repeated string (2026-10-22, see Rec)
-    for (ts, proj, sess, sub, model, speed, i, o, w5, w1, rd, src, eff, th, skill, acct) in conn.execute(
-            "SELECT ts,project,session,is_subagent,model,speed,input,output,cache_write_5m,cache_write_1h,cache_read,"
-            "source,effort,thinking,skill,account FROM responses WHERE ts>=? ORDER BY ts", (to_utc_str(lo - timedelta(hours=1)),)):
-        t = local_s(ts)
+    for _, t, proj, sess, sub, _, speed, v, _, src, eff, th, skill, acct, ok, wi in load_rows(
+            conn, pricer, scen, to_utc_str(lo - timedelta(hours=1))):
         if t < lo or t > now or not af.ok(acct):
             continue
-        c, ok = pricer.cost(model, i, o, w5, w1, rd, speed)
-        recs.append(Rec(ts=t, proj=S(proj, proj), sess=S(sess, sess), sub=bool(sub), speed=S(speed, speed), v=[i, o, w5, w1, rd],
-                        ok=ok, src=S(src, src), eff=S(eff, eff), th=th, skill=S(skill, skill), acct=S(acct, acct),
-                        **what_if(pricer, model, t, (i, o, w5, w1, rd), speed, c, scen)))
+        recs.append(Rec.of(t, proj, sess, acct, v, ok, wi, sub, speed, src, eff, th, skill))
     recs.sort(key=lambda r: r["ts"])
     settings, showr = shown_rows(settings, recs, af)
     tss = [r["ts"] for r in recs]
@@ -2564,6 +2764,11 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     events = load_limit_events(conn, lo, max(pe, now) + timedelta(days=1), af)
     cur_all = [r for r in recs if ps <= r["ts"] < upto]
     cur = [r for r in cur_all if showr(r)]
+    cts = [r["ts"] for r in cur]  # sorted: a window's or a day's records by bisection, not a pass over the period each (2026-10-22)
+
+    def in_cur(a, b):
+        return cur[bisect.bisect_left(cts, a):bisect.bisect_left(cts, b)]
+
     before = [r for r in recs if pps <= r["ts"] < min(ppe, now) and showr(r)]
     weeks = []
     capw = {}  # window -> its capacity in weekly limits: 1, plus 1 for each free reset used in it by now (2026-10-09)
@@ -2580,7 +2785,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
                 r["w"] = 1 / u if u else None  # weekly limits for now; turned into % of the period's capacity below
         if b <= ps:
             continue  # a window of the previous period only: its rate was needed, its row is not shown
-        c = sum(r["cost"] for r in cur if a <= r["ts"] < b)
+        c = sum(r["cost"] for r in in_cur(a, b))
         weeks.append({"start": a.strftime(FMT), "end": b.strftime(FMT), "overlap_from": max(a, ps).strftime(FMT),
                       "overlap_to": min(b, pe).strftime(FMT), "cost_usd": round(c, 2),
                       "pct_points": round(c / u / (1 + nres), 2) if u else None, "limit_pct_points": round(c / u, 2) if u else None,
@@ -2633,16 +2838,17 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
                                     (ppe - pps).total_seconds() / 86400 if ptype == "billing" else None)
             pp0 = pts_b(before)
             pper = pc_ / max(100.0, pp0) if (pc_ is not None and pp0 is not None) else per
-        for r in recs:
-            if r.get("w") is None or "rf" in r:
+        # this period's records at its price, the previous one's at its own (one to_real per period, not one per record)
+        for k_, inside in ((per, lambda t: ps <= t < pe), (pper, lambda t: not ps <= t < pe and pps <= t < ppe)):
+            if not k_:
                 continue
-            k_ = per if ps <= r["ts"] < pe else (pper if pps <= r["ts"] < ppe else None)
-            if k_:
-                to_real([r], lambda r_: r_["w"] * k_)
+            rs_ = [r for r in recs if r.get("w") is not None and "rf" not in r and inside(r["ts"])]
+            to_real(rs_, lambda r_: r_["w"] * k_)
+            for r in rs_:
                 r["w"] = 1 / k_
         for wk in weeks:  # «هفته‌های این بازه»: each window's part of the period, now in real dollars
             a_, b_ = datetime.strptime(wk["start"], FMT), datetime.strptime(wk["end"], FMT)
-            wk["cost_usd"] = round(sum(r["cost"] for r in cur if a_ <= r["ts"] < b_), 2)
+            wk["cost_usd"] = round(sum(r["cost"] for r in in_cur(a_, b_)), 2)
 
     total_cost = sum(r["cost"] for r in cur)
     total_pts = pts(cur)
@@ -2694,7 +2900,6 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     days = []
     day_hours = []
     d = ps.replace(hour=0, minute=0, second=0, microsecond=0)
-    cts = [r["ts"] for r in cur]  # sorted: each day's records by bisection, not a pass over the period per day (2026-10-22)
     while d < pe:
         nd = d + timedelta(days=1)
         rs = cur[bisect.bisect_left(cts, d):bisect.bisect_left(cts, nd)]
