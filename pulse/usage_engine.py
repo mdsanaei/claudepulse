@@ -24,10 +24,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the reposi
 HOME = os.path.expanduser("~")
 LOGS = os.path.join(HOME, ".claude", "projects")
 CONFIG = os.path.join(HOME, ".claude.json")
+# Claude Code's sign-in on this system; its accessToken is used, read-only and never refreshed, to fetch the official number
+# (fetch_usage, 2026-10-24). It never leaves the system and is never written anywhere.
+CREDENTIALS = os.path.join(HOME, ".claude", ".credentials.json")
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+FETCHED_FILE = os.path.join(ROOT, "data", "fetched-usage.json")  # the last number fetched, shaped like Claude Code's own cache
+FETCH_EVERY_MIN = 15
+FETCH_STATUS = [None]  # what the last read_live_snapshot(fetch=True) did, for the run log
 LEDGER = os.path.join(ROOT, "data", "usage-ledger.sqlite")
 # The version of the central sync (central_sync.py), sent with every push so the central server can show which systems run an
 # older copy; raise it whenever the sync changes in a way a system should pick up.
-SYNC_VERSION = "2026-10-13"  # central_sync.py --name (2026-10-13)
+SYNC_VERSION = "2026-10-24"  # the sync fetches the official number itself (2026-10-24)
 PRICES_FILE = os.path.join(ROOT, "prices.json")
 SETTINGS_FILE = os.path.join(ROOT, "report-settings.json")
 RUNLOG = os.path.join(ROOT, "data", "run-log.txt")
@@ -44,6 +51,7 @@ DEFAULT_SETTINGS = {
     "forecast_alert": True,
     "fallback_reset": {"weekday": "Tuesday", "hour": 17, "minute": 30},
     "system_name": "",
+    "fetch_usage": True,
     "plans": [
         {"match": "max_20x", "name": "Max 20x", "monthly_usd": 200},
         {"match": "max_5x", "name": "Max 5x", "monthly_usd": 100},
@@ -1218,10 +1226,55 @@ def clean_segs(segs):
 
 
 # ---------------------------------------------------------------- snapshots
-def read_live_snapshot():
-    cfg = load_json(CONFIG, None)
+def fetch_usage(cfg):
+    """Ask Claude for the official weekly number with this system's own Claude Code sign-in, at most every FETCH_EVERY_MIN
+    minutes, and keep it in FETCHED_FILE (2026-10-24: the owner chose this over waiting for /usage). The token is only read:
+    an expired one is skipped, never refreshed, so Claude Code's sign-in is never touched. Returns "ok", "skip" or an error."""
+    state = load_json(FETCHED_FILE, {}) or {}
+    now_ms = int(time.time() * 1000)
+    if now_ms - (state.get("tried_ms") or 0) < FETCH_EVERY_MIN * 60000:
+        return "skip"
+    o = (load_json(CREDENTIALS, {}) or {}).get("claudeAiOauth") or {}
+    account = ((cfg or {}).get("oauthAccount") or {}).get("accountUuid")
+    token = o.get("accessToken")
+    if not token or not account:
+        return "skip"  # no subscription sign-in here (an API key, or a system that keeps it in a keychain)
+    if (o.get("expiresAt") or 0) < now_ms + 60000:
+        return "skip"  # Claude Code renews it the next time it runs
+    state["tried_ms"] = now_ms
     try:
-        u = cfg["cachedUsageUtilization"]
+        import urllib.request
+        req = urllib.request.Request(USAGE_URL, headers={
+            "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20", "Content-Type": "application/json",
+            "User-Agent": "claudepulse/1"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            u = json.loads(r.read().decode("utf-8"))
+        u["seven_day"]["utilization"], u["seven_day_breakdown"]["window_started_at"]  # the shape the cache has, or fail
+        state.update(ok_ms=now_ms, error=None, snap={"fetchedAtMs": now_ms, "accountUuid": account, "utilization": u})
+        res = "ok"
+    except Exception as e:
+        state["error"] = res = f"{type(e).__name__}: {e}"[:200]
+    try:
+        os.makedirs(os.path.dirname(FETCHED_FILE), exist_ok=True)
+        with open(FETCHED_FILE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.replace(FETCHED_FILE + ".tmp", FETCHED_FILE)
+    except OSError:
+        pass
+    return res
+
+
+def read_live_snapshot(fetch=False):
+    """The newest official number on this system: Claude Code's own cache in ~/.claude.json, or the one the tool fetched itself
+    (fetch_usage), whichever was fetched later. With fetch=True a new one is asked for first when it is due."""
+    cfg = load_json(CONFIG, None)
+    FETCH_STATUS[0] = fetch_usage(cfg) if fetch else None
+    cands = [(cfg or {}).get("cachedUsageUtilization"), (load_json(FETCHED_FILE, {}) or {}).get("snap")]
+    cands = [c for c in cands if isinstance(c, dict) and c.get("fetchedAtMs")]
+    if not cands:
+        return None
+    try:
+        u = max(cands, key=lambda c: int(c["fetchedAtMs"]))
         sd = u["utilization"]["seven_day"]
         br = u["utilization"]["seven_day_breakdown"]
         rows = br.get("rows") or []
@@ -3431,7 +3484,7 @@ def run(weeks_ago=0, now_override=None, alerts=True, reports_dir=None, ledger=LE
     t0 = time.time()
     settings = load_settings()
     pricer = Pricer(load_prices())
-    live = read_live_snapshot()
+    live = read_live_snapshot(fetch=now_override is None and settings.get("fetch_usage", True))
     conn = open_ledger(ledger)
     stats = {}
     mdata = None

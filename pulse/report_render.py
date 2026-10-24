@@ -330,16 +330,19 @@ API_NOTE = ("Claude Code در این مصرف با کلید API کار کرده 
 
 
 def usage_hint_html(D):
-    """The reminder to run /usage when the current Claude window has no official number yet (2026-10-14, the owner's choice
-    over fetching it by the tool itself): Claude Code fetches that number only now and then, and /usage fetches it at once."""
+    """The note shown while the current Claude window has no official number yet. Since 2026-10-24 the tool fetches the number
+    itself every quarter of an hour (fetch_usage), so this is rare: no system signed in to the subscription has run the hourly
+    run or the sync with a live sign-in since the reset. /usage in Claude Code still fetches it at once."""
     X = D.get("window_extra") or {}
     if X.get("is_past_window") or (D.get("window") or {}).get("weeks_ago") or (D.get("official") or {}).get("percent") is not None or is_api(D):
         return ""
     where = "روی یکی از سیستم‌های متصل به مرکز" if D.get("central") else "روی همین رایانه"
     state = ("برآوردهای این صفحه تقریبی‌اند، چون ضریب تبدیل از عدد رسمی پنجرهٔ دیگری ساخته شده است."
              if (D.get("calibration") or {}).get("usd_per_pct") else "درصد مصرف و پیش‌بینی ساخته نشده‌اند، چون ضریبی برای تبدیل دلار به درصد نیست.")
-    body = (f"{state} Claude Code این عدد را فقط گاه‌به‌گاه از Anthropic می‌گیرد. برای عدد دقیق، در Claude Code {where} دستور "
-            '<bdi class="lat" dir="ltr">/usage</bdi> را بزنید؛ چند دقیقه بعد عدد رسمی به این گزارش می‌رسد و درصدها دقیق می‌شوند.')
+    body = (f"{state} این ابزار هر ربع ساعت عدد رسمی را با ورود Claude Code به حساب از Anthropic می‌گیرد، ولی از آغاز این پنجره "
+            "هنوز نتوانسته است؛ معمولاً چون Claude Code مدتی اجرا نشده و ورودش تازه نشده است. با باز کردن Claude Code "
+            f"{where} عدد در دور بعد می‌رسد؛ دستور "
+            '<bdi class="lat" dir="ltr">/usage</bdi> در آن هم عدد را بی‌درنگ می‌گیرد.')
     return (f'<div class="callout hidden-note" role="note"><p class="vl">عدد رسمی این هفته هنوز نیامده است</p>'
             f'<p><!--keep-->{body}<!--/keep--></p></div>')
 
@@ -1980,8 +1983,9 @@ def _cur_window_html(D):
         h = T(cw["hits_100_at"])
         t += f"؛ با آهنگ فعلی حدود {jfull(h)}، {hm(h)} به سقف می‌رسد"
     if cw.get("approx"):
-        t += ("؛ عدد رسمی این پنجره هنوز نیامده و برآوردها تقریبی‌اند: برای عدد دقیق، در Claude Code "
-              + ("روی یکی از سیستم‌های متصل به مرکز" if D.get("central") else "روی همین رایانه") + " دستور \u2066/usage\u2069 را بزنید")
+        t += ("؛ عدد رسمی این پنجره هنوز نیامده و برآوردها تقریبی‌اند: برای عدد دقیق، Claude Code را "
+              + ("روی یکی از سیستم‌های متصل به مرکز" if D.get("central") else "روی همین رایانه")
+              + " باز کنید یا در آن دستور \u2066/usage\u2069 را بزنید")
     lk =f' <a href="{esc(cw["href"])}">گزارش کامل پنجرهٔ جاری</a>' if cw.get("href") else ""
     return f'<p class="note cw">{esc(t)}.{lk}</p>'
 
