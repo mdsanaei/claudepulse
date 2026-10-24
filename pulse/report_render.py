@@ -1123,6 +1123,7 @@ def _render_html(D, font_url):
     if mcum:  # tabify moves it to the top of the models tab
         page = page.replace("</header>", "</header>" + mcum, 1)
     out = tabify(page, D).replace("</head>", (SCN_CSS if scn else "") + font_css(font_url) + "</head>", 1)
+    out = out.replace(CMP_BAR_SLOT, cmp_bar(D))
     if (D.get("scenario") or {}).get("mode") == "new":
         out = out.replace("<title>", "<title>فرضی · ", 1)
     acc = D.get("account") or {}
@@ -1387,6 +1388,15 @@ def _report_page(D):
     keep = {"days": g["has_proj"], "hours": g["has_proj"] and sum(hours_usd) > 0, "sessions": bool(top), "files": not D.get("served")}
     for sid, k in keep.items():
         page = re.sub(rf"@@IF_{sid}@@(.*?)@@/IF@@", (lambda m: m.group(1)) if k else (lambda m: ""), page, flags=re.S)
+    # the two windows before this one, laid on its start, for the comparison lines (2026-10-24): the meter in % of the weekly
+    # limit, and each day in the days chart's unit
+    chart["cmp"] = []
+    for E in D.get("earlier") or []:
+        if not E or (E["unit"] == "pct") != bool(rate):
+            continue
+        st_, lim = dt.timedelta(hours=E["step_hours"]), E.get("limit")
+        chart["cmp"].append({"k": E["k"], "label": f"{fa(E['k'], 0)} هفته قبل", "days": E["days"],
+                             "limit": [[ms(ws), 0]] + [[ms(ws + st_ * (i + 1)), x] for i, x in enumerate(lim)] if lim and rate else None})
     cj = json.dumps(chart, ensure_ascii=False).replace("</", "<\\/")
     rep = {"@@DATA@@": cj, "@@HEADSUB@@": head_sub, "@@VLINE@@": verdict_line(g["vclass"], vline_text(g)), "@@TILES@@": tiles, "@@CALIB@@": esc(g["calib"]), "@@PACENOTE@@": pace_note,
            "@@PSHARE@@": psec, "@@MODELSEC@@": msec, "@@WEEKSEC@@": wsec, "@@DAYROWS@@": drows, "@@HOURROWS@@": hrows, "@@SESS@@": srows, "@@SESSNOTE@@": esc(g["sess_label"]),
@@ -1398,8 +1408,10 @@ def _report_page(D):
            "@@HEATLEDE@@": esc(heat_lede(g)), "@@HEATROWS@@": heat_table_html(g),
            "@@PROJMODELSEC@@": pmsec, "@@TOKENSEC@@": tokens_html(g["TB"], crate, pc, projects, models, g["SYSV"])}
     # the weekly page's days and heatmap are drawn by the script, which reads «تا اکنون» from <html data-lcz> (lcz_pair)
-    rep["@@LCZD@@"] = LCZ_BAR if any(d["future"] for d in day_json) else ""
-    rep["@@LCZH@@"] = LCZ_BAR if any(all(v is None for v in r["v"]) for r in g["heat"]) else ""
+    cb = CMP_BAR_SLOT if any(D.get("earlier") or []) else ""
+    rep["@@FCHEAD@@"] = sec_head("وضعیت و پیش‌بینی", cb if any(c["limit"] for c in chart["cmp"]) else "")
+    rep["@@DAYHEAD@@"] = sec_head("مصرف روزانه", (LCZ_BAR if any(d["future"] for d in day_json) else "") + cb)
+    rep["@@HOURHEAD@@"] = sec_head("مصرف در ساعت‌های شبانه‌روز", LCZ_BAR if any(all(v is None for v in r["v"]) for r in g["heat"]) else "")
     if RL:
         rep["@@DAYLEDE@@"] += " " + esc(RL["days"])
         rep["@@HOURLEDE@@"] += " " + esc(RL["hours"])
@@ -1809,31 +1821,47 @@ def _days_html(D, g, unit_pct):
     else:
         step, kind = None, "هر ستون یک روز تقویمی است"
 
+    # the two days, weeks or months before, day by day from their start, as a dashed (1) or dotted (2) mark on each column
+    # (2026-10-24); not on 7-day blocks
+    early = {str(E["k"]): E["days"] for E in D.get("earlier") or [] if E and step is None and (E["unit"] == "pct") == bool(unit_pct)}
+    have = set(early)
+
     def chart(days):
         st = step or (1 if len(days) <= 10 else 5)
         vals = [(d["pct_points"] if unit_pct and d.get("pct_points") is not None else d["cost_usd"]) for d in days]
-        mx = max(vals + [0.0001])
+        pv = {k: [x[i] if i < len(x) else None for i in range(len(days))] for k, x in early.items()}
+        big, sty = cmp_scale(have, lambda es: max([v for v, d in zip(vals, days) if not d["future"]]
+                                                  + [x or 0 for k in es if k in pv for x in pv[k]] + [0.0001]))
         # the day still running is drawn lighter, so it is not read against whole days (2026-10-13, row 21 of the site plan)
         part = max([i for i, d in enumerate(days) if not d["future"]], default=-1) if g["partial"] and st != 2 else -1
+        fv = (lambda x: P(x, 1)) if unit_pct else usdv
         cols = ""
         for i, d in enumerate(days):
             t0 = T(d["date"] + " 00:00")
             lab = jdm(t0) if "to" not in d else f"{jdm(t0)} تا {jdm(T(d['to'] + ' 00:00'))}"
             show = jdm(t0) if i % st == 0 else ""
+            marks = "".join(f'<b class="dm e{k}" style="bottom:{pv[k][i] / big * 100:.2f}%"></b>' for k in sorted(pv) if pv[k][i] is not None)
+
+            def more(es, i=i):
+                return "".join(f"\n{fa(int(k), 0)} {CW()} قبل: {fv(pv[k][i])}" for k in es.replace("0", "") if k in pv and pv[k][i] is not None)
             if d["future"]:
-                cols += f'<div class="dcol fut" data-tip="{esc(lab)}&#10;هنوز نرسیده"><span class="dl">{show}</span></div>'
+                tips = cmp_tips(have, lambda es: f"{lab}\nهنوز نرسیده" + more(es))
+                cols += f'<div class="dcol fut" {tips}><div class="dst">{marks}</div><span class="dl">{show}</span></div>'
                 continue
             v = vals[i]
             ratio = (v / d["cost_usd"]) if d["cost_usd"] else 0
             segs = ([(pc.get(n, "so"), c) for n, c in sorted(d["by_project_cost_usd"].items(), key=lambda kv: -kv[1])] if not g["SYSV"] else [("bar", d["cost_usd"])])
-            inner = "".join(f'<i class="{c}" style="height:{c_ * ratio / mx * 100:.2f}%"></i>' for c, c_ in segs if c_ > 0)
+            inner = "".join(f'<i class="{c}" style="height:{c_ * ratio / big * 100:.2f}%"></i>' for c, c_ in segs if c_ > 0)
             tip = f"{lab}" + (" (تا اکنون)" if i == part else "") + "\n" + (f"{P(v, 1)} از ظرفیت {CW()}\n{usdv(d['cost_usd'])}" if unit_pct else f"{usdv(v)}")
-            cols += f'<div class="dcol{" part" if i == part else ""}" data-tip="{esc(tip)}"><div class="dst">{inner}</div><span class="dl">{show}</span></div>'
-        return f'<div class="dchart">{cols}</div>'
+            cols += (f'<div class="dcol{" part" if i == part else ""}" {cmp_tips(have, lambda es: tip + more(es))}><div class="dst">{inner}{marks}</div>'
+                     f'<span class="dl">{show}</span></div>')
+        return f'<div class="dchart" style="{sty}">{cols}</div>'
     # «تا اکنون»: the days that have come, but at least a quarter of the span, so one or two columns do not fill the width
     k = sum(1 for d in days if not d["future"])
-    body = lcz_pair(chart(days), chart(days[:max(k, math.ceil(len(days) / 4))])) if 0 < k < len(days) else chart(days)
-    return (f'<section id="days"><h2>مصرف روزانه</h2><p class="lede">{f"درصد از ظرفیت {CW()}" if unit_pct else VAL()}؛ {kind} '
+    lz = 0 < k < len(days)
+    body = lcz_pair(chart(days), chart(days[:max(k, math.ceil(len(days) / 4))])) if lz else chart(days)
+    tools = (LCZ_BAR if lz else "") + (CMP_BAR_SLOT if have else "")
+    return (f'<section id="days">{sec_head("مصرف روزانه", tools)}<p class="lede">{f"درصد از ظرفیت {CW()}" if unit_pct else VAL()}؛ {kind} '
             f'(از نیمه‌شب تا نیمه‌شب، {g["TZ"]})' + ("، به تفکیک پروژه." if not g["SYSV"] else ".") + f'</p>{body}</section>')
 
 
@@ -2496,14 +2524,18 @@ def _funds_html(D, ctx):
             v = fv(key)
             other = v if other is None else [x + y for x, y in zip(other, v)]
             on.append(key)
+        oname = None
         if other is not None and other[-1] > 0:
-            flines.append(("سایر پروژه‌ها" if len(on) > 1 else names_of.get(on[0], on[0]), "so", other))
+            oname = "سایر پروژه‌ها" if len(on) > 1 else names_of.get(on[0], on[0])
+            flines.append((oname, "so", other))
+        mset = set(mine)
+        fearly = cmp_lines(D, "groups", fpct, lambda key: names_of.get(key, key) if key in mset else oname)
         nmine = {4: "چهار", 5: "پنج", 6: "شش", 7: "هفت", 8: "هشت", 9: "نه", 10: "ده"}.get(len(mine), fa(len(mine)))
         flede = ((f"درصد از ظرفیت {CW()}" if fpct else f"{VAL()} (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
                  "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود."
                  + (f" {nmine} پروژهٔ پرمصرف‌تر رنگ خود را دارند و {fa(len(on))} پروژهٔ دیگر یک خط خاکستری «سایر پروژه‌ها»اند." if len(on) > 1 and other[-1] > 0 else ""))
         fcum = _path_chart("fcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", flede, flines, T(FP["start"]), T(FP["end"]), ctx["pend"],
-                           FP["step_hours"], FP["n"], fpct, fmt if fpct else (lambda v: usd(v or 0)), lat=False, keep=True)
+                           FP["step_hours"], FP["n"], fpct, fmt if fpct else (lambda v: usd(v or 0)), lat=False, keep=True, earlier=fearly)
     else:
         fcum = ""
     out = fcum + (f'<section id="funds"><!--keep--><h2>سهم هر پروژه از مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{bars}{table}{note}<!--/keep--></section>')
@@ -2605,11 +2637,16 @@ def _cum_html(D, C, pc, pctc, F, a, upto, pend):
             on += 1
             continue
         lines.append((n, c, v))
+    oname = None
     if other is not None:
-        lines.append(("سایر پروژه‌ها" if on > 1 else [n for n in ser if _slot(n, pc, D) == "so"][0], "so", other))
+        oname = "سایر پروژه‌ها" if on > 1 else [n for n in ser if _slot(n, pc, D) == "so"][0]
+        lines.append((oname, "so", other))
+    own = {nm for nm, c, _ in lines if c != "so"}
+    early = cmp_lines(D, "projects", pctc, lambda key: key if key in own else oname if _slot(key, pc, D) == "so" else None)
     lede = ((f"درصد از ظرفیت {CW()}" if pctc else f"{VAL()} (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
             "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود.")
-    return _path_chart("pcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", lede, lines, a, upto, pend, C["step_hours"], C["n"], pctc, F)
+    return _path_chart("pcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", lede, lines, a, upto, pend, C["step_hours"], C["n"], pctc, F,
+                       earlier=early)
 
 
 def _xticks(a, pend, X):
@@ -2645,73 +2682,201 @@ LCZ_BAR = ('<div class="vt lcz" role="group"><span>محور زمان</span>'
 
 
 def lcz_pair(full, now):
-    """A chart of a running span drawn twice, its time axis running to the span's end and only to now, with the buttons
-    «کل بازه» / «تا اکنون» over them (2026-10-23, the owner's request: early in a month the lines and columns were a sliver at
-    the start). VT_JS switches every such chart of the page together and remembers the choice; the full span is the default."""
-    return f'{LCZ_BAR}<div class="zv" data-z="all">{full}</div><div class="zv" data-z="now" hidden>{now}</div>'
+    """A chart of a running span drawn twice, its time axis running to the span's end and only to now; LCZ_BAR's buttons
+    «کل بازه» / «تا اکنون» go in the section's heading row (sec_head) (2026-10-23, the owner's request: early in a month the
+    lines and columns were a sliver at the start). VT_JS switches every such chart of the page together and remembers the
+    choice; the full span is the default."""
+    return f'<div class="zv" data-z="all">{full}</div><div class="zv" data-z="now" hidden>{now}</div>'
 
 
-def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=True, keep=False):
+# Comparison with the two spans before the page's (2026-10-24, the owner's request): «۱ هفته قبل» and «۲ هفته قبل» (or روز,
+# ماه, بازه), each switched on and off by itself, every chart of the page together, the choice remembered like the time axis.
+# The page's state is <html data-cmp>: "0", "1", "2" or "12". A chart draws an earlier span's lines dashed (1) or dotted (2) in
+# the same colours; what depends on the y scale (grid, end labels, tooltips) is written once per state it can be in (`_cv`).
+CMP_STATES = ("0", "1", "2", "12")
+CMP_BAR_SLOT = "<!--cmpbar-->"  # where a chart wants the comparison buttons; render_html puts in cmp_bar(D)
+
+
+def cmp_bar(D):
+    """The buttons «مقایسه با ۱ … قبل / ۲ … قبل», for the spans before the page's that have any usage."""
+    ks = [e["k"] for e in D.get("earlier") or [] if e]
+    if not ks:
+        return ""
+    b = "".join(f'<button type="button" data-c="{k}" aria-pressed="false"><i class="ln e{k}"></i>{fa(k, 0)} {CW()} قبل</button>' for k in ks)
+    return f'<div class="vt cmpz" role="group"><span>مقایسه با</span>{b}</div>'
+
+
+def sec_head(title, tools=""):
+    """A section's heading, with the chart's buttons (time axis, comparison) on the same row at its other end, so they take
+    no row of their own (2026-10-24, the owner's request); on a narrow screen they wrap under the title."""
+    return f'<div class="sh"><h2>{title}</h2><div class="tools">{tools}</div></div>' if tools else f"<h2>{title}</h2>"
+
+
+def cmp_eff(state, have):
+    """The comparison lines a chart draws in a page state: those of the switched-on spans that it has."""
+    return "".join(k for k in state if k in have) or "0"
+
+
+def cmp_blocks(have, body):
+    """`body(es)` once per comparison state a chart can be in, each shown in every page state that comes down to it."""
+    groups = {}
+    for s in CMP_STATES:
+        groups.setdefault(cmp_eff(s, have), []).append(s)
+    return "".join(f'<div class="cv" data-cs="{" ".join(ss)}">{body(es)}</div>' for es, ss in groups.items())
+
+
+def cmp_tips(have, tip):
+    """The hover text of a chart element in each comparison state: data-tip, and data-tip-<state> where it differs."""
+    out = f'data-tip="{esc(tip("0"))}"'
+    for s in CMP_STATES[1:]:
+        es = cmp_eff(s, have)
+        if es != "0":
+            out += f' data-tip-{s}="{esc(tip(es))}"'
+    return out
+
+
+def cmp_scale(have, ymax_of):
+    """The style of a chart's scaled box (`.sc`): drawn on the largest y scale of its states, stretched by --k<state> in the
+    others so each state fills the frame. Returns (the largest scale, the style)."""
+    ys = {s: ymax_of(cmp_eff(s, have)) for s in CMP_STATES}
+    big = max(ys.values())
+    return big, ";".join(f"--k{s}:{big / ys[s]:.5f}" for s in CMP_STATES)
+
+
+def cmp_at(pts, e):
+    """An earlier span's cumulative value at elapsed time `e` (seconds), from its points [(elapsed, value)]."""
+    if not pts or e <= pts[0][0]:
+        return 0.0
+    for (e0, v0), (e1, v1) in zip(pts, pts[1:]):
+        if e <= e1:
+            return v0 + (v1 - v0) * (e - e0) / (e1 - e0) if e1 > e0 else v1
+    return pts[-1][1]
+
+
+def cmp_pts(step_h, vals, cut):
+    """An earlier span's cumulative values as points [(elapsed seconds, value)] from 0, cut at `cut` seconds."""
+    pts = [(0.0, 0.0)]
+    for i, v in enumerate(vals):
+        e = step_h * 3600 * (i + 1)
+        if e >= cut:
+            pts.append((cut, cmp_at(pts + [(e, v)], cut)))
+            break
+        pts.append((e, v))
+    return pts
+
+
+def cmp_lines(D, kind, pctc, line_of):
+    """The earlier spans of D["earlier"] in the chart's unit, each as (k, step in hours, {line name: cumulative values}),
+    their series of `kind` (projects, models, groups) summed into the chart's lines by `line_of(key)` (None: not drawn)."""
+    out = []
+    for E in D.get("earlier") or []:
+        if not E or (E["unit"] == "pct") != bool(pctc):
+            continue
+        acc = {}
+        src = {"": E["total"]} if kind == "total" else (E.get(kind) or {})
+        for key, v in src.items():
+            nm = line_of(key)
+            if nm is None:
+                continue
+            acc[nm] = v if nm not in acc else [x + y for x, y in zip(acc[nm], v)]
+        if acc:
+            out.append((E["k"], E["step_hours"], acc))
+    return out
+
+
+def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=True, keep=False, earlier=()):
     """A section with cumulative lines (name, colour slot, running totals at the end of each bucket of `step_h` hours from
     `a`), drawn as an SVG with non-scaling strokes inside an HTML frame, with end labels pushed apart, a «اکنون» line and
     hover bands. Used by «مسیر مصرف پروژه‌ها» (pcum), on the central report its projects tab's own (fcum, 2026-10-10), and
-    «مسیر مصرف مدل‌ها» (mcum, 2026-10-12).
+    «مسیر مصرف مدل‌ها» (mcum, 2026-10-12). `earlier` (cmp_lines): the same lines in the spans before, laid on this one's
+    start, drawn when the comparison is on (2026-10-24).
     `keep`: the text is about projects, not systems, so the central server must not swap the word."""
     if not lines or n < 2:
         return ""
     step = dt.timedelta(hours=step_h)
     times = [min(a + step * (i + 1), upto) for i in range(n)]
-    top = max(max(v) for _, _, v in lines) or 1
-    ys = _nice(top)
-    ymax = math.ceil(top / ys - 1e-9) * ys
-    grid = ""
-    for i in range(int(round(ymax / ys)) + 1):
-        y = i * ys
-        grid += (f'<div class="gl{" z" if i == 0 else ""}" style="bottom:{y / ymax * 100:.2f}%"></div>'
-                 f'<span class="yl" style="bottom:{y / ymax * 100:.2f}%">{fa(y, 1 if ys < 1 else 0)}{"٪" if pctc else ""}</span>')
-    labels = sorted([v[-1] / ymax, nm, c, v[-1]] for nm, c, v in lines)
-    for i in range(1, len(labels)):
-        labels[i][0] = max(labels[i][0], labels[i - 1][0] + 0.045)
-    over = labels[-1][0] - 1.0 if labels else 0
-    if over > 0:
-        for r in labels:
-            r[0] -= over
+    cls = {nm: c for nm, c, _ in lines}
+    have = {str(k) for k, _, _ in earlier}
     bd = '<bdi class="lat">' if lat else '<bdi dir="rtl">'
+    running = upto < pend
 
     def plot(pe):  # the frame with its x axis running to `pe`: the span's end, or now
         span = (pe - a).total_seconds()
 
         def X(t):
             return max(0.0, min(1.0, (t - a).total_seconds() / span))
+        # the earlier spans' lines up to the same elapsed time as the axis
+        ep = {str(k): [(nm, cmp_pts(sh, v, span)) for nm, v in acc.items()] for k, sh, acc in earlier}
+        top0 = max(max(v) for _, _, v in lines) or 1
+
+        def ymax_of(es):
+            top = max([top0] + [p[1] for k in es if k in ep for _, pts in ep[k] for p in pts])
+            ys = _nice(top)
+            return math.ceil(top / ys - 1e-9) * ys, ys
+        big, sty = cmp_scale(have, lambda es: ymax_of(es)[0])
         xs = _xticks(a, pe, X)
-        paths = "".join(f'<path class="{c}" d="M0 1000' + "".join(f"L{X(tt) * 1000:.1f} {1000 - vv / ymax * 1000:.1f}" for tt, vv in zip(times, v))
-                        + '"/>' for nm, c, v in lines)
+        paths = "".join(f'<path class="{cls.get(nm, "so")} e{k}" d="M0 1000' + "".join(f"L{e / span * 1000:.1f} {1000 - v / big * 1000:.1f}" for e, v in pts[1:])
+                        + '"/>' for k in sorted(ep, reverse=True) for nm, pts in ep[k])
+        paths += "".join(f'<path class="{c}" d="M0 1000' + "".join(f"L{X(tt) * 1000:.1f} {1000 - vv / big * 1000:.1f}" for tt, vv in zip(times, v))
+                         + '"/>' for nm, c, v in lines)
         xe = X(upto) * 100
-        ends = "".join(f'<span class="ep {c}" style="left:{xe:.2f}%;bottom:{v / ymax * 100:.2f}%"></span>' for _, nm, c, v in labels)
-        ends += "".join(f'<span class="el" style="left:{xe:.2f}%;bottom:{y * 100:.2f}%">{bd}{esc(nm)}</bdi> <span dir="rtl">{F(v)}</span></span>' for y, nm, c, v in labels)
+        dots = "".join(f'<span class="ep {c}" style="left:{xe:.2f}%;bottom:{v[-1] / big * 100:.2f}%"></span>' for nm, c, v in lines)
+
+        def state(es):  # the grid and the end labels on this state's own scale
+            ymax, ys = ymax_of(es)
+            grid = ""
+            for i in range(int(round(ymax / ys)) + 1):
+                y = i * ys
+                grid += (f'<div class="gl{" z" if i == 0 else ""}" style="bottom:{y / ymax * 100:.2f}%"></div>'
+                         f'<span class="yl" style="bottom:{y / ymax * 100:.2f}%">{fa(y, 1 if ys < 1 else 0)}{"٪" if pctc else ""}</span>')
+            labels = sorted([v[-1] / ymax, nm, c, v[-1]] for nm, c, v in lines)
+            for i in range(1, len(labels)):
+                labels[i][0] = max(labels[i][0], labels[i - 1][0] + 0.045)
+            over = labels[-1][0] - 1.0 if labels else 0
+            if over > 0:
+                for r in labels:
+                    r[0] -= over
+            ends = "".join(f'<span class="el" style="left:{xe:.2f}%;bottom:{y * 100:.2f}%">{bd}{esc(nm)}</bdi> <span dir="rtl">{F(v)}</span></span>'
+                           for y, nm, c, v in labels)
+            return grid + ends
         # «اکنون» above the plot, on the side of the line away from the end labels (2026-10-10: on top of the highest label it hid
         # the name), and on the right only near the start, where the left would run into the axis
-        now = (f'<div class="now{" r" if xe < 12 else ""}" style="left:{xe:.2f}%"><span dir="rtl">اکنون</span></div>' if upto < pe else "")
+        now = (f'<div class="now{" r" if xe < 12 else ""}" style="left:{xe:.2f}%"><span dir="rtl">اکنون</span></div>' if running else "")
         nb = min(n, 84)
         per = math.ceil(n / nb)
         hz = ""
         for b0 in range(0, n, per):
             e = min(b0 + per, n) - 1
             t0, t1 = a + step * b0, times[e]
-            vals = sorted(((v[e], nm) for nm, _, v in lines), reverse=True)
-            tip = f"تا {jfull(t1)}، ساعت {hm(t1)}\n" + "\n".join(f"{nm}: {F(x)}" for x, nm in vals)
-            hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" data-tip="{esc(tip)}"></div>'
-        return (f'<div class="pl">{grid}{xs}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">{paths}</svg>'
-                f'{now}{ends}{hz}</div>')
+            el1 = (t1 - a).total_seconds()
+
+            def tip(es, e=e, t1=t1, el1=el1):
+                vals = sorted(((v[e], nm) for nm, _, v in lines), reverse=True)
+                rows = []
+                for x, nm in vals:
+                    row = f"{nm}: {F(x)}"
+                    for k in es.replace("0", ""):
+                        pts = dict(ep.get(k) or ()).get(nm)
+                        if pts is not None:
+                            row += f" · {fa(int(k), 0)} {CW()} قبل {F(cmp_at(pts, el1))}"
+                    rows.append(row)
+                return f"تا {jfull(t1)}، ساعت {hm(t1)}\n" + "\n".join(rows)
+            hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" {cmp_tips(have, tip)}></div>'
+        return (f'<div class="pl">{cmp_blocks(have, state)}{xs}<div class="sc" style="{sty}"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" '
+                f'aria-hidden="true">{paths}</svg>{dots}</div>{now}{hz}</div>')
     # no legend (2026-10-22, the owner: every line has its name at its end already)
     k0, k1 = ("<!--keep-->", "<!--/keep-->") if keep else ("", "")
-    # while the span runs, the x axis runs to its end or only to now (lcz_pair); then on past now by 30 % of the time gone, so
-    # the end labels keep their room
+    # while the span runs, the x axis runs to its end or only to now (lcz_pair); the end labels sit in the frame's right margin
+    # (2026-10-24: until then the axis ran on past now by 30 % of the time gone, which the owner found too empty)
     if a < upto < pend:
-        chart = lcz_pair(f'<div class="lc">{plot(pend)}</div>', f'<div class="lc">{plot(min(pend, upto + (upto - a) * 0.3))}</div>')
+        chart = lcz_pair(f'<div class="lc">{plot(pend)}</div>', f'<div class="lc">{plot(upto)}</div>')
+        tools = LCZ_BAR
     else:
         chart = f'<div class="lc">{plot(pend)}</div>'
-    return f'<section id="{sid}">{k0}<h2>{esc(title)}</h2><p class="lede">{esc(lede)}</p>{chart}{k1}</section>'
+        tools = ""
+    if earlier:
+        tools += CMP_BAR_SLOT
+    return f'<section id="{sid}">{k0}{sec_head(esc(title), tools)}<p class="lede">{esc(lede)}</p>{chart}{k1}</section>'
 
 
 MCUM_CSS = """<style>
@@ -2741,7 +2906,9 @@ def _mcum_html(D):
             "شیب تند یعنی آن مدل در همان روزها پرکار بوده؛ خط افقی یعنی در آن مدت به کار نرفته است. رنگ هر مدل از خانوادهٔ آن می‌آید "
             "و نسخهٔ قدیمی‌تر خط‌چین است. با بردن نشانگر روی نمودار، عدد هر مدل در آن لحظه دیده می‌شود.")
     F = (lambda v: P(v, 1)) if pctc else (lambda v: usd(v or 0))
-    sec = _path_chart("mcum", f"مسیر مصرف مدل‌ها در {span_title(D)}", lede, lines, a, upto, pend, MP["step_hours"], MP["n"], pctc, F)
+    shown = {m for m, _, _ in lines}
+    sec = _path_chart("mcum", f"مسیر مصرف مدل‌ها در {span_title(D)}", lede, lines, a, upto, pend, MP["step_hours"], MP["n"], pctc, F,
+                      earlier=cmp_lines(D, "models", pctc, lambda m: m if m in shown else None))
     return CMP_CSS + MCUM_CSS + sec if sec else ""
 
 
@@ -2788,22 +2955,25 @@ def _pace_html(D):
     def gap_txt(g):
         return (f"{fa(abs(g), 1)} واحد جلوتر از زمان" if g >= 0.05 else f"{fa(abs(g), 1)} واحد عقب‌تر از زمان" if g <= -0.05 else "هم‌پای زمان")
 
-    def plot(pe):  # the frame with its x axis running to `pe`: the span's end, or a little past now with the y axis to match
+    earlier = cmp_lines(D, "total", True, lambda k: "")
+    have = {str(k) for k, _, _ in earlier}
+
+    def plot(pe):  # the frame with its x axis running to `pe`: the span's end, or now
         pspan = (pe - a).total_seconds()
 
         def X(t):
             return max(0.0, min(1.0, (t - a).total_seconds() / pspan))
-        top = max(max(v), TL(pe))
-        ys = _nice(top)
-        ymax = math.ceil(top / ys - 1e-9) * ys
+        # the earlier spans' usage, each in % of its own capacity, up to the same elapsed time as the axis (2026-10-24)
+        ep = {str(k): cmp_pts(sh, acc[""], pspan) for k, sh, acc in earlier}
+
+        def ymax_of(es):
+            top = max([max(v), TL(pe)] + [p[1] for k in es if k in ep for p in ep[k]])
+            ys = _nice(top)
+            return math.ceil(top / ys - 1e-9) * ys, ys
+        big, sty = cmp_scale(have, lambda es: ymax_of(es)[0])
 
         def py(y):
-            return f"{1000 - y / ymax * 1000:.1f}"
-        grid = ""
-        for i in range(int(round(ymax / ys)) + 1):
-            y = i * ys
-            grid += (f'<div class="gl{" z" if i == 0 else ""}" style="bottom:{y / ymax * 100:.2f}%"></div>'
-                     f'<span class="yl" style="bottom:{y / ymax * 100:.2f}%">{fa(y, 1 if ys < 1 else 0)}٪</span>')
+            return f"{1000 - y / big * 1000:.1f}"
         xs = _xticks(a, pe, X)
         # the shading between the two lines: one polygon per run on the same side, split where they cross
         pts = [(0.0, 0.0, 0.0)] + [(X(t) * 1000, u, w) for t, u, w in zip(times, v, tl)]
@@ -2829,33 +2999,61 @@ def _pace_html(D):
             side = s_
         fills += close(run, side)
         use_d = "M0 1000" + "".join(f"L{X(t) * 1000:.1f} {py(u)}" for t, u in zip(times, v))
+        prev_d = "".join(f'<path class="pu e{k}" d="M0 1000' + "".join(f"L{e / pspan * 1000:.1f} {py(u)}" for e, u in ep[k][1:]) + '"/>'
+                         for k in sorted(ep, reverse=True))
         xe = X(upto) * 1000
         time_d = f'<path class="pt" d="M0 1000L{xe:.1f} {py(t_now)}"/>'
         if upto < pe:
             time_d += f'<path class="pt f" d="M{xe:.1f} {py(t_now)}L1000 {py(TL(pe))}"/>'
-        labs = sorted([[u_now / ymax, f"مصرف {P(u_now, 1)}"], [t_now / ymax, f"زمان {P(t_now, 1)}"]], key=lambda r: r[0])
-        if labs[1][0] - labs[0][0] < 0.09:
-            labs[1][0] = labs[0][0] + 0.09
-        if labs[1][0] > 1:
-            labs[0][0] -= labs[1][0] - 1
-            labs[1][0] = 1
         xp = xe / 10
-        ends = (f'<span class="ep pu" style="left:{xp:.2f}%;bottom:{u_now / ymax * 100:.2f}%"></span>'
-                f'<span class="ep pt" style="left:{xp:.2f}%;bottom:{t_now / ymax * 100:.2f}%"></span>'
-                + "".join(f'<span class="el" style="left:{xp:.2f}%;bottom:{y * 100:.2f}%"><b dir="rtl">{esc(t)}</b></span>' for y, t in labs))
-        now = (f'<div class="now{" r" if xp < 12 else ""}" style="left:{xp:.2f}%"><span dir="rtl">اکنون</span></div>' if upto < pe else "")
+        dots = (f'<span class="ep pu" style="left:{xp:.2f}%;bottom:{u_now / big * 100:.2f}%"></span>'
+                f'<span class="ep pt" style="left:{xp:.2f}%;bottom:{t_now / big * 100:.2f}%"></span>'
+                + "".join(f'<span class="ep pu e{k}" style="left:{ep[k][-1][0] / pspan * 100:.2f}%;bottom:{ep[k][-1][1] / big * 100:.2f}%"></span>' for k in ep))
+
+        def state(es):  # the grid and the end labels on this state's own scale
+            ymax, ys = ymax_of(es)
+            grid = ""
+            for i in range(int(round(ymax / ys)) + 1):
+                y = i * ys
+                grid += (f'<div class="gl{" z" if i == 0 else ""}" style="bottom:{y / ymax * 100:.2f}%"></div>'
+                         f'<span class="yl" style="bottom:{y / ymax * 100:.2f}%">{fa(y, 1 if ys < 1 else 0)}٪</span>')
+            # the labels at each end, pushed apart where they share an x
+            at = collections.defaultdict(list)
+            at[round(xp, 1)] += [[u_now / ymax, f"مصرف {P(u_now, 1)}"], [t_now / ymax, f"زمان {P(t_now, 1)}"]]
+            for k in es.replace("0", ""):
+                if k in ep:
+                    at[round(ep[k][-1][0] / pspan * 100, 1)].append([ep[k][-1][1] / ymax, f"{fa(int(k), 0)} {cw} قبل {P(ep[k][-1][1], 1)}"])
+            ends = ""
+            for x_, labs in at.items():
+                labs.sort(key=lambda r: r[0])
+                for i in range(1, len(labs)):
+                    labs[i][0] = max(labs[i][0], labs[i - 1][0] + 0.09)
+                if labs[-1][0] > 1:
+                    o = labs[-1][0] - 1
+                    for r in labs:
+                        r[0] -= o
+                ends += "".join(f'<span class="el" style="left:{x_:.2f}%;bottom:{y * 100:.2f}%"><b dir="rtl">{esc(t)}</b></span>' for y, t in labs)
+            return grid + ends
+        now = (f'<div class="now{" r" if xp < 12 else ""}" style="left:{xp:.2f}%"><span dir="rtl">اکنون</span></div>' if running else "")
         nb = min(n, 84)
         per = math.ceil(n / nb)
         hz = ""
         for b0 in range(0, n, per):
             e = min(b0 + per, n) - 1
             t0, t1 = a + step * b0, times[e]
-            tip = f"تا {when(t1)}\nمصرف: {P(v[e], 1)} از ظرفیت {cw}\nزمان: {P(tl[e], 1)} گذشته\nمصرف {gap_txt(v[e] - tl[e])}"
-            hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" data-tip="{esc(tip)}"></div>'
-        return (f'<div class="lc"><div class="pl">{grid}{xs}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">'
-                f'{fills}{time_d}<path class="pu" d="{use_d}"/></svg>{now}{ends}{hz}</div></div>')
-    # while the span runs, the axes run to its end or a little past now (lcz_pair)
-    chart = lcz_pair(plot(pend), plot(min(pend, upto + (upto - a) * 0.3))) if running else plot(pend)
+
+            def tip(es, e=e, t1=t1):
+                t = f"تا {when(t1)}\nمصرف: {P(v[e], 1)} از ظرفیت {cw}\nزمان: {P(tl[e], 1)} گذشته\nمصرف {gap_txt(v[e] - tl[e])}"
+                for k in es.replace("0", ""):
+                    if k in ep:
+                        t += f"\n{fa(int(k), 0)} {cw} قبل تا همین نقطه: {P(cmp_at(ep[k], (t1 - a).total_seconds()), 1)}"
+                return t
+            hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" {cmp_tips(have, tip)}></div>'
+        return (f'<div class="lc"><div class="pl">{cmp_blocks(have, state)}{xs}<div class="sc" style="{sty}"><svg viewBox="0 0 1000 1000" '
+                f'preserveAspectRatio="none" aria-hidden="true">{fills}{prev_d}{time_d}<path class="pu" d="{use_d}"/></svg>{dots}</div>{now}{hz}</div></div>')
+    # while the span runs, the axes run to its end or only to now (lcz_pair; to a little past now until 2026-10-24)
+    chart = lcz_pair(plot(pend), plot(upto)) if running else plot(pend)
+    tools = (LCZ_BAR if running else "") + (CMP_BAR_SLOT if earlier else "")
     # the lede: where things stand, then the widest lead and lag so far
     cls = "ahead" if gap >= 0.05 else "behind" if gap <= -0.05 else ""
     head = (f"{'تا اکنون' if running else 'در پایان'} {P(u_now, 1)} از ظرفیت این {cw} مصرف {'شده' if running else 'شد'} و "
@@ -2875,7 +3073,7 @@ def _pace_html(D):
         expl += " مصرف این نمودار از ثبت‌های همین گزارش است، پس ممکن است کمی با برآورد بالای صفحه، که از عدد رسمی Claude می‌آید، فرق کند."
     lg = ('<div class="legend sw pace-lg"><span><span class="dot pu"></span>مصرف انباشته</span><span><span class="dot pt"></span>گذشت زمان</span>'
           '<span><span class="dot ahead"></span>مصرف جلوتر از زمان</span><span><span class="dot behind"></span>مصرف عقب‌تر از زمان</span></div>')
-    return (f'{CMP_CSS}{PACE_CSS}<section id="pace"><h2>مصرف در برابر گذشت زمان در {esc(span_title(D))}</h2>'
+    return (f'{CMP_CSS}{PACE_CSS}<section id="pace">{sec_head("مصرف در برابر گذشت زمان در " + esc(span_title(D)), tools)}'
             f'<p class="lede">{head} {esc(" ".join(more))}</p>{lg}'
             f'{chart}<p class="note">{esc(expl)}</p></section>')
 
@@ -3060,7 +3258,8 @@ def _mtime_html(D, C, pc, pctc, F, limit=6):
         body += f'<div class="mtr" style="border-top:0;padding-top:0"><span></span><div class="mtx">{"".join(xl)}</div></div>'
         return body
     k = sum(1 for b in B if not b[2])  # the columns that have come; at least a quarter of the span, as in the days chart
-    body = lcz_pair(build(n), build(max(k, math.ceil(n / 4)))) if 0 < k < n else build(n)
+    lz = 0 < k < n
+    body = lcz_pair(build(n), build(max(k, math.ceil(n / 4)))) if lz else build(n)
     lg = legend_html([(mcls(m["model"], old.get(m["model"])), f'<bdi class="lat">{esc(m["model"])}</bdi>') for m in mlist if m["model"] in used])
     more = len(rows_d) - limit
     each = {6: "شش ساعت", 24: "یک روز", 168: "هفت روز"}[step]
@@ -3069,7 +3268,7 @@ def _mtime_html(D, C, pc, pctc, F, limit=6):
             "رنگ هر مدل از خانوادهٔ آن می‌آید و نسخهٔ قدیمی‌تر هاشورخورده است."
             + (f" {fa(more)} پروژهٔ کم‌مصرف‌تر نیامده است." if more > 0 else "")
             + (f" {'، '.join(small)} در این بازه کمتر از ۱٪ {'ظرفیت' if pctc else 'مصرف'} را داشته‌اند و ردیفی ندارند." if small else ""))
-    return f'<section id="mtime"><h2>مدل‌های هر پروژه در طول زمان</h2><p class="lede">{esc(lede)}</p>{lg}{body}</section>'
+    return f'<section id="mtime">{sec_head("مدل‌های هر پروژه در طول زمان", LCZ_BAR if lz else "")}<p class="lede">{esc(lede)}</p>{lg}{body}</section>'
 
 
 def render_monthly_html(D):
@@ -3783,6 +3982,18 @@ details.pmore{margin:4px 0 10px}details.pmore>summary{cursor:pointer;font-weight
 .vt button{font:inherit;font-size:.82rem;line-height:1.5;padding:3px 13px;border-radius:999px;border:1px solid var(--tb-line);background:var(--surface);color:var(--tb-ink);cursor:pointer}
 .vt button:hover{background:var(--tb-hover)}.vt button.on{background:var(--tb-on);border-color:var(--tb-on);color:var(--tb-on-ink)}
 .vp[hidden]{display:none}
+.sh{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 14px;margin:0 0 4px}.sh>h2{margin:0}
+.sh .tools{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px}.sh .vt{margin:0}
+.vt button .ln{display:inline-block;width:16px;height:0;border-top:2px dashed currentColor;vertical-align:middle;margin-inline-end:6px}.vt button .ln.e2{border-top:3px dotted currentColor}
+.cv{display:none}
+html:not([data-cmp]) .cv[data-cs~="0"],html[data-cmp="0"] .cv[data-cs~="0"],html[data-cmp="1"] .cv[data-cs~="1"],html[data-cmp="2"] .cv[data-cs~="2"],html[data-cmp="12"] .cv[data-cs~="12"]{display:contents}
+.lc .sc{position:absolute;left:0;right:0;bottom:0;height:calc(var(--k0,1)*100%);pointer-events:none}
+html[data-cmp="1"] .lc .sc{height:calc(var(--k1,1)*100%)}html[data-cmp="2"] .lc .sc{height:calc(var(--k2,1)*100%)}html[data-cmp="12"] .lc .sc{height:calc(var(--k12,1)*100%)}
+html:not([data-cmp="1"]):not([data-cmp="12"]) .e1:not(.ln),html:not([data-cmp="2"]):not([data-cmp="12"]) .e2:not(.ln){display:none}
+.lc svg path.e1{stroke-dasharray:7 5;opacity:.75}.lc svg path.e2{stroke-dasharray:1.5 4;opacity:.8}.lc .ep.e1,.lc .ep.e2{opacity:.6}
+.dchart .dst{position:relative;height:calc(var(--k0,1)*100%)}
+html[data-cmp="1"] .dchart .dst{height:calc(var(--k1,1)*100%)}html[data-cmp="2"] .dchart .dst{height:calc(var(--k2,1)*100%)}html[data-cmp="12"] .dchart .dst{height:calc(var(--k12,1)*100%)}
+.dchart .dm{position:absolute;left:-3px;right:-3px;height:0;border-top:2px dashed var(--ink);pointer-events:none}.dchart .dm.e2{border-top:3px dotted var(--ink)}
 .tmore:not(.open) tr.xr{display:none}
 .tmb{font:inherit;font-size:.84rem;line-height:1.5;margin:8px 0 2px;padding:3px 14px;border-radius:999px;border:1px solid var(--tb-line);background:var(--surface);color:var(--tb-ink);cursor:pointer}
 .tmb:hover{background:var(--tb-hover)}
@@ -3814,6 +4025,12 @@ document.documentElement.setAttribute("data-lcz",z);try{window.dispatchEvent(new
 document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest(".lcz button[data-z]");if(!b)return;var z=b.getAttribute("data-z");lcz(z);
 try{localStorage.setItem("pulse-lcz",z)}catch(err){}});
 try{var z0=localStorage.getItem("pulse-lcz");if(z0==="now"&&document.querySelector(".lcz"))lcz(z0)}catch(err){}
+function cmp(c){[].forEach.call(document.querySelectorAll(".cmpz button[data-c]"),function(x){var on=c.indexOf(x.getAttribute("data-c"))>=0;x.classList.toggle("on",on);x.setAttribute("aria-pressed",on?"true":"false")});
+document.documentElement.setAttribute("data-cmp",c);try{window.dispatchEvent(new Event("resize"))}catch(err){}}
+document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest(".cmpz button[data-c]");if(!b)return;
+var c=document.documentElement.getAttribute("data-cmp")||"0",k=b.getAttribute("data-c");c=c.replace("0","");c=c.indexOf(k)>=0?c.replace(k,""):c+k;
+c=c.split("").sort().join("")||"0";cmp(c);try{localStorage.setItem("pulse-cmp",c)}catch(err){}});
+try{var c0=document.querySelector(".cmpz")?localStorage.getItem("pulse-cmp"):null;cmp(/^(0|1|2|12)$/.test(c0||"")?c0:"0")}catch(err){cmp("0")}
 document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest("button.tmb");if(!b)return;
 var o=b.parentNode.classList.toggle("open");b.textContent=b.getAttribute(o?"data-few":"data-all");b.setAttribute("aria-expanded",o?"true":"false")});
 window.addEventListener("beforeprint",function(){[].forEach.call(document.querySelectorAll("details.fold"),function(d){d.open=true})});
@@ -4069,6 +4286,9 @@ svg .seg{stroke:var(--surface);stroke-width:2}
 svg .future{fill:none;stroke:var(--axis);stroke-dasharray:4 4}
 svg .hit{fill:transparent}
 svg .line.pre{stroke:var(--muted);stroke-dasharray:5 4}
+svg .line.e1,svg .line.e2{stroke:var(--ink2);stroke-width:1.8;opacity:.8}svg .line.e1{stroke-dasharray:7 5}svg .line.e2{stroke-dasharray:1.5 4}
+svg .dmk{stroke:var(--ink);stroke-width:2;stroke-dasharray:5 3}svg .dmk.e2{stroke-dasharray:1.5 3;stroke-linecap:round}
+svg text.t-e{fill:var(--ink2);font-size:11px}
 svg .ghost{stroke-opacity:.3}.legend i.ghost{opacity:.35}
 svg .preband{fill:var(--muted);opacity:.08}
 svg .rsl{stroke:var(--ink2);stroke-width:1.5;stroke-dasharray:3 3}
@@ -4219,7 +4439,7 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 @@HIDDEN@@
 
 <section id="forecast">
-<h2>وضعیت و پیش‌بینی</h2>
+@@FCHEAD@@
 <div class="chartbox" id="c-fc" role="img" aria-label="نمودار مصرف انباشتهٔ هفته و پیش‌بینی تا بازنشانی"></div>
 <div class="legend" id="lg-fc"><span><i></i>مصرف انباشته (ثبت‌های همین رایانه)</span><span id="lg-dash"><i class="dash crit"></i>پیش‌بینی با آهنگ ۲۴ ساعت گذشته</span><span><i class="crit"></i>سقف ۱۰۰٪</span><span id="lg-band"><b class="band"></b>پس از رسیدن به سقف تا بازنشانی</span><span id="lg-pre"><i class="dash pre"></i>پیش از بازنشانی رایگان؛ دیگر حساب نمی‌شود</span><span id="lg-real"><i class="ghost"></i>مصرف و پیش‌بینی واقعی (کم‌رنگ)</span><span id="lg-tl"><i class="ttl"></i>گذشت زمان (مصرف یکنواخت تا سقف)</span><span id="lg-pa"><b class="gpa"></b>مصرف جلوتر از زمان</span><span id="lg-pb"><b class="gpb"></b>مصرف عقب‌تر از زمان</span></div>
 @@PACENOTE@@
@@ -4240,17 +4460,17 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 @@TOKENSEC@@
 
 @@IF_days@@<section id="days">
-<h2>مصرف روزانه</h2>
-<p class="lede">@@DAYLEDE@@</p>@@LCZD@@
+@@DAYHEAD@@
+<p class="lede">@@DAYLEDE@@</p>
 <div class="chartbox" id="c-days" role="img" aria-label="مصرف هر روز از پنجره، به درصد ظرفیت هفته و به تفکیک پروژه"></div>
 <div class="legend" id="lg-proj"></div>
 <details><summary>جدول روزها</summary><div class="inner"><table><thead><tr><th>روز</th><th>@@COLU@@</th><th>انباشته</th><th>@@VAL@@</th><th>پرمصرف‌ترین پروژه</th></tr></thead><tbody>@@DAYROWS@@</tbody></table></div></details>
 </section>@@/IF@@
 
 @@IF_hours@@<section id="hours">
-<h2>مصرف در ساعت‌های شبانه‌روز</h2>
+@@HOURHEAD@@
 <p class="lede">@@HOURLEDE@@ @@PEAKTXT@@</p>
-<p class="lede">@@HEATLEDE@@</p>@@LCZH@@
+<p class="lede">@@HEATLEDE@@</p>
 <div class="chartbox" id="c-heat" role="img" aria-label="نقشهٔ حرارتی مصرف به تفکیک روز و ساعت، با ردیف جمع در بالا"></div>
 <div class="legend hlg"><span>بی‌مصرف</span><i class="h0"></i><span class="gap">کم</span><i class="h1"></i><i class="h2"></i><i class="h3"></i><i class="h4"></i><i class="h5"></i><span>زیاد</span></div>
 <details><summary>جدول ساعت‌ها</summary><div class="inner"><table><thead><tr><th>ساعت</th><th>@@COLU@@</th><th>@@VAL@@</th></tr></thead><tbody>@@HOURROWS@@</tbody></table></div></details>
@@ -4295,6 +4515,7 @@ var FAD="۰۱۲۳۴۵۶۷۸۹";
 function fa(n,d){d=d||0;var s=Number(n).toFixed(d);var neg=s[0]==="-";if(neg)s=s.slice(1);var p=s.split(".");
  p[0]=p[0].replace(/\B(?=(\d{3})+(?!\d))/g,"٬");s=p.join("٫").replace(/\d/g,function(c){return FAD[+c]});return (neg?"−":"")+s}
 var HAS=D.rate!==null&&D.rate!==undefined;
+function CMPON(){var c=document.documentElement.getAttribute("data-cmp")||"0";return (D.cmp||[]).filter(function(x){return c.indexOf(String(x.k))>=0})}
 function val(p){return HAS?p/D.rate:p} // usd -> chart unit
 function unit(v,d){return HAS?fa(v,d===undefined?1:d)+"٪":fa(v,0)+" دلار"}
 function lab(v){return HAS?fa(v,1):fa(v,0)}
@@ -4309,8 +4530,9 @@ var tip=document.getElementById("tip");
 function showTip(e,t){tip.textContent=t;tip.style.display="block";var x=e.clientX,y=e.clientY;var w=tip.offsetWidth;
  var left=Math.min(Math.max(8,x-w/2),window.innerWidth-w-8);tip.style.left=left+"px";tip.style.top=Math.max(8,y-tip.offsetHeight-14)+"px"}
 function hideTip(){tip.style.display="none"}
-function bind(n,t){n.addEventListener("pointermove",function(e){e.stopPropagation();showTip(e,t)});n.addEventListener("pointerdown",function(e){e.stopPropagation();showTip(e,t)});n.addEventListener("pointerleave",hideTip)}
-document.querySelectorAll("[data-tip]").forEach(function(n){bind(n,n.getAttribute("data-tip"))});
+function tipOf(n){var c=document.documentElement.getAttribute("data-cmp");return (c&&c!=="0"&&n.getAttribute("data-tip-"+c))||n.getAttribute("data-tip")}
+function bind(n,t){function f(e){e.stopPropagation();showTip(e,t===null?tipOf(n):t)}n.addEventListener("pointermove",f);n.addEventListener("pointerdown",f);n.addEventListener("pointerleave",hideTip)}
+document.querySelectorAll("[data-tip]").forEach(function(n){bind(n,null)});
 document.addEventListener("scroll",hideTip,{passive:true});
 
 function mount(id,h,build){var box=document.getElementById(id);var w=box.clientWidth||320;var svg=el("svg",{viewBox:"0 0 "+w+" "+h,width:w,height:h,"direction":"ltr"});
@@ -4329,6 +4551,7 @@ function drawForecast(){
   var ml=narrow?34:40,mr=narrow?10:16,mt=14,mb=narrow?28:30;
   var lastv=D.line[D.line.length-1][1];var top=fcOn?Math.max(D.atReset,D.nowEst,lastv):lastv;
   if(D.lineReal){top=Math.max(top,D.lineReal[D.lineReal.length-1][1],fcOn&&D.atResetReal!=null?D.atResetReal:0,fcOn&&D.nowReal!=null?D.nowReal:0)}
+  var CM=CMPON().filter(function(c){return c.limit});CM.forEach(function(c){top=Math.max(top,c.limit[c.limit.length-1][1])});
   var ymax=Math.max(110,Math.ceil((top+4)/10)*10);
   var X=function(t){return ml+(t-D.start)/(D.end-D.start)*(w-ml-mr)},Y=function(v){return mt+(1-v/ymax)*(h-mt-mb)};
   [0,25,50,75].forEach(function(v){svg.appendChild(el("line",{x1:ml,x2:w-mr,y1:Y(v),y2:Y(v),class:v?"grid":"axis"}));
@@ -4359,6 +4582,9 @@ function drawForecast(){
   if(D.lineReal){svg.appendChild(el("path",{d:pth(D.lineReal),class:"line ghost"}));
    if(fcOn&&D.nowReal!=null&&D.atResetReal!=null){var lr=D.lineReal[D.lineReal.length-1];
     svg.appendChild(el("path",{d:"M"+X(lr[0]).toFixed(1)+" "+Y(lr[1]).toFixed(1)+"L"+X(D.now).toFixed(1)+" "+Y(D.nowReal).toFixed(1)+"L"+X(D.end).toFixed(1)+" "+Y(D.atResetReal).toFixed(1),class:"fc ghost"}))}}
+  /* the windows before, on this one's start (2026-10-24) */
+  var ely=[];CM.forEach(function(c){svg.appendChild(el("path",{d:pth(c.limit),class:"line e"+c.k}));var lp=c.limit[c.limit.length-1],y=Y(lp[1])-6;
+   ely.forEach(function(q){if(Math.abs(q-y)<13)y=q-13});ely.push(y);svg.appendChild(el("text",{x:X(lp[0])-4,y:y,"text-anchor":"end",class:"t-e"},c.label+" "+fa(lp[1],1)+"٪"))});
   if(post.length>1)svg.appendChild(el("path",{d:pth(post),class:"line"}));
   var last=(D.fine||D.line)[(D.fine||D.line).length-1];
   if(fcOn)svg.appendChild(el("path",{d:"M"+X(last[0]).toFixed(1)+" "+Y(last[1]).toFixed(1)+"L"+X(D.now).toFixed(1)+" "+Y(D.nowEst).toFixed(1)+"L"+X(D.end).toFixed(1)+" "+Y(D.atReset).toFixed(1),class:D.hit?"fc over":"fc"}));
@@ -4381,18 +4607,23 @@ function drawDays(){
  var Z=document.documentElement.getAttribute("data-lcz")==="now",DD=Z?D.days.filter(function(d){return !d.future}):D.days;
  mount("c-days",h,function(svg,w,h){
   var ml=narrow?30:40,mr=8,mt=22,mb=narrow?44:44;var n=DD.length;
-  var vals=DD.map(function(d){return d.future?0:d.v});var ymax=Math.max.apply(null,vals.concat([0.0001]));
+  var CM=CMPON(),vals=DD.map(function(d){return d.future?0:d.v});
+  CM.forEach(function(c){DD.forEach(function(d,i){if(c.days[i]!=null)vals.push(c.days[i])})});var ymax=Math.max.apply(null,vals.concat([0.0001]));
+  function prevTxt(i){return CM.map(function(c){return c.days[i]!=null?"\n"+c.label+": "+unit(c.days[i]):""}).join("")}
   var step=nice(ymax);ymax=Math.ceil(ymax/step-1e-9)*step;
   var Y=function(v){return mt+(1-v/ymax)*(h-mt-mb)},bw=(w-ml-mr)/n,bar=Math.min(52,bw*.62);
   ticks(ymax,step).forEach(function(v){svg.appendChild(el("line",{x1:ml,x2:w-mr,y1:Y(v),y2:Y(v),class:v?"grid":"axis"}));svg.appendChild(el("text",{x:ml-6,y:Y(v)+4,"text-anchor":"end"},tf(v,step)))});
   if(!HAS)svg.appendChild(el("text",{x:ml-6,y:mt-10,"text-anchor":"end"},"دلار"));
   DD.forEach(function(d,i){var cx=ml+bw*(i+.5),x0=cx-bar/2;
-   if(d.future){svg.appendChild(el("rect",{x:x0,y:Y(ymax*.12),width:bar,height:Y(0)-Y(ymax*.12),rx:3,class:"future"}));
+   var mk=CM.map(function(c){var pv=c.days[i];return pv==null?null:el("line",{x1:x0-3,x2:x0+bar+3,y1:Y(pv),y2:Y(pv),class:"dmk e"+c.k})});
+   if(d.future){var fr=el("rect",{x:x0,y:Y(ymax*.12),width:bar,height:Y(0)-Y(ymax*.12),rx:3,class:"future"});svg.appendChild(fr);if(CM.length)bind(fr,d.label+"\nهنوز نرسیده"+prevTxt(i));
+     mk.forEach(function(m){if(m)svg.appendChild(m)});
      svg.appendChild(el("text",{x:cx,y:h-mb+16,"text-anchor":"middle"},d.label));svg.appendChild(el("text",{x:cx,y:h-mb+31,"text-anchor":"middle"},"هنوز نرسیده"));return}
    var acc=0,tot=d.v;
    d.by.forEach(function(v,k){if(!v)return;var vv=v;var y1=Y(acc),y2=Y(acc+vv);acc+=vv;
      var r=el("rect",{x:x0,y:y2,width:bar,height:Math.max(y1-y2,1),class:"seg f"+(D.proj[k].c==="so"?"o":D.proj[k].c.slice(1))+(d.pre?" dpre":"")+(d.partial?" dpart":"")});svg.appendChild(r);
-     bind(r,D.proj[k].name+" · "+d.label+"\n"+unit(vv)+(d.pre?"\nپیش از بازنشانی رایگان":""))});
+     bind(r,D.proj[k].name+" · "+d.label+"\n"+unit(vv)+(d.pre?"\nپیش از بازنشانی رایگان":"")+prevTxt(i))});
+   mk.forEach(function(m){if(m)svg.appendChild(m)});
    svg.appendChild(el("text",{x:cx,y:Y(acc)-6,"text-anchor":"middle",class:"t-ink"},lab(tot)));
    svg.appendChild(el("text",{x:cx,y:h-mb+16,"text-anchor":"middle"},d.label));
    if(d.partial)svg.appendChild(el("text",{x:cx,y:h-mb+31,"text-anchor":"middle"},"تا اکنون"));

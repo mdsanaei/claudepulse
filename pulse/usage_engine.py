@@ -1665,6 +1665,59 @@ def funds_path(rows, a, b, now, g_of, wfun):
     return {"start": a.strftime(FMT), "end": upto.strftime(FMT), "step_hours": step, "n": n, "has_pct": have, "series": series}
 
 
+def earlier_span(k, rs, a, b, names, pct_of, day_offs, group=None, limit_of=None):
+    """One of the two spans before the page's, for the comparison lines «۱ … قبل» / «۲ … قبل» (2026-10-24, the owner's
+    request): the cumulative usage of each project, model and (central report) group through [a, b) on cum_grid's grid of the
+    whole span, their sum, and the usage of each of the page's days (`day_offs`, each day's start and end measured from the
+    page's start, laid on this span's start). In % of this span's own capacity (`pct_of(r)`, None without a rate), else in
+    dollars; `limit_of(r)` adds the sum in % of the weekly limit (the Claude window's chart). None with no records."""
+    if not rs:
+        return None
+    _, step, n = cum_grid(a, b, b)
+    xs = [pct_of(r) for r in rs]
+    has = None not in xs
+    if not has:
+        xs = [r["cost"] for r in rs]
+    ls = [limit_of(r) for r in rs] if limit_of is not None else None
+    # one pass over the records, the buckets of every grouping filled together (2026-10-24: a pass per grouping cost seconds)
+    tot, lim, pj, md, gp = [0.0] * n, [0.0] * n, {}, {}, {}
+    for j, r in enumerate(rs):
+        i = min(n - 1, max(0, int((r["ts"] - a).total_seconds() / 3600 // step)))
+        x = xs[j]
+        tot[i] += x
+        for acc, g in ((pj, r["proj"]), (md, r["model"])) + (((gp, group(r)),) if group else ()):
+            bk = acc.get(g)
+            if bk is None:
+                bk = acc[g] = [0.0] * n
+            bk[i] += x
+        if ls is not None and ls[j] is not None:
+            lim[i] += ls[j]
+
+    def run(bk):
+        s_, c = 0.0, []
+        for x in bk:
+            s_ += x
+            c.append(round(s_, 3))
+        return c
+    byname = {}
+    for p, bk in pj.items():
+        nm = names.get(p, short(p))
+        byname[nm] = bk if nm not in byname else [x + y for x, y in zip(byname[nm], bk)]
+    tss = [r["ts"] for r in rs]
+    days = []
+    for o0, o1 in day_offs:
+        lo, hi = max(a, a + o0), min(b, a + o1)
+        days.append(round(sum(xs[bisect.bisect_left(tss, lo):bisect.bisect_left(tss, hi)]), 3) if lo < hi else None)
+    e = {"k": k, "start": a.strftime(FMT), "end": b.strftime(FMT), "step_hours": step, "n": n, "unit": "pct" if has else "usd",
+         "total": run(tot), "projects": {g: run(v) for g, v in byname.items()}, "models": {g: run(v) for g, v in md.items()},
+         "days": days}
+    if group:
+        e["groups"] = {g: run(v) for g, v in gp.items()}
+    if ls is not None and None not in ls:
+        e["limit"] = run(lim)
+    return e
+
+
 def pace_line(C):
     """The usage the page shows, summed over its projects, as % of the span's capacity at the end of each bucket of
     compare_data's grid: the chart «مصرف در برابر گذشت زمان», which sets it against a straight line from 0 at the start to
@@ -2043,8 +2096,8 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
 
     # this window, the previous one and the window a window without an official number borrows its rate from; trend_weeks
     # reads the older windows of its chart itself. Until 2026-10-22 every window since the first official number was loaded,
-    # so a build grew with the ledger's history.
-    load_from = min(x for x in (prev_start, borrowed_from(snaps)) if x is not None)
+    # so a build grew with the ledger's history. The window before the previous one is read for the comparison lines.
+    load_from = min(x for x in (prev_start - timedelta(days=7), borrowed_from(snaps)) if x is not None)
 
     recs = []
     lo = to_utc_str(load_from - timedelta(hours=1))
@@ -2374,6 +2427,16 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                                    (lambda r: 1 / uprev) if uprev else None)
     data["pace"] = pace_line(data["compare"])
     data["model_path"] = funds_path(cur, start, end, now, lambda r: r["model"], lambda r: weight(r, ucap))
+    # the two windows before this one, each in % of its own capacity at its own rate, for the comparison lines (2026-10-24)
+    data["earlier"] = []
+    for k_ in (1, 2):
+        a_ = start - timedelta(days=7 * k_)
+        w_ = next((w for w in data["trend_weeks"] if w["start"] == a_.strftime(FMT)), None) or {}
+        u_, ul_ = w_.get("usd_per_capacity_pct"), w_.get("usd_per_pct")
+        data["earlier"].append(earlier_span(
+            k_, [r for r in recs[bisect.bisect_left(tss, a_):bisect.bisect_left(tss, a_ + timedelta(days=7))] if showr(r)], a_, a_ + timedelta(days=7), names,
+            (lambda r, u=u_: api(r) / u) if u_ else (lambda r: None), [(timedelta(days=i), timedelta(days=i + 1)) for i in range(7)],
+            settings.get("group_of"), (lambda r, u=ul_: api(r) / u) if ul_ else None))
     data["project_colors"] = project_colors(conn, names)
     data["account"] = account_block(conn, af, settings)
     if settings.get("group_of"):
@@ -2683,8 +2746,9 @@ def build_monthly(conn, now, months_ago, live, settings, pricer):
     renews = account_renewal(settings, af)
     ps, pe, anchor_src = billing_period(hist, now, months_ago, renews)
     pps, _, _ = billing_period(hist, now, months_ago + 1, renews)
+    qqs, _, _ = billing_period(hist, now, months_ago + 2, renews)
     return build_period(conn, ps, pe, now, live, settings, pricer, "billing", prev=(pps, ps),
-                        extra={"anchor": anchor_src, "months_ago": months_ago})
+                        extra={"anchor": anchor_src, "months_ago": months_ago}, prev2=(qqs, pps))
 
 
 def period_bounds(ptype, now, offset=0, hist=None):
@@ -2720,10 +2784,11 @@ def custom_bounds(from_j, to_j):
     return a, b, (a - (b - a), a)
 
 
-def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, extra=None):
+def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, extra=None, prev2=None):
     """Usage over any [ps, pe): a billing month, a Jalali week or month, or a custom range. Each response is turned into weekly
     limits with the rate of its own Claude window, so periods that cut across windows add up correctly, and then into % of
-    the period's capacity (capacity_of; since 2026-10-09, before that every % was of one weekly limit)."""
+    the period's capacity (capacity_of; since 2026-10-09, before that every % was of one weekly limit). `prev2`, the period
+    before `prev`, is read only for the comparison lines (`earlier`)."""
     pricer.learn(conn)
     scen = settings.get("scenario") == "new"
     af = account_scope(conn, settings, now)
@@ -2734,7 +2799,8 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     upto = min(pe, now)
     names = project_names(conn)
     pps, ppe = prev if prev else (ps, ps)
-    lo_need = min(ps, pps)
+    qqs, qqe = prev2 if prev and prev2 else (pps, pps)
+    lo_need = min(ps, pps, qqs)
     ws0, _, _, _, _ = compute_window(now, 0, live, settings)
     k = math.floor((lo_need - ws0) / timedelta(days=7))
     windows = []
@@ -2781,7 +2847,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
         capw[(a, b)] = 1 + nres
         src = None if not u else {"official": "measured"}.get(cal["source"], cal["source"])
         for r in recs[bisect.bisect_left(tss, a):bisect.bisect_left(tss, b)]:
-            if pps <= r["ts"] < ppe or ps <= r["ts"] < pe:
+            if pps <= r["ts"] < ppe or ps <= r["ts"] < pe or qqs <= r["ts"] < qqe:
                 r["w"] = 1 / u if u else None  # weekly limits for now; turned into % of the period's capacity below
         if b <= ps:
             continue  # a window of the previous period only: its rate was needed, its row is not shown
@@ -2802,6 +2868,7 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
 
     cap_std, cap = capacity_of(ps, pe)
     pcap_std, pcap = capacity_of(pps, ppe) if prev else (0.0, 0.0)
+    qcap = capacity_of(qqs, qqe)[1] if qqe > qqs else 0.0
     limit_pts = sum(r["cost"] * r["w"] for r in cur) if all(r.get("w") is not None for r in cur) else None
     for r in recs:  # every percentage of the page is of the period's capacity (the owner's choice, 2026-10-09)
         if r.get("w") is None:
@@ -2810,6 +2877,8 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
             r["w"] *= 100 / cap
         elif pcap and pps <= r["ts"] < ppe:
             r["w"] *= 100 / pcap
+        elif qcap and qqs <= r["ts"] < qqe:
+            r["w"] *= 100 / qcap
     have_w = all(r.get("w") is not None for r in cur)
 
     def pts(rs):
@@ -2961,6 +3030,12 @@ def build_period(conn, ps, pe, now, live, settings, pricer, ptype, prev=None, ex
     extras = {"compare": cmp_, "pace": pace_line(cmp_), "trend_weeks": trend_real(tw) if real_money else tw,
               "model_path": funds_path(cur, ps, pe, now, lambda r: r["model"], lambda r: r.get("w")),
               "project_colors": project_colors(conn, names), "account": account_block(conn, af, settings)}
+    # the two periods before this one, laid on its days for the comparison lines (2026-10-24)
+    d0 = ps.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_offs = [(d0 + timedelta(days=i) - ps, d0 + timedelta(days=i + 1) - ps) for i in range(len(days))]
+    extras["earlier"] = [earlier_span(k_, [r for r in recs[bisect.bisect_left(tss, a_):bisect.bisect_left(tss, b_)] if showr(r)], a_, b_, names,
+                                      lambda r: r["cost"] * r["w"] if r.get("w") is not None else None, day_offs, settings.get("group_of"))
+                         for k_, a_, b_ in ((1, pps, ppe), (2, qqs, qqe)) if b_ > a_]
     if settings.get("group_of"):
         fvis = [r for r in cur_all if showr(r)]
         extras["funds"] = funds_block(fvis, [r for r in recs if pps <= r["ts"] < min(ppe, now) and showr(r)] if prev else [],
@@ -3051,10 +3126,12 @@ def view_data(conn, ptype, now, live, settings, pricer, offset=0, from_j=None, t
         return build_monthly(conn, now, offset, live, settings, pricer)
     if ptype in ("day", "shamsi_week", "shamsi_month"):
         a, b, prev = period_bounds(ptype, now, offset)
-        return build_period(conn, a, b, now, live, settings, pricer, ptype, prev=prev, extra={"offset": offset})
+        return build_period(conn, a, b, now, live, settings, pricer, ptype, prev=prev, extra={"offset": offset},
+                            prev2=period_bounds(ptype, now, offset + 1)[2])
     if ptype == "custom":
         a, b, prev = custom_bounds(from_j, to_j)
-        return build_period(conn, a, b, now, live, settings, pricer, "custom", prev=prev, extra={"from": from_j, "to": to_j})
+        return build_period(conn, a, b, now, live, settings, pricer, "custom", prev=prev, extra={"from": from_j, "to": to_j},
+                            prev2=(prev[0] - (b - a), prev[0]))
     raise ValueError(f"unknown period type {ptype!r}")
 
 
@@ -3101,6 +3178,10 @@ def system_view(public):
     if v.get("only_projects"):
         v["only_projects"] = [None] * len(v["only_projects"])
     v["compare"] = None
+    for e in v.get("earlier") or []:
+        if e:
+            e["projects"] = {}
+            e.pop("groups", None)
     v["project_colors"] = {}
     for w in v.get("trend_weeks") or []:
         w["by_project"] = {}
