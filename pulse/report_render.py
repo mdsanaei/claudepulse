@@ -2017,7 +2017,17 @@ CMP_CSS = """<style>
 .s5{background:var(--s5)}.s6{background:var(--s6)}.s7{background:var(--s7)}.s8{background:var(--s8)}.s9{background:var(--s9)}.s10{background:var(--s10)}
 .lc .ep{position:absolute;width:9px;height:9px;border-radius:50%;transform:translate(-50%,50%);box-shadow:0 0 0 2px var(--surface);pointer-events:none}
 .lc .el{position:absolute;margin-left:10px;transform:translateY(50%);font-size:.76rem;line-height:1.2;white-space:nowrap;pointer-events:none}
-.lc .el span{color:var(--muted)}
+.lc .el span{color:var(--muted)}.lc .el bdi{font-weight:600}
+details.ppk{position:relative}details.ppk summary{list-style:none;cursor:pointer;font-size:.82rem;line-height:1.5;padding:3px 13px;border-radius:999px;border:1px solid var(--tb-line);background:var(--surface);color:var(--tb-ink);white-space:nowrap}
+details.ppk summary::-webkit-details-marker{display:none}details.ppk summary:hover{background:var(--tb-hover)}details.ppk[open] summary{border-color:var(--tb-on)}
+details.ppk summary b{font-weight:600}
+.ppm{position:absolute;right:0;top:calc(100% + 4px);z-index:8;width:min(21em,86vw);max-height:min(62vh,460px);overflow:auto;padding:8px;background:var(--surface);border:1px solid var(--tb-line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.18)}
+.ppm .ppb{display:flex;flex-wrap:wrap;gap:5px;margin:0 0 6px;padding-bottom:7px;border-bottom:1px solid var(--grid)}
+.ppm .ppb button{font:inherit;font-size:.78rem;padding:2px 11px;border-radius:999px;border:1px solid var(--tb-line);background:var(--surface);color:var(--tb-ink);cursor:pointer}
+.ppm .ppb button:hover{background:var(--tb-hover)}
+.ppm label{display:flex;align-items:center;gap:7px;padding:4px 4px;border-radius:6px;font-size:.84rem;cursor:pointer}.ppm label:hover{background:var(--tb-hover)}
+.ppm label .dot{margin:0}.ppm label bdi{flex:1;min-width:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ppm label small{color:var(--muted);font-size:.74rem;white-space:nowrap}.ppm label.ppo{margin-top:4px;border-top:1px solid var(--grid);border-radius:0;padding-top:7px;color:var(--ink2)}
 .lc .now{position:absolute;top:0;bottom:0;border-left:1.5px dashed var(--axis);pointer-events:none}
 .lc .now span{position:absolute;top:-19px;right:4px;font-size:.7rem;color:var(--muted);white-space:nowrap}.lc .now.r span{right:auto;left:4px}
 .lc .hz{position:absolute;top:0;bottom:0;z-index:2}.lc .hz:hover{background:rgba(128,128,128,.12)}
@@ -2370,10 +2380,12 @@ def models_section_html(D, models, projects, pc, rate, sysv, pct, note_extra="")
     if not models:
         return ""
     mrows, mnote = models_by_project_html(models, projects, pc, rate, sysv)
-    views = [("m", "مدل", mrows)]
+    # the buttons say what a bar is (2026-10-24: «به تفکیک: مدل | پروژه» did not say it, and the owner asked for the second
+    # view, each project split by model, not seeing that it was there)
+    views = [("m", "هر مدل", mrows)]
     if not sysv:
-        views.append(("p", "پروژه", projects_by_model_html(projects, models, rate)))
-    return (f'<section id="models"><h2>سهم مدل‌ها</h2><p class="lede">{mnote}{note_extra}</p>{_vtoggle(views)}'
+        views.append(("p", "هر پروژه", projects_by_model_html(projects, models, rate)))
+    return (f'<section id="models"><h2>سهم مدل‌ها</h2><p class="lede">{mnote}{note_extra}</p>{_vtoggle(views, "یک نوار برای")}'
             f'{_lost_line(D, pct)}</section>')
 
 
@@ -2516,30 +2528,17 @@ def _funds_html(D, ctx):
     if fser and FP.get("n", 0) >= 2:
         fpct = pct and FP.get("has_pct")
         k = "pct" if fpct else "usd"
-        # the ten projects with the most usage in the span each have a line of their own colour (2026-10-22, the owner's
-        # request; four until then): the four of the tab's colours keep theirs, the next six take s5 … s10
-        fv = lambda key: (fser[key][k] or fser[key]["usd"])
-        mine = [x for x in top if x in fser and slots[x] != "so" and fv(x)[-1] > 0]
-        mine += sorted((x for x in fser if x not in mine and fv(x)[-1] > 0), key=lambda x: -fv(x)[-1])[:FCUM_LINES - len(mine)]
-        extra = iter(f"s{i}" for i in range(5, FCUM_LINES + 1))
-        flines = [(names_of.get(x, x), slots[x] if slots[x] != "so" else next(extra), fv(x)) for x in mine]
-        other, on = None, []
-        for key in [x for x in fser if x not in mine]:
-            v = fv(key)
-            other = v if other is None else [x + y for x, y in zip(other, v)]
-            on.append(key)
-        oname = None
-        if other is not None and other[-1] > 0:
-            oname = "سایر پروژه‌ها" if len(on) > 1 else names_of.get(on[0], on[0])
-            flines.append((oname, "so", other))
-        mset = set(mine)
-        fearly = cmp_lines(D, "groups", fpct, lambda key: names_of.get(key, key) if key in mset else oname)
-        nmine = {4: "چهار", 5: "پنج", 6: "شش", 7: "هفت", 8: "هشت", 9: "نه", 10: "ده"}.get(len(mine), fa(len(mine)))
+        # every project with usage in the span can be drawn, the PATH_SHOW with the most at first and the rest as one grey
+        # line (2026-10-24, the owner's request; until then the ten with the most, 2026-10-22, and four before that): the four
+        # of the tab's colours keep theirs, the others take s5 … s10 in turn
+        fv = {key: (s[k] or s["usd"]) for key, s in fser.items()}
+        fpick = _projects_pick(fv, lambda x: names_of.get(x, x), lambda x: slots.get(x, "so"), cmp_lines(D, "groups", fpct, lambda key: key), fpct)
         flede = ((f"درصد از ظرفیت {CW()}" if fpct else f"{VAL()} (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
                  "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود."
-                 + (f" {nmine} پروژهٔ پرمصرف‌تر رنگ خود را دارند و {fa(len(on))} پروژهٔ دیگر یک خط خاکستری «سایر پروژه‌ها»اند." if len(on) > 1 and other[-1] > 0 else ""))
-        fcum = _path_chart("fcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", flede, flines, T(FP["start"]), T(FP["end"]), ctx["pend"],
-                           FP["step_hours"], FP["n"], fpct, fmt if fpct else (lambda v: usd(v or 0)), lat=False, keep=True, earlier=fearly)
+                 + (_pick_note(fpick) if fpick else ""))
+        fcum = _path_chart("fcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", flede, [], T(FP["start"]), T(FP["end"]), ctx["pend"],
+                           FP["step_hours"], FP["n"], fpct, fmt if fpct else (lambda v: usd(v or 0)), lat=False, keep=True,
+                           pick=fpick) if fpick else ""
     else:
         fcum = ""
     out = fcum + (f'<section id="funds"><!--keep--><h2>سهم هر پروژه از مصرف</h2><p class="lede">{" ".join(lines)}</p>{lg}{bars}{table}{note}<!--/keep--></section>')
@@ -2632,25 +2631,49 @@ def _cum_html(D, C, pc, pctc, F, a, upto, pend):
     if not ser or C["n"] < 2:
         return ""
     k = "pct" if pctc else "usd"
-    lines, other, on = [], None, 0
-    for n, s in ser.items():
-        v = s[k] or s["usd"]
-        c = _slot(n, pc, D)
-        if c == "so":
-            other = v if other is None else [x + y for x, y in zip(other, v)]
-            on += 1
-            continue
-        lines.append((n, c, v))
-    oname = None
-    if other is not None:
-        oname = "سایر پروژه‌ها" if on > 1 else [n for n in ser if _slot(n, pc, D) == "so"][0]
-        lines.append((oname, "so", other))
-    own = {nm for nm, c, _ in lines if c != "so"}
-    early = cmp_lines(D, "projects", pctc, lambda key: key if key in own else oname if _slot(key, pc, D) == "so" else None)
+    vals = {n: s[k] or s["usd"] for n, s in ser.items()}
+    pick = _projects_pick(vals, lambda n: n, lambda n: _slot(n, pc, D), cmp_lines(D, "projects", pctc, lambda key: key), pctc)
+    if not pick:
+        return ""
     lede = ((f"درصد از ظرفیت {CW()}" if pctc else f"{VAL()} (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
-            "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود.")
-    return _path_chart("pcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", lede, lines, a, upto, pend, C["step_hours"], C["n"], pctc, F,
-                       earlier=early)
+            "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود."
+            + _pick_note(pick))
+    return _path_chart("pcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", lede, [], a, upto, pend, C["step_hours"], C["n"], pctc, F, pick=pick)
+
+
+def _projects_pick(vals, name, base, early, pctc):
+    """path_pick for the projects of a path chart: `vals` {key: cumulative values}, `name(key)` its name, `base(key)` the
+    colour it wears in the rest of the page ("so" for none), `early` cmp_lines keyed by key. Projects with no usage in the
+    span are left out of the choice; their earlier usage goes into the grey line."""
+    keys = sorted((x for x in vals if vals[x][-1] > 0), key=lambda x: (-vals[x][-1], name(x)))
+    fixed = [base(x) for x in keys]
+    # the colours the page does not give a project of its own, in turn, so each chosen line has a colour of its own (s1 … s10)
+    free = [f"s{i}" for i in range(1, FCUM_LINES + 1) if f"s{i}" not in fixed] or [f"s{i}" for i in range(5, FCUM_LINES + 1)]
+    cols, j = [], 0
+    for c in fixed:
+        if c == "so":
+            c, j = free[j % len(free)], j + 1
+        cols.append(c)
+    ks = set(keys)
+    rest = {}
+    for k, _, acc in early:
+        vs = [v for key, v in acc.items() if key not in ks]
+        if vs:
+            rest[k] = _psum(vs)
+    return path_pick([(name(x), c, vals[x], {k: acc[x] for k, _, acc in early if x in acc}) for x, c in zip(keys, cols)],
+                     rest, {k: sh for k, sh, _ in early}, "سایر پروژه‌ها", "pct" if pctc else "usd")
+
+
+def _pick_note(pick):
+    """The lede's sentence on which projects a path chart draws at first and how to choose others."""
+    n, d = len(pick["items"]), pick["def"]
+    if n < 2:
+        return ""
+    if n > d:
+        return (f" {fa(d)} پروژهٔ پرمصرف‌تر رنگ خود را دارند و " + ("پروژهٔ دیگر خاکستری است" if n - d == 1 else
+                f"{fa(n - d)} پروژهٔ دیگر روی هم یک خط خاکستری «سایر پروژه‌ها»اند")
+                + "؛ با دکمهٔ «پروژه‌ها» در بالای نمودار می‌توان پروژه‌های دیگری را برگزید.")
+    return " با دکمهٔ «پروژه‌ها» در بالای نمودار می‌توان پروژه‌هایی را از نمودار برداشت تا بقیه درشت‌تر دیده شوند."
 
 
 def _xticks(a, pend, X):
@@ -2788,13 +2811,17 @@ def cmp_lines(D, kind, pctc, line_of):
     return out
 
 
-def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=True, keep=False, earlier=()):
+def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=True, keep=False, earlier=(), pick=None):
     """A section with cumulative lines (name, colour slot, running totals at the end of each bucket of `step_h` hours from
     `a`), drawn as an SVG with non-scaling strokes inside an HTML frame, with end labels pushed apart, a «اکنون» line and
     hover bands. Used by «مسیر مصرف پروژه‌ها» (pcum), on the central report its projects tab's own (fcum, 2026-10-10), and
     «مسیر مصرف مدل‌ها» (mcum, 2026-10-12). `earlier` (cmp_lines): the same lines in the spans before, laid on this one's
     start, drawn when the comparison is on (2026-10-24).
+    `pick` (path_pick): the lines are chosen in the page, the first PATH_SHOW drawn at first and the rest summed into one
+    grey line; `lines` and `earlier` are then made from it, and PP_JS draws the chart again for another choice.
     `keep`: the text is about projects, not systems, so the central server must not swap the word."""
+    if pick:
+        lines, earlier = _pick_lines(pick, set(range(pick["def"])), True)
     if not lines or n < 2:
         return ""
     step = dt.timedelta(hours=step_h)
@@ -2840,8 +2867,9 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
             if over > 0:
                 for r in labels:
                     r[0] -= over
-            ends = "".join(f'<span class="el" style="left:{xe:.2f}%;bottom:{y * 100:.2f}%">{bd}{esc(nm)}</bdi> <span dir="rtl">{F(v)}</span></span>'
-                           for y, nm, c, v in labels)
+            # each name in its line's colour (2026-10-24, the owner's request), the number beside it grey
+            ends = "".join(f'<span class="el" style="left:{xe:.2f}%;bottom:{y * 100:.2f}%;color:var(--{c})">{bd}{esc(nm)}</bdi> '
+                           f'<span dir="rtl">{F(v)}</span></span>' for y, nm, c, v in labels)
             return grid + ends
         # «اکنون» above the plot, on the side of the line away from the end labels (2026-10-10: on top of the highest label it hid
         # the name), and on the right only near the start, where the left would run into the axis
@@ -2865,8 +2893,9 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
                             row += f" · {fa(int(k), 0)} {CW()} قبل {F(cmp_at(pts, el1))}"
                     rows.append(row)
                 return f"تا {jfull(t1)}، ساعت {hm(t1)}\n" + "\n".join(rows)
-            hz += f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%" {cmp_tips(have, tip)}></div>'
-        return (f'<div class="pl">{cmp_blocks(have, state)}{xs}<div class="sc" style="{sty}"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" '
+            hz += (f'<div class="hz" style="left:{X(t0) * 100:.2f}%;width:{max((X(t1) - X(t0)) * 100, 0.3):.2f}%"'
+                   + (f' data-e="{e}"' if pick else "") + f' {cmp_tips(have, tip)}></div>')
+        return (f'<div class="pl"' + (f' data-span="{span:.0f}"' if pick else "") + f'>{cmp_blocks(have, state)}{xs}<div class="sc" style="{sty}"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" '
                 f'aria-hidden="true">{paths}</svg>{dots}</div>{now}{hz}</div>')
     # no legend (2026-10-22, the owner: every line has its name at its end already)
     k0, k1 = ("<!--keep-->", "<!--/keep-->") if keep else ("", "")
@@ -2880,7 +2909,68 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
         tools = ""
     if earlier:
         tools += CMP_BAR_SLOT
-    return f'<section id="{sid}">{k0}{sec_head(esc(title), tools)}<p class="lede">{esc(lede)}</p>{chart}{k1}</section>'
+    pp = ""
+    if pick:
+        tools = _pick_html(pick, F) + tools
+        r = lambda v: [round(x, 5) for x in v]
+        js = {"it": [{"n": it["n"], "c": it["c"], "v": r(it["v"]), "e": {k: r(v) for k, v in it["e"].items()}} for it in pick["items"]],
+              "rest": {k: r(v) for k, v in pick["rest"].items()}, "eh": pick["eh"], "o": pick["other"], "def": pick["def"],
+              "sh": step_h, "n": n, "up": round((upto - a).total_seconds()), "pc": bool(pctc), "lat": lat, "cw": CW(), "f": pick["fmt"]}
+        pp = f' data-pp="{esc(json.dumps(js, ensure_ascii=False, separators=(",", ":")))}"'
+    return f'<section id="{sid}"{pp}>{k0}{sec_head(esc(title), tools)}<p class="lede">{esc(lede)}</p>{chart}{k1}</section>'
+
+
+PATH_SHOW = 8  # lines a path chart with a choice draws at first (2026-10-24, the owner's request: «پیش‌فرضش ۸ تای اول»)
+
+
+def path_pick(items, rest, eh, other, fmt):
+    """What _path_chart needs to let the page choose its lines (2026-10-24, the owner's request). `items`: [(name, colour,
+    cumulative values, {k: the earlier span's values})], largest first, only those with usage; `rest`: {k: the earlier span's
+    values of everything not in items}, which goes into the grey line; `eh`: {k: that span's step in hours}; `other`: the grey
+    line's name; `fmt`: "pct" or "usd", how PP_JS writes a number."""
+    if not items:
+        return None
+    return {"items": [{"n": n, "c": c, "v": v, "e": {str(k): x for k, x in e.items()}} for n, c, v, e in items],
+            "rest": {str(k): v for k, v in rest.items()}, "eh": {str(k): h for k, h in eh.items()}, "other": other,
+            "def": min(PATH_SHOW, len(items)), "fmt": fmt}
+
+
+def _psum(vs):
+    return [sum(x) for x in zip(*vs)]
+
+
+def _pick_lines(pick, sel, oth):
+    """The lines and earlier lines of a path chart for the chosen items `sel` (indexes), and the rest as one grey line when
+    `oth`. PP_JS does the same in the page."""
+    items = pick["items"]
+    lines = [(it["n"], it["c"], it["v"]) for i, it in enumerate(items) if i in sel]
+    acc = {k: {} for k in pick["eh"]}
+    for i, it in enumerate(items):
+        if i in sel:
+            for k, v in it["e"].items():
+                acc[k][it["n"]] = v
+    rest = [it for i, it in enumerate(items) if i not in sel]
+    if oth and rest:
+        on = pick["other"] if len(rest) > 1 else rest[0]["n"]
+        lines.append((on, "so", _psum([it["v"] for it in rest])))
+        for k in acc:
+            vs = [it["e"][k] for it in rest if k in it["e"]] + ([pick["rest"][k]] if k in pick["rest"] else [])
+            if vs:
+                acc[k][on] = _psum(vs)
+    return lines, [(k, pick["eh"][k], acc[k]) for k in pick["eh"] if acc[k]]
+
+
+def _pick_html(pick, F):
+    """The button «پروژه‌ها: ۸ از ۲۳» in a path chart's heading row, opening a list to tick the lines drawn (PP_JS)."""
+    items, d = pick["items"], pick["def"]
+    rows = "".join(f'<label><input type="checkbox" value="{i}"{" checked" if i < d else ""}><span class="dot {it["c"]}"></span>'
+                   f'<bdi>{esc(it["n"])}</bdi><small>{F(it["v"][-1])}</small></label>' for i, it in enumerate(items))
+    if len(items) > 1:
+        rows += f'<label class="ppo"><input type="checkbox" value="o" checked><span class="dot so"></span><span>{esc(pick["other"])}: هر چه تیک نخورده، روی هم</span></label>'
+    btns = (f'<button type="button" data-pp="top">{fa(d)} پرمصرف‌تر</button><button type="button" data-pp="all">همه</button>'
+            '<button type="button" data-pp="none">هیچ‌کدام</button>')
+    return (f'<details class="ppk"><summary>پروژه‌ها: <b>{fa(d)} از {fa(len(items))}</b></summary>'
+            f'<div class="ppm"><div class="ppb">{btns}</div>{rows}</div></details>')
 
 
 MCUM_CSS = """<style>
@@ -4046,6 +4136,67 @@ var u=URL.createObjectURL(new Blob(["﻿"+rows.join("\r\n")+"\r\n"],{type:"text/
 a.href=u;a.download=b.getAttribute("data-name")||"table.csv";document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(u)},2000)});
 })();</script>"""
 
+# A path chart's choice of lines (2026-10-24, the owner's request): the section's data-pp holds every line it may draw
+# (_path_chart, path_pick), and on a change of the ticks the chart's frames are drawn again the way _path_chart's plot() draws
+# them (grid, end labels and hover text once per comparison state, the paths, the dots), so the time axis and the comparison
+# keep working as they do. Not remembered: a new page starts with the PATH_SHOW largest.
+PP_JS = r"""<script>(function(){var FAD="۰۱۲۳۴۵۶۷۸۹",ST=["0","1","2","12"];
+function fa(n,d){var s=Number(n).toFixed(d||0),ng=s[0]==="-";if(ng)s=s.slice(1);var p=s.split(".");p[0]=p[0].replace(/\B(?=(\d{3})+(?!\d))/g,"٬");
+return (ng?"-":"")+p.join("٫").replace(/\d/g,function(c){return FAD[+c]})}
+function esc(t){return String(t).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}
+function nice(m){var r=m/4;if(!(r>0))return 1;var p=Math.pow(10,Math.floor(Math.log(r)/Math.LN10)),c=[1,2,5,10];for(var i=0;i<4;i++)if(c[i]*p>=r*0.999)return c[i]*p;return 10*p}
+function at(p,e){if(!p.length||e<=p[0][0])return 0;for(var i=1;i<p.length;i++){var a=p[i-1],b=p[i];if(e<=b[0])return b[0]>a[0]?a[1]+(b[1]-a[1])*(e-a[0])/(b[0]-a[0]):b[1]}return p[p.length-1][1]}
+function pts(sh,v,cut){var p=[[0,0]];for(var i=0;i<v.length;i++){var e=sh*3600*(i+1);if(e>=cut){p.push([cut,at(p.concat([[e,v[i]]]),cut)]);break}p.push([e,v[i]])}return p}
+function eff(s,hv){var o="";for(var i=0;i<s.length;i++)if(hv[s[i]])o+=s[i];return o||"0"}
+function sum(a){var o=a[0].slice();for(var j=1;j<a.length;j++)for(var i=0;i<o.length;i++)o[i]+=a[j][i];return o}
+function draw(sec){var P=JSON.parse(sec.getAttribute("data-pp")),sel={},oth=false,cnt=0;
+[].forEach.call(sec.querySelectorAll(".ppm input"),function(b){if(b.value==="o")oth=b.checked;else if(b.checked){sel[b.value]=1;cnt++}});
+var sb=sec.querySelector(".ppk summary b");if(sb)sb.textContent=fa(cnt)+" از "+fa(P.it.length);
+var F=P.f==="pct"?function(v){return fa(v,1)+"٪"}:function(v){return fa(v,v<10?2:0)+" دلار"};
+var L=[],acc={},rest=[],k;for(k in P.eh)acc[k]={};
+P.it.forEach(function(it,i){if(sel[i]){L.push([it.n,it.c,it.v]);for(var q in it.e)acc[q][it.n]=it.e[q]}else rest.push(it)});
+if(oth&&rest.length){var on=rest.length>1?P.o:rest[0].n;L.push([on,"so",sum(rest.map(function(x){return x.v}))]);
+for(k in acc){var vs=rest.filter(function(x){return x.e[k]}).map(function(x){return x.e[k]});if(P.rest[k])vs.push(P.rest[k]);if(vs.length)acc[k][on]=sum(vs)}}
+var hv={},cls={};for(k in acc)if(Object.keys(acc[k]).length)hv[k]=1;L.forEach(function(l){cls[l[0]]=l[1]});
+var bd=P.lat?'<bdi class="lat">':'<bdi dir="rtl">',up=P.up,sh=P.sh;
+[].forEach.call(sec.querySelectorAll(".pl[data-span]"),function(pl){var span=+pl.getAttribute("data-span");
+function X(t){return Math.max(0,Math.min(1,t/span))}
+var ep={};for(var q in hv){ep[q]=[];for(var nm in acc[q])ep[q].push([nm,pts(P.eh[q],acc[q][nm],span)])}
+var top0=0;L.forEach(function(l){l[2].forEach(function(v){if(v>top0)top0=v})});top0=top0||1;
+function ymx(es){var t=top0;for(var i=0;i<es.length;i++)(ep[es[i]]||[]).forEach(function(x){x[1].forEach(function(p){if(p[1]>t)t=p[1]})});var y=nice(t);return [Math.ceil(t/y-1e-9)*y,y]}
+var ys={},big=0;ST.forEach(function(s){ys[s]=ymx(eff(s,hv))[0];if(ys[s]>big)big=ys[s]});
+var sty=ST.map(function(s){return "--k"+s+":"+(big/ys[s]).toFixed(5)}).join(";");
+function Y(v){return (1000-v/big*1000).toFixed(1)}
+var ph="";Object.keys(ep).sort().reverse().forEach(function(q){ep[q].forEach(function(x){var d="M0 1000";x[1].slice(1).forEach(function(p){d+="L"+(p[0]/span*1000).toFixed(1)+" "+Y(p[1])});
+ph+='<path class="'+(cls[x[0]]||"so")+" e"+q+'" d="'+d+'"/>'})});
+L.forEach(function(l){var d="M0 1000";l[2].forEach(function(v,i){d+="L"+(X(Math.min(sh*3600*(i+1),up))*1000).toFixed(1)+" "+Y(v)});ph+='<path class="'+l[1]+'" d="'+d+'"/>'});
+var xe=(X(up)*100).toFixed(2),dots="";L.forEach(function(l){dots+='<span class="ep '+l[1]+'" style="left:'+xe+'%;bottom:'+(l[2][l[2].length-1]/big*100).toFixed(2)+'%"></span>'});
+function state(es){var r=ymx(es),ym=r[0],st=r[1],g="",m=Math.round(ym/st);
+for(var i=0;i<=m;i++){var b=(i*st/ym*100).toFixed(2);g+='<div class="gl'+(i?"":" z")+'" style="bottom:'+b+'%"></div><span class="yl" style="bottom:'+b+'%">'+fa(i*st,st<1?1:0)+(P.pc?"٪":"")+"</span>"}
+var lb=L.map(function(l){var v=l[2][l[2].length-1];return [v/ym,l[0],l[1],v]}).sort(function(a,b){return a[0]-b[0]||(a[1]<b[1]?-1:a[1]>b[1]?1:0)});
+for(var j=1;j<lb.length;j++)lb[j][0]=Math.max(lb[j][0],lb[j-1][0]+0.045);
+var ov=lb.length?lb[lb.length-1][0]-1:0;if(ov>0)lb.forEach(function(x){x[0]-=ov});
+lb.forEach(function(x){g+='<span class="el" style="left:'+xe+'%;bottom:'+(x[0]*100).toFixed(2)+'%;color:var(--'+x[2]+')">'+bd+esc(x[1])+'</bdi> <span dir="rtl">'+F(x[3])+"</span></span>"});return g}
+var gr={},od=[];ST.forEach(function(s){var e=eff(s,hv);if(!gr[e]){gr[e]=[];od.push(e)}gr[e].push(s)});
+[].forEach.call(pl.querySelectorAll(":scope>.cv"),function(c){c.remove()});
+pl.insertAdjacentHTML("afterbegin",od.map(function(e){return '<div class="cv" data-cs="'+gr[e].join(" ")+'">'+state(e)+"</div>"}).join(""));
+var sc=pl.querySelector(".sc");sc.setAttribute("style",sty);sc.querySelector("svg").innerHTML=ph;
+[].forEach.call(sc.querySelectorAll(".ep"),function(x){x.remove()});sc.insertAdjacentHTML("beforeend",dots);
+[].forEach.call(pl.querySelectorAll(".hz[data-e]"),function(h){if(h._h===undefined)h._h=h.getAttribute("data-tip").split("\n")[0];
+var e=+h.getAttribute("data-e"),el1=Math.min(sh*3600*(e+1),up);
+function tip(es){return h._h+"\n"+L.map(function(l){return [l[2][e],l[0]]}).sort(function(a,b){return b[0]-a[0]||(a[1]<b[1]?1:a[1]>b[1]?-1:0)}).map(function(x){
+var row=x[1]+": "+F(x[0]);es.replace("0","").split("").forEach(function(q){var p=null;(ep[q]||[]).forEach(function(y){if(y[0]===x[1])p=y[1]});
+if(p)row+=" · "+fa(+q,0)+" "+P.cw+" قبل "+F(at(p,el1))});return row}).join("\n")}
+h.setAttribute("data-tip",tip("0"));ST.slice(1).forEach(function(s){var es=eff(s,hv);if(es!=="0")h.setAttribute("data-tip-"+s,tip(es));else h.removeAttribute("data-tip-"+s)})})})}
+document.addEventListener("change",function(e){var t=e.target,sec=t.closest&&t.closest(".ppm")&&t.closest("section[data-pp]");if(sec)draw(sec)});
+document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest(".ppm button[data-pp]");
+if(b){var sec=b.closest("section[data-pp]"),d=JSON.parse(sec.getAttribute("data-pp")).def,w=b.getAttribute("data-pp");
+[].forEach.call(sec.querySelectorAll(".ppm input"),function(x){if(x.value!=="o")x.checked=w==="all"||(w==="top"&&+x.value<d)});draw(sec);return}
+[].forEach.call(document.querySelectorAll("details.ppk[open]"),function(x){if(!x.contains(e.target))x.open=false})});
+document.addEventListener("keydown",function(e){if(e.key==="Escape")[].forEach.call(document.querySelectorAll("details.ppk[open]"),function(x){x.open=false})});
+})();</script>"""
+
+
 TAB_JS = r"""<script>(function(){
 var bar=document.querySelector(".tabbar");if(!bar)return;
 var tabs=[].slice.call(bar.querySelectorAll("a[data-tab]")),panes=[].slice.call(document.querySelectorAll(".tabp"));
@@ -4184,7 +4335,7 @@ def tabify(page, D):
         bar.append(f'<a href="#tab-{k}" data-tab="{k}" role="tab">{t}</a>')
         panes.append(f'<div class="tabp" id="pane-{k}" data-tab="{k}" role="tabpanel"><h2 class="tabh">{t}</h2>{pre.get(k, "")}{body}</div>')
     bar.append('<a href="#tab-all" data-tab="all" role="tab" class="all" title="همهٔ زبانه‌ها در یک صفحه، برای چاپ یا جست‌وجو">همه</a>')
-    tabs = f'<nav class="tabbar" role="tablist" aria-label="موضوع‌های گزارش">{"".join(bar)}</nav>{"".join(panes)}{TAB_JS}{VT_JS}'
+    tabs = f'<nav class="tabbar" role="tablist" aria-label="موضوع‌های گزارش">{"".join(bar)}</nav>{"".join(panes)}{TAB_JS}{VT_JS}{PP_JS}'
     a, b = tp.inner
     out = page[:a] + "\n" + "\n".join(common) + "\n" + tabs + "\n" + page[b:]
     return out.replace("</head>", TAB_CSS + "</head>", 1)
