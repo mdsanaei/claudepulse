@@ -347,6 +347,43 @@ def usage_hint_html(D):
             f'<p><!--keep-->{body}<!--/keep--></p></div>')
 
 
+def outside_html(D):
+    """The note that the official number rose by more than this page's records explain (usage_engine.outside_rise,
+    2026-10-26): usage from another system on the account, a chat on claude.ai or Cowork. Shown on a window's page when at
+    least 3 points and a quarter of the rise came from elsewhere; locally it links the central report when this system
+    sends to one."""
+    if D.get("kind") in ("monthly", "period") or is_api(D):
+        return ""
+    VA = D.get("validity") or {}
+    O = VA.get("outside")
+    if not O or O["other_pts"] < 3 or O["other_pts"] < 0.25 * O["rise_pts"]:
+        return ""
+    central = bool(D.get("central"))
+    n1 = lambda x: fa(x, 0 if round(x, 1) == int(x) else 1)
+    lat = lambda x: f'<bdi class="lat" dir="ltr">{x}</bdi>'
+    mine = "سیستم‌های متصل به مرکز" if central else "همین رایانه"
+    where = (("سیستمی که به مرکز وصل نیست، " if central else "سیستم دیگری که با همین حساب کار می‌کند، نشست‌های ابری که هنوز خوانده نشده‌اند، ")
+             + f"گفت‌وگوهای {lat('claude.ai')} یا {lat('Cowork')}")
+    t0, t1 = T(O["from"]), T(O["to"])
+    L = O["largest"]
+    a, b = T(L["from"]), T(L["to"])
+    body = (f"عدد رسمی این پنجره از {P(O['start_percent'])} در {jfull(t0)} ساعت {hm(t0)} به {P(O['end_percent'])} در {jfull(t1)} ساعت {hm(t1)} رسید"
+            + ("" if O["end_percent"] - O["start_percent"] == O["rise_pts"] else f"، که با بازنشانی میانهٔ هفته در جمع {n1(O['rise_pts'])} واحد است")
+            + ". "
+            f"مصرف ثبت‌شدهٔ {mine}، با ضریب تبدیل همین پنجره، حدود {n1(max(O['explained_pts'], 0))} واحد از آن را توضیح می‌دهد؛ "
+            f"حدود {n1(O['other_pts'])} واحد دیگر از مصرفی است که در این ثبت‌ها نیست: {where}.")
+    if L["other_pts"] >= 1:
+        body += (f" بیشترینش میان {jfull(a)} ساعت {hm(a)} و {jfull(b)} ساعت {hm(b)} بود: عدد رسمی از {P(L['start_percent'])} به {P(L['actual'])} رسید "
+                 f"و سهم ثبت‌های {mine} از آن {n1(max(L['explained_pts'], 0))} واحد بود.")
+    body += (" ضریب تبدیل همهٔ عدد رسمی را به همین ثبت‌ها نسبت می‌دهد، پس درصد هر پروژه از سقف در این صفحه بیش از واقع است؛ "
+             "نسبت پروژه‌ها به یکدیگر درست است.")
+    link = ""
+    if VA.get("central_url") and not central:
+        link = (f' سهم هر سیستم در <a href="{esc(VA["central_url"])}/" target="_blank" rel="noopener">گزارش مرکزی</a> پیداست.')
+    return (f'<div class="callout hidden-note" role="note"><p class="vl">مصرف بیرون از این ثبت‌ها</p>'
+            f'<h2>حدود {fa(O["other_pts"], 0)} واحد از عدد رسمی از جای دیگری آمده است</h2><p>{body}{link}</p></div>')
+
+
 def capacity_html(D):
     """The note that this week or period has more than its standard capacity, because a free reset of the weekly limit was
     used in it (2026-10-09). Nothing when the capacity is the standard one."""
@@ -1422,7 +1459,7 @@ def _report_page(D):
     rep["@@WBAR@@"] = window_bar(ws, we, gen, "پنجره", "مانده تا بازنشانی", TZ, reset=g["RS_AT"], usage=week_usage(g, D),
                                  b_exact=dt.datetime.strptime(D["window"]["end"], "%Y-%m-%d %H:%M:%S"))
     rep["@@OLDBOX@@"] = problems_box_html(D, crate)
-    rep["@@HIDDEN@@"] = usage_hint_html(D) + money_html(D) + capacity_html(D) + hidden_html(D)
+    rep["@@HIDDEN@@"] = usage_hint_html(D) + outside_html(D) + money_html(D) + capacity_html(D) + hidden_html(D)
     rep["@@XLINKS@@"] = xlinks_html(D, "report")
     rep["@@EFFCSS@@"] = EFF_CSS
     rep["@@COPYJS@@"] = COPY_JS

@@ -2953,11 +2953,41 @@ def subscription_block(segs, assumed, cost, consumed, capacity, api_value, attri
     return b
 
 
+def outside_rise(bt):
+    """How much of the official number's rise across the window's back-tested pairs this ledger's records explain, and how
+    much came from usage it does not hold (another system on the account, a chat on claude.ai, Cowork), 2026-10-26: the
+    owner saw the number rise by more than ten points while this system had spent almost nothing. Summed over the pairs, the
+    rounding of each official number cancels out but for the first and the last. The rate of each pair is this ledger's
+    own, which other systems' usage before it already lowers, so the part from elsewhere is if anything understated."""
+    rows = [r for r in bt if "error_pts" in r]
+    if not rows:
+        return None
+    rise = sum(r["actual"] - r["start_percent"] for r in rows)
+    mine = sum(r["predicted"] - r["start_percent"] for r in rows)
+    big = max(rows, key=lambda r: r["actual"] - r["predicted"])
+    return {"from": rows[0]["from"], "to": rows[-1]["to"], "start_percent": rows[0]["start_percent"], "end_percent": rows[-1]["actual"],
+            "rise_pts": round(rise, 1), "explained_pts": round(mine, 1),
+            "other_pts": round(rise - mine, 1),
+            "largest": {"from": big["from"], "to": big["to"], "start_percent": big["start_percent"], "actual": big["actual"],
+                        "explained_pts": round(big["predicted"] - big["start_percent"], 1),
+                        "other_pts": round(big["actual"] - big["predicted"], 1)}}
+
+
+def central_url():
+    """The central report this system sends to (data/central.json, made by central_sync.py --setup), or None."""
+    try:
+        with open(os.path.join(ROOT, "data", "central.json"), encoding="utf-8") as f:
+            return (json.load(f).get("url") or "").rstrip("/") or None
+    except Exception:
+        return None
+
+
 def validity_block(cal, settings, pricer):
     bt = [r for r in cal["backtest"] if "error_pts" in r]
     return {"systems_included": [system_name(settings)],
             "backtest": cal["backtest"],
             "backtest_mean_abs_error_pts": round(sum(abs(r["error_pts"]) for r in bt) / len(bt), 2) if bt else None,
+            "outside": outside_rise(cal["backtest"]), "central_url": central_url(),
             "observations": cal["observations"], "resets": resets_public(cal["resets"]),
             "prices_source": pricer.source}
 
