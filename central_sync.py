@@ -212,11 +212,14 @@ def post(cfg, payload):
 
 def refresh(conn):
     """What the hourly run does to the ledger, without the reports: new log lines, the official number and the plan."""
-    live = eng.read_live_snapshot(fetch=eng.load_settings().get("fetch_usage", True))
+    settings = eng.load_settings()
+    live = eng.read_live_snapshot(fetch=settings.get("fetch_usage", True))
+    cloud = eng.fetch_cloud(conn) if settings.get("fetch_cloud", True) else None
     conn.execute("BEGIN IMMEDIATE")
     try:
         stats = {}
         eng.ingest(conn, stats)
+        eng.store_cloud(conn, cloud, stats)
         if live:
             eng.record_snapshot(conn, live)
         eng.record_account(conn, eng.read_account())
@@ -410,6 +413,8 @@ def main(argv=None):
     summary = (", ".join(f"{k} {v}" for k, v in sent.items() if v) or "nothing new") + (f"; {nb / 1024:.1f} KB sent" if nb else "")
     if eng.FETCH_STATUS[0] not in (None, "skip"):
         summary += f"; official number fetched: {eng.FETCH_STATUS[0]}"
+    if eng.CLOUD_STATUS[0]:
+        summary += f"; cloud sessions fetched: {eng.CLOUD_STATUS[0]}"
     eng.log_line(f"{stamp} central sync{' (dry run)' if a.dry_run else ''}: {summary} in {time.time() - t0:.1f}s")
     say(summary)
     return 0

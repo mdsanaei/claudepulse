@@ -76,7 +76,8 @@ def main(argv=None):
     w, o, e, t = data["window"], data["official"], data["estimate"], data["technical"]
     eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} ok {dt:.1f}s window={w['start']}..{w['end']} new_responses={t['responses_added']} "
                  f"updated={t['responses_updated']} official={o['percent']} estimate={e['now_pct']} "
-                 f"alerts={[x['kind'] for x in data['alerts']]}" + (f" fetch={eng.FETCH_STATUS[0]}" if eng.FETCH_STATUS[0] not in (None, 'skip') else ""))
+                 f"alerts={[x['kind'] for x in data['alerts']]}" + (f" fetch={eng.FETCH_STATUS[0]}" if eng.FETCH_STATUS[0] not in (None, 'skip') else "")
+                 + (f" cloud={eng.CLOUD_STATUS[0]} +{t.get('cloud_added', 0)}" if eng.CLOUD_STATUS[0] else ""))
     lines = [
         f"Window: {w['start']} -> {w['end']}  ({w['source']}, {w['hours_left']} h left)",
         f"Official: {o['percent']}%  (fetched {o['fetched_at']})   Estimate now: {e['now_pct']}%",

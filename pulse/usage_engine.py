@@ -31,6 +31,11 @@ USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 FETCHED_FILE = os.path.join(ROOT, "data", "fetched-usage.json")  # the last number fetched, shaped like Claude Code's own cache
 FETCH_EVERY_MIN = 15
 FETCH_STATUS = [None]  # what the last read_live_snapshot(fetch=True) did, for the run log
+# Claude Code's cloud sessions (claude.ai/code, the phone app), read with the same sign-in (fetch_cloud, 2026-10-26)
+CLOUD_API = "https://api.anthropic.com"
+CLOUD_BETA = "ccr-byoc-2025-07-29"
+CLOUD_BUDGET_S = 120  # at most this long fetching per run; the sessions left over are fetched by the next one
+CLOUD_STATUS = [None]  # what the last fetch_cloud did, for the run log
 LEDGER = os.path.join(ROOT, "data", "usage-ledger.sqlite")
 # The version of the central sync (central_sync.py), sent with every push so the central server can show which systems run an
 # older copy; raise it whenever the sync changes in a way a system should pick up.
@@ -52,6 +57,7 @@ DEFAULT_SETTINGS = {
     "fallback_reset": {"weekday": "Tuesday", "hour": 17, "minute": 30},
     "system_name": "",
     "fetch_usage": True,
+    "fetch_cloud": True,
     "plans": [
         {"match": "max_20x", "name": "Max 20x", "monthly_usd": 200},
         {"match": "max_5x", "name": "Max 5x", "monthly_usd": 100},
@@ -1308,6 +1314,203 @@ def load_snapshots(conn, af=None):
     return [{k: v for k, v in snap_dict(*r).items() if k != "raw"} for r in conn.execute(
             "SELECT fetched_ms, window_start, window_end, percent, claude_code_share, raw, account FROM usage_snapshots ORDER BY fetched_ms")
             if af is None or af.ok(r[6])]
+
+
+# ---------------------------------------------------------------- cloud sessions (2026-10-26)
+def cloud_get(path, hdr, beta=True):
+    import urllib.request
+    req = urllib.request.Request(CLOUD_API + path, headers={**hdr, **({"anthropic-beta": CLOUD_BETA} if beta else {})})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def cloud_project(s):
+    """A cloud session's project: «ابر-» and the name of the repository it was started on, or «ابر» without one."""
+    for src in ((s.get("config") or {}).get("sources") or []):
+        url = (src.get("url") or "") if isinstance(src, dict) else ""
+        name = re.sub(r"\.git$", "", url.rstrip("/").rsplit("/", 1)[-1])
+        if name:
+            return "ابر-" + name
+    return "ابر"
+
+
+def fetch_cloud(conn):
+    """The Claude Code sessions that ran in Anthropic's cloud (claude.ai/code, started from the phone app or the site), whose
+    logs are on no system (the owner's request, 2026-10-26). Read with this system's own Claude Code sign-in, like
+    fetch_usage: the token is only read, an expired one is skipped. Sessions run elsewhere through Remote Control
+    (environment kind «bridge») are left out, since their system's own logs have them, and so is Cowork, which Claude counts
+    apart from Claude Code. A session is fetched whole again whenever its last event changed, at most every FETCH_EVERY_MIN
+    minutes and for CLOUD_BUDGET_S seconds a run. Returns what store_cloud writes, or None when nothing was tried."""
+    r = conn.execute("SELECT value FROM meta WHERE key='cloud_fetch'").fetchone()
+    state = json.loads(r[0]) if r else {}
+    now_ms = int(time.time() * 1000)
+    if now_ms - (state.get("tried_ms") or 0) < FETCH_EVERY_MIN * 60000:
+        return None
+    o = (load_json(CREDENTIALS, {}) or {}).get("claudeAiOauth") or {}
+    org = ((load_json(CONFIG, None) or {}).get("oauthAccount") or {}).get("organizationUuid")
+    if not o.get("accessToken") or not org or (o.get("expiresAt") or 0) < now_ms + 60000:
+        return None
+    hdr = {"Authorization": "Bearer " + o["accessToken"], "Content-Type": "application/json", "anthropic-version": "2023-06-01",
+           "x-organization-uuid": org, "User-Agent": "claudepulse/1"}
+    state["tried_ms"] = now_ms
+    seen = state.setdefault("seen", {})
+    got = {"state": state, "account": account_id(org), "sessions": []}
+    t0 = time.time()
+    try:
+        listed, cursor = [], None
+        while True:
+            j = cloud_get("/v1/code/sessions?limit=100&include_trigger_sessions=true&exclude_tags=-"
+                          + (f"&cursor={cursor}" if cursor else ""), hdr, beta=False)
+            listed += j.get("data") or []
+            cursor = j.get("next_cursor")
+            if not cursor or not j.get("data"):
+                break
+        todo = [s for s in listed if s.get("environment_kind") == "anthropic_cloud"
+                and not any("cowork" in t for t in (s.get("tags") or []))
+                and seen.get(s["id"]) != (s.get("last_event_at") or s.get("updated_at"))]
+        for s in sorted(todo, key=lambda s: s.get("created_at") or ""):
+            if time.time() - t0 > CLOUD_BUDGET_S:
+                break
+            evs, after = [], None
+            while True:
+                j = cloud_get(f"/v1/sessions/{s['id']}/events?limit=1000" + (f"&after_id={after}" if after else ""), hdr)
+                evs += j.get("data") or []
+                after = j.get("last_id")
+                if not j.get("has_more") or not after:
+                    break
+            got["sessions"].append((s, evs))
+        state["error"] = None
+        CLOUD_STATUS[0] = f"{len(got['sessions'])}/{len(todo)}"
+    except Exception as e:
+        state["error"] = CLOUD_STATUS[0] = f"{type(e).__name__}: {e}"[:200]
+    return got
+
+
+def cloud_rows(s, evs, account):
+    """One cloud session's events -> (response rows as parse_chunk makes them, ext of parse_details, first time). An event
+    holds the message as it began streaming, so its output_tokens is only what had been written by then (a few hundredths
+    of the real output in a long session): each turn's `result` event gives the true output per model since the process
+    started (modelUsage, reset when the container restarts: the first result of a process alone carries its
+    time_origin_ms, and the cumulative output falling means one too), and the turn's shortfall is shared out over its
+    responses of that model in proportion to what they show. Some responses never appear as events (a subagent's, now and
+    then): what the results count beyond the responses seen, kept as a running total over the whole session so a response
+    that turns up later cancels what was put down for it before, becomes one subagent row per turn and model. Checked on
+    2026-10-26 against every process of the owner's cloud sessions: most equal to the token, one 2 % above, and a few above
+    where a process ended without a result, whose responses the results never counted."""
+    sid, slug = s["id"], cloud_project(s)
+    src = "cloud:" + sid
+    rows, pend, origin = {}, {}, None
+    ext = {"uses": [], "results": [], "sev": []}
+    cols = {"inputTokens": (7,), "cacheReadInputTokens": (11,), "cacheCreationInputTokens": (9, 10)}
+
+    # per model: output by the process's last result; input and cache by finished processes' last results (done), by this
+    # process's last result (now), of every response so far (seen) and of the rows added for responses never seen (owed)
+    out_was, done, now, seen, owed = {}, {}, {}, {}, {}
+
+    def close(nm):
+        d = done.setdefault(nm, {})
+        for f, v in now.pop(nm, {}).items():
+            d[f] = d.get(f, 0) + v
+
+    for e in evs:
+        t = e.get("type")
+        if t == "result":
+            if e.get("time_origin_ms") is not None and e["time_origin_ms"] != origin:  # only a process's first result has it
+                origin, out_was = e["time_origin_ms"], {}
+                for nm in list(now):
+                    close(nm)
+            for mdl, mu in (e.get("modelUsage") or {}).items():
+                nm, mu = norm_model(mdl), mu or {}
+                ks = pend.get(nm) or []
+                cum_out = int(mu.get("outputTokens") or 0)
+                if cum_out < out_was.get(nm, 0):  # a restart that left no time_origin_ms
+                    out_was[nm] = 0
+                    close(nm)
+                extra = cum_out - out_was.get(nm, 0) - sum(rows[k][8] for k in ks)
+                out_was[nm] = cum_out
+                now[nm] = {f: int(mu.get(f) or 0) for f in cols}
+                rest = {"outputTokens": 0}
+                if extra > 0 and ks:
+                    shown = sum(rows[k][8] for k in ks)
+                    adds = [extra * rows[k][8] // shown if shown else extra // len(ks) for k in ks]
+                    adds[-1] += extra - sum(adds)
+                    for k, add in zip(ks, adds):
+                        rows[k][8] += add
+                elif extra > 0:
+                    rest["outputTokens"] = extra
+                dn, sn, ow = done.get(nm) or {}, seen.get(nm) or {}, owed.setdefault(nm, {})
+                for f in cols:
+                    rest[f] = max(0, dn.get(f, 0) + now[nm][f] - sn.get(f, 0) - ow.get(f, 0))
+                    ow[f] = ow.get(f, 0) + rest[f]
+                if any(rest.values()) and (e.get("timestamp") or e.get("created_at")):
+                    k = f"{src}@{e.get('uuid') or e.get('created_at')}|{nm}"
+                    rows[k] = [k, utc_str(e.get("timestamp") or e["created_at"]), slug, sid, 1, mdl, None,
+                               rest["inputTokens"], rest["outputTokens"], rest["cacheCreationInputTokens"], 0,
+                               rest["cacheReadInputTokens"], 0, 0, src, None, 0, None, None, account]
+            pend = {}
+            continue
+        m = e.get("message")
+        us = m.get("usage") if isinstance(m, dict) else None
+        ts = e.get("timestamp") or e.get("created_at")
+        if not ts:
+            continue
+        try:
+            ts = utc_str(ts)
+        except Exception:
+            continue
+        sub = bool(e.get("parent_tool_use_id"))
+        k = f"{m['id']}|{e.get('request_id') or ''}" if isinstance(m, dict) and m.get("id") else None
+        parse_details(e, ts, src, slug, sid, sub, k if isinstance(us, dict) else None, ext)
+        if t != "assistant" or not isinstance(us, dict) or not k:
+            continue
+        cc = us.get("cache_creation") or {}
+        w5, w1 = int(cc.get("ephemeral_5m_input_tokens") or 0), int(cc.get("ephemeral_1h_input_tokens") or 0)
+        if w5 + w1 == 0 and us.get("cache_creation_input_tokens"):
+            w5 = int(us["cache_creation_input_tokens"])
+        stu, otd = us.get("server_tool_use") or {}, us.get("output_tokens_details") or {}
+        row = [k, ts, slug, sid, 1 if sub else 0, m.get("model"), us.get("speed"), int(us.get("input_tokens") or 0),
+               int(us.get("output_tokens") or 0), w5, w1, int(us.get("cache_read_input_tokens") or 0),
+               int(stu.get("web_search_requests") or 0), int(stu.get("web_fetch_requests") or 0), src, None,
+               int(otd.get("thinking_tokens") or 0) if isinstance(otd, dict) else 0, None, None, account]
+        old = rows.get(k)
+        if old is None:
+            rows[k] = row
+            nm = norm_model(m.get("model"))
+            pend.setdefault(nm, []).append(k)
+            sn = seen.setdefault(nm, {})
+            for f, ix in cols.items():
+                sn[f] = sn.get(f, 0) + sum(row[i] for i in ix)
+        else:  # the same response again (a resumed session repeats its history): keep the largest of each figure
+            old[1] = min(old[1], ts)
+            for i in (7, 8, 9, 10, 11, 12, 13, 16):
+                old[i] = max(old[i], row[i])
+    return [tuple(r) for r in rows.values()], ext, min((r[1] for r in rows.values()), default=None)
+
+
+def store_cloud(conn, got, stats):
+    """Write what fetch_cloud brought into the ledger (inside the run's transaction)."""
+    if got is None:
+        return
+    n0, touched = conn.execute("SELECT count(*) FROM responses").fetchone()[0], set()
+    for s, evs in got["sessions"]:
+        rows, ext, first = cloud_rows(s, evs, got["account"])
+        if rows:
+            touched.add(s["id"])
+            c0 = conn.total_changes
+            conn.executemany(UPSERT, rows)
+            conn.execute("INSERT OR IGNORE INTO session_accounts VALUES (?,?,?)", (s["id"], first, got["account"]))
+            if conn.total_changes != c0 and (stats.get("min_new_ts") is None or first < stats["min_new_ts"]):
+                stats["min_new_ts"] = first
+        conn.executemany(TOOL_USE, ext["uses"])
+        conn.executemany(TOOL_RESULT, ext["results"])
+        conn.executemany(SESSION_EVENT, ext["sev"])
+        if s.get("title"):
+            conn.execute("INSERT OR REPLACE INTO session_titles VALUES (?,?,?)", (s["id"], "custom", s["title"]))
+        got["state"]["seen"][s["id"]] = s.get("last_event_at") or s.get("updated_at")
+    if touched:
+        mark_api(conn, touched)
+    conn.execute("INSERT OR REPLACE INTO meta VALUES ('cloud_fetch', ?)", (json.dumps(got["state"]),))
+    stats["cloud_added"] = conn.execute("SELECT count(*) FROM responses").fetchone()[0] - n0
 
 
 # ---------------------------------------------------------------- accounts (2026-10-07)
@@ -3486,12 +3689,14 @@ def run(weeks_ago=0, now_override=None, alerts=True, reports_dir=None, ledger=LE
     pricer = Pricer(load_prices())
     live = read_live_snapshot(fetch=now_override is None and settings.get("fetch_usage", True))
     conn = open_ledger(ledger)
+    cloud = fetch_cloud(conn) if now_override is None and settings.get("fetch_cloud", True) else None
     stats = {}
     mdata = None
     conn.execute("BEGIN IMMEDIATE")
     try:
         stats["limit_events_backfilled"] = backfill_limit_events(conn)
         ingest(conn, stats)
+        store_cloud(conn, cloud, stats)
         if live and now_override is None:
             record_snapshot(conn, live)
         if now_override is None:
