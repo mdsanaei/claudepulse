@@ -251,19 +251,144 @@ def systems():
     return sorted({p[:-len(MARK)] if p.endswith(MARK) else p for p in projects_all()})
 
 
-PLIST = {"stamp": None, "list": []}
+# ---------------------------------------------------------------- system groups (2026-11-19)
+# The owner asked for two systems that are one machine's work (e.g. PC-A and PC-B) to read as one system, «PC», in every
+# report, settable and reversible. A group is applied while a page is built, never to the ledger: the build's connection gets
+# temporary views of the five tables with a `project` column, which show each member's rows under the group's name (and its
+# left-out rows under «<group> · کنارگذاشته»), so every query of the engine and the efficiency analysis sees one system with
+# no change of theirs. The ledger keeps each system's rows as sent, so removing a group restores the pages at once. A page
+# limited to one member system (a viewer whose scope is that system, or `?s=PC-A` typed by hand) is built without the
+# grouping, so a viewer of one system still sees only that system. Kept in DIR/system-groups.json: {"groups": {name: [systems]}}.
+GROUPS_FILE = [None]
+GROUP_TABLES = ("responses", "tool_calls", "agent_runs", "session_events", "limit_events")
+GROUP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$")
+BUILD = threading.local()  # .groups: the {system: group} a build about to open its connection should read through
 
 
-def project_list():
-    """Every project of the central ledger as the report names it (cf.Resolver.sub: the name given on /projects, else
-    «SYS · پروژهٔ n»; the same name on two systems is one project), newest use first, for the picker «پروژه» (2026-10-10):
-    {id, key, name, systems, shown (the systems where it is not left out), last}. Kept until the next push or naming."""
+def load_groups():
+    """{group: [member systems]}, each system in one group at most, and only groups of two systems or more."""
+    raw = (eng.load_json(GROUPS_FILE[0], None) or {}).get("groups") or {}
+    out, seen = {}, set()
+    for g, ms in sorted(raw.items()):
+        ms = [m for m in dict.fromkeys(ms or []) if isinstance(m, str) and m and m not in seen and m != g]
+        if isinstance(g, str) and GROUP_NAME_RE.match(g) and len(ms) >= 2:
+            out[g] = ms
+            seen.update(ms)
+    return out
+
+
+def groups_stamp():
+    try:
+        return os.path.getmtime(GROUPS_FILE[0])
+    except (OSError, TypeError):
+        return None
+
+
+def member_of():
+    """{member system: its group}."""
+    return {m: g for g, ms in load_groups().items() for m in ms}
+
+
+def grouped(sy=None):
+    """Whether a page limited to `sy` (None: every system) is built with the groups: always, unless it is limited to one
+    member of a group."""
+    mo = member_of()
+    return bool(mo) and sy not in mo
+
+
+def gproj(p, mo):
+    """A ledger «project» (a system, or a system's left-out rows) as the groups show it."""
+    base, tail = (p[:-len(MARK)], MARK) if p.endswith(MARK) else (p, "")
+    return mo.get(base, base) + tail
+
+
+def shown_systems(sy=None):
+    """The systems a page limited to `sy` names: with the groups, each group once in place of its members."""
+    if not grouped(sy):
+        return systems()
+    mo = member_of()
+    return sorted({mo.get(s, s) for s in systems()})
+
+
+def group_views(conn, mo):
+    """Temporary views that shadow the tables with a `project` column on this connection only (an unqualified table name
+    finds the temp schema first), showing every member's rows under its group. rowid is kept as a last column for the
+    queries that read it."""
+    lit = lambda s: "'" + s.replace("'", "''") + "'"
+    case = "CASE project " + " ".join(f"WHEN {lit(p)} THEN {lit(gproj(p, mo))}" for m in mo for p in (m, m + MARK)) + " ELSE project END"
+    for t in GROUP_TABLES:
+        cols = [r[1] for r in conn.execute(f"PRAGMA main.table_info({t})")]
+        sel = ", ".join(f"{case} AS project" if c == "project" else c for c in cols)
+        conn.execute(f"DROP VIEW IF EXISTS temp.{t}")
+        conn.execute(f"CREATE TEMP VIEW {t} AS SELECT {sel}, rowid AS rowid FROM main.{t}")
+
+
+_mirror_conn = eng.mirror_conn
+
+
+def central_mirror_conn(conn, path):
+    """The build's connection (report_server.compute): read through the groups when its settings asked for them."""
+    mo = getattr(BUILD, "groups", None)
+    BUILD.groups = None
+    if mo:
+        group_views(conn, mo)
+    return _mirror_conn(conn, path)
+
+
+def save_groups(form):
+    """The groups form of /projects (the owner only): rows `gname_i` with checkboxes `gm_i_k` (value: a system). An empty
+    name removes the row. Returns an error text, or None once saved."""
+    sy = set(systems()) | set(load_keys()["systems"].values())
+    out, seen, i = {}, set(), 0
+    while f"gname_{i}" in form:
+        g = (form.get(f"gname_{i}") or "").strip()
+        ms = [v for k, v in sorted(form.items()) if k.startswith(f"gm_{i}_") and v in sy]
+        i += 1
+        if not g:  # an empty name removes the group, whatever its boxes say
+            continue
+        if not GROUP_NAME_RE.match(g):
+            return f"نام گروه «{g}» باید با حرف یا رقم لاتین آغاز شود و فقط حرف و رقم لاتین، فاصله، نقطه، خط تیره و زیرخط داشته باشد (تا ۳۲ نویسه)."
+        if g in out or g in sy:
+            return f"نام «{g}» نام سیستم یا گروه دیگری است."
+        if len(ms) < 2:
+            return f"گروه «{g}» دست‌کم دو سیستم لازم دارد."
+        both = seen & set(ms)
+        if both:
+            return f"سیستم «{sorted(both)[0]}» در دو گروه آمده است؛ هر سیستم فقط در یک گروه می‌تواند باشد."
+        seen.update(ms)
+        out[g] = ms
+    with rs.LOCK:
+        save_json(GROUPS_FILE[0], {"groups": out})
+        rs.CACHE.clear()
+        rs.STATE["marks"] += 1
+        rs.STATE["stamp"] = rs.settings_stamp()
+    with PUSH_LOCK:
+        PUSH["seq"] += 1
+    rs.WAKE.set()
+    return None
+
+
+PLIST = {}  # with the groups or without: {"stamp", "list"}
+
+
+def resolver():
     with PUSH_LOCK:
         seq = PUSH["seq"]
-    st = (seq, cf.stamp())
-    if PLIST["stamp"] == st:
-        return PLIST["list"]
-    R = cf.resolver(lambda: eng.open_ledger(rs.LEDGER[0]), seq)
+    return cf.resolver(lambda: eng.open_ledger(rs.LEDGER[0]), seq, load_groups())
+
+
+def project_list(grp=False):
+    """Every project of the central ledger as the report names it (cf.Resolver.sub: the name given on /projects, else
+    «SYS · پروژهٔ n»; the same name on two systems is one project), newest use first, for the picker «پروژه» (2026-10-10):
+    {id, key, name, systems, shown (the systems where it is not left out), last}. Kept until the next push or naming. With
+    `grp`, as a page built with the system groups names them («PC · پروژهٔ n», systems by their group)."""
+    with PUSH_LOCK:
+        seq = PUSH["seq"]
+    mo = member_of() if grp else {}
+    st = (seq, cf.stamp(), groups_stamp(), bool(mo))
+    if PLIST.get(bool(mo), {}).get("stamp") == st:
+        return PLIST[bool(mo)]["list"]
+    R = resolver()
     out = []
     if R.smap:
         conn = eng.open_ledger(rs.LEDGER[0])
@@ -273,6 +398,7 @@ def project_list():
             conn.close()
         by = {}
         for proj, sess, ts in rows:
+            proj = gproj(proj, mo) if mo else proj
             name = R.sub({"proj": proj, "sess": sess})
             sy = R.base(proj)
             e = by.setdefault(name, {"id": rs.pid(name), "key": name, "name": name, "systems": set(), "shown": set(), "last": ""})
@@ -281,7 +407,7 @@ def project_list():
                 e["shown"].add(sy)
             e["last"] = max(e["last"], ts or "")
         out = sorted(by.values(), key=lambda e: e["last"], reverse=True)
-    PLIST.update(stamp=st, list=out)
+    PLIST[bool(mo)] = {"stamp": st, "list": out}
     return out
 
 
@@ -292,7 +418,7 @@ def allowed_projects(sy=None, x=None):
     scope = getattr(ROLE, "scope", None)
     want = scope or sy
     out = []
-    for e in project_list():
+    for e in project_list(grouped(want)):
         where = e["systems"] if x == "all" else e["shown"]
         if not where or (want and want not in where):
             continue
@@ -314,7 +440,7 @@ def central_variant(params):
     account)."""
     x = "all" if params.get("x") == "all" else None
     sy = params.get("s")
-    sy = sy if sy and sy in systems() else None
+    sy = sy if sy and (sy in systems() or sy in load_groups()) else None  # a group's name too (2026-11-19)
     m = "new" if params.get("m") == "new" else None
     a = rs.chosen_account(params)
     p = None
@@ -352,20 +478,21 @@ def central_settings_for(var):
     if m == "new":
         s["scenario"] = "new"
     rs.set_account(s, a)
+    grp = grouped(sy)
+    mo = member_of() if grp else {}
+    BUILD.groups = mo or None  # the build opens its connection right after this (report_server.compute): see central_mirror_conn
     hide = []
-    for p in projects_all():
+    for p in sorted({gproj(p, mo) for p in projects_all()}):
         base = p[:-len(MARK)] if p.endswith(MARK) else p
         if (sy and base != sy) or (x != "all" and p.endswith(MARK)):
             hide.append(p)
     if hide:
         s["hide_projects"] = hide
-    with PUSH_LOCK:
-        seq = PUSH["seq"]
-    R = cf.resolver(lambda: eng.open_ledger(rs.LEDGER[0]), seq)
+    R = resolver()
     if R.smap:
         s["group_of"] = R.sub
     if chosen:  # the picker «پروژه» (2026-10-10): only the chosen projects' records are shown
-        sel = [e for e in project_list() if e["id"] in chosen]
+        sel = [e for e in project_list(grp) if e["id"] in chosen]
         names = {e["name"] for e in sel}
         memo = {}
 
@@ -384,8 +511,8 @@ _settings_stamp = rs.settings_stamp
 
 
 def central_settings_stamp():
-    """The viewer's stamp (prices, settings) and funds.json: a change to any of them rebuilds every page."""
-    return _settings_stamp() + (cf.stamp(),)
+    """The viewer's stamp (prices, settings), funds.json and the system groups: a change to any of them rebuilds every page."""
+    return _settings_stamp() + (cf.stamp(), groups_stamp())
 
 
 _page_data = rs.page_data
@@ -393,8 +520,8 @@ _page_data = rs.page_data
 
 def central_page_data(params, now):
     data, key, error = _page_data(params, now)
-    sy = systems()
     x, only = vparts(key[4])[:2]
+    sy = shown_systems(only)
     data["central"] = {"systems": sy, "excluded_counted": x == "all", "only": only,
                        "can_name": may_name(getattr(ROLE, "v", None), getattr(ROLE, "scope", None), getattr(ROLE, "user", None))}  # may open /projects
     if isinstance(data.get("validity"), dict):
@@ -426,7 +553,9 @@ def central_nav_html(params, key, now, fname, error=None):
     # no «خلاصهٔ سیستم» toggle: the central ledger has no project names to hide, and hiding systems would leave nothing
     out = re.sub(r'<a class="tog sv"[^>]*>.*?</a>', "", _nav_html(params, key, now, fname, error), count=1)
     x, only = vparts(key[4])[:2]
-    sy = systems()
+    sy = shown_systems()  # a group once, in place of its members (2026-11-19)
+    if only and only not in sy:  # a member typed by hand (?s=PC-A) stays selectable while it is shown
+        sy = sorted(sy + [only])
     owner = getattr(ROLE, "v", None) == "owner"
     scope = getattr(ROLE, "scope", None)
     if len(sy) > 1 and not scope:  # suggestion 5 (2026-10-07): one system's report; the select is a set of links, so changing it keeps the period,
@@ -1137,16 +1266,61 @@ def systems_page(now_utc=None):
             f'{verdict}<div class="tiles">{tiles}</div>{table}{notes}</div>{SYS_JS}</body></html>')
 
 
-def funds_page(params, scope=None):
+def funds_page(params, scope=None, gerr=None):
     """«نام‌گذاری پروژه‌ها» (/projects; /funds until 2026-10-09): every system's projects for the owner, one system's for a
     viewer who may name it (2026-10-08)."""
     msg = "saved" if params.get("saved") else None
     nav = rs.NAV_CSS + rs.site_bar(site_links("/projects"))
+    top = "" if scope else groups_form(gerr, params.get("gsaved"))
+    R = resolver()
+    gnum = {(sy, p): (g, n) for (g, sy, p), n in R.galias.items() if g in R.groups and sy in R.groups[g]}
     conn = eng.open_ledger(rs.LEDGER[0])
     try:
-        return cf.panel_page(conn, ([scope] if scope in systems() else []) if scope else systems(), datetime.now(), SYS_CSS, nav, msg, scope)
+        return cf.panel_page(conn, ([scope] if scope in systems() else []) if scope else systems(), datetime.now(), SYS_CSS, nav, msg, scope,
+                             top=top, gnum=gnum)
     finally:
         conn.close()
+
+
+GROUPS_CSS = """<style>
+.gp .grow{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:10px 0;border-top:1px solid var(--border)}
+.gp .grow:first-of-type{border-top:0}
+.gp .gn{width:11em;max-width:100%;direction:ltr;text-align:left}
+.gp .gms{display:flex;flex-wrap:wrap;gap:6px 16px}
+.gp label{display:inline-flex;gap:5px;align-items:center;white-space:nowrap}
+.gp .lat{direction:ltr;unicode-bidi:isolate}
+.gp .gsave{margin-top:10px}
+.gp .gsave button{font:inherit;font-weight:700;padding:7px 20px;border-radius:9px;border:0;background:#1d4f91;color:#fff;cursor:pointer}
+</style>"""
+
+
+def groups_form(err=None, saved=None):
+    """The owner's «گروه سیستم‌ها» on /projects (2026-11-19): one row per group, a name and a box per system, and an empty row
+    for a new group; a form of its own, so saving it leaves the projects' unsaved edits alone and the other way round."""
+    esc = html.escape
+    G = load_groups()
+    names = all_system_names()
+    rows = list(G.items()) + [("", [])]
+    body = ""
+    for i, (g, ms) in enumerate(rows):
+        boxes = "".join(f'<label><input type="checkbox" name="gm_{i}_{k}" value="{esc(n)}"{" checked" if n in ms else ""}>'
+                        f'<span class="lat">{esc(n)}</span></label>' for k, n in enumerate(names))
+        body += (f'<div class="grow"><input type="text" class="gn" name="gname_{i}" value="{esc(g)}" maxlength="32" '
+                 f'placeholder="{"نام گروه تازه" if not g else ""}" aria-label="نام گروه"><span class="gms">{boxes}</span></div>')
+    note = ""
+    if err:
+        note = f'<div class="fp-msg err">{esc(err)}</div>'
+    elif saved:
+        note = '<div class="fp-msg ok">گروه‌ها ذخیره شد. صفحه‌های گزارش با آن‌ها از نو ساخته می‌شوند؛ نخستین بار چند ثانیه طول می‌کشد.</div>'
+    now = ("اکنون: " + "؛ ".join(f'<bdi dir="ltr" class="lat">{esc(g)} = {esc(" + ".join(ms))}</bdi>' for g, ms in G.items()) + "."
+           ) if G else "اکنون هیچ گروهی ساخته نشده است."
+    return (f'{GROUPS_CSS}<section class="gp" id="groups"><h2>گروه سیستم‌ها</h2>{note}'
+            '<p class="hint">چند سیستم را می‌توان در همهٔ گزارش‌ها یک سیستم دید. نام گروه در زبانهٔ سیستم‌ها، مسیرها، جدول‌ها، سهم‌ها و فهرست «سیستم» '
+            'جای سیستم‌هایش را می‌گیرد و پروژه‌های بی‌نام آن «گروه · پروژهٔ n» می‌شوند؛ سقف، برآورد و پیش‌بینی همان حساب است. '
+            'دفتر ثبت دست نمی‌خورد: با خالی کردن نام گروه و ذخیره، همه‌چیز مثل پیش می‌شود. بیننده‌ای که فقط یک سیستم را می‌بیند، همچنان فقط همان را می‌بیند. '
+            f'هر گروه دست‌کم دو سیستم دارد و هر سیستم فقط در یک گروه است. {now}</p>'
+            f'<form method="post" action="/projects"><input type="hidden" name="do" value="groups">{body}'
+            '<div class="gsave"><button type="submit">ذخیرهٔ گروه‌ها</button></div></form></section>')
 
 
 def all_system_names():
@@ -1436,6 +1610,18 @@ class Handler(rs.Handler):
         if n <= 0 or n > 2 * 1024 * 1024:
             return self._send(400, "")
         form = {k: v[-1] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True).items()}
+        if form.get("do") == "groups":  # «گروه سیستم‌ها» (2026-11-19): the owner only
+            if role != "owner":
+                return self._send(403, locked_page())
+            try:
+                err = save_groups(form)
+            except Exception:
+                eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} central groups save FAILED\n{traceback.format_exc()}")
+                return self._send(500, locked_page())
+            if err:
+                ROLE.v, ROLE.scope, ROLE.user, ROLE.via = self._auth()
+                return self._send(200, funds_page({}, gerr=err))
+            return self._send(303, "", headers={"Location": "/projects?gsaved=1#groups"})
         try:
             save_funds(form, None if role == "owner" else mine)
         except Exception:
@@ -1460,6 +1646,8 @@ def setup(data_dir):
     RULES_FILE[0] = os.path.join(data_dir, "account-rules.json")
     cf.FILE[0] = os.path.join(data_dir, "funds.json")
     cf.MARK[0] = MARK
+    GROUPS_FILE[0] = os.path.join(data_dir, "system-groups.json")
+    eng.mirror_conn = central_mirror_conn
     rs.settings_stamp = central_settings_stamp
     # every push (each system's, every 5 minutes) makes the current pages stale, and rebuilding them all at once kept one core
     # busy 38 % of the day (2026-10-22): a page someone is viewing is rebuilt at most every 10 minutes, one nobody is

@@ -83,7 +83,7 @@ def panel_sessions(conn, c, system):
 class Resolver:
     """Built from funds.json and the session map; `sub(r)` names an engine record's project as the report shows it."""
 
-    def __init__(self, conn, c, mark):
+    def __init__(self, conn, c, mark, groups=None):
         ensure_schema(conn)
         self.mark = mark
         self.smap = {(sy, s): p for sy, s, p in conn.execute("SELECT system, session, pid FROM session_projects")}
@@ -91,18 +91,66 @@ class Resolver:
         self.sent = sent_names(conn)
         self.pname = {tuple(k.split(SEP, 1)): str(v.get("name")).strip() for k, v in c["projects"].items()
                       if SEP in k and str(v.get("name") or "").strip()}
+        # system groups (central_server, 2026-11-19): a record of a group carries the group's name, so its session is found in
+        # the members' maps, and an unnamed project is «GROUP · پروژهٔ n», numbered within the group (group_alias)
+        self.groups = dict(groups or {})
+        self.gsess = {}
+        for g, ms in self.groups.items():
+            for m in ms:
+                for (sy, s), p in self.smap.items():
+                    if sy == m:
+                        self.gsess[(g, s)] = (m, p)
+        self.galias = group_numbers(conn, self.groups) if self.groups else {}
 
     def base(self, proj):
         return proj[:-len(self.mark)] if proj.endswith(self.mark) else proj
 
     def sub(self, r):
         """The owner's name for the project (the same name on two systems is one project), else the system's own name for it,
-        else «SYS · پروژهٔ n»."""
+        else «SYS · پروژهٔ n» (with a group's name, the number within the group)."""
         sy = self.base(r["proj"])
+        if sy in self.groups:
+            m, pid = self.gsess.get((sy, r["sess"])) or (None, None)
+            if not pid:
+                return f"{sy} · پروژهٔ نامعلوم"
+            return self.pname.get((m, pid)) or self.sent.get((m, pid)) or f"{sy} · پروژهٔ {rr.fa(self.galias.get((sy, m, pid), 0))}"
         pid = self.smap.get((sy, r["sess"]))
         if not pid:
             return f"{sy} · پروژهٔ نامعلوم"
         return self.pname.get((sy, pid)) or self.sent.get((sy, pid)) or f"{sy} · پروژهٔ {rr.fa(self.alias.get((sy, pid), 0))}"
+
+
+def group_numbers(conn, groups):
+    """{(group, system, project hash): its number within the group}. A project gets its number the first time it is seen in
+    a group, in order of first use, and keeps it (table group_alias), so a new project of one member never renumbers the
+    others; a group made again after being removed gets back the numbers it had."""
+    conn.execute("CREATE TABLE IF NOT EXISTS group_alias (grp TEXT, system TEXT, pid TEXT, num INTEGER, PRIMARY KEY (grp, system, pid))")
+    have = {(g, sy, p): n for g, sy, p, n in conn.execute("SELECT grp, system, pid, num FROM group_alias")}
+    for g, ms in groups.items():
+        known = {(sy, p) for (gg, sy, p) in have if gg == g}
+        want = [(sy, p) for (sy, p) in conn.execute(
+            f"SELECT system, pid FROM project_alias WHERE system IN ({','.join('?' * len(ms))})", ms) if (sy, p) not in known]
+        if not want:
+            continue
+        # one pass over the members' responses (a join scanned the whole table once per session: 24 s on the real ledger)
+        smap = {(sy, s): p for sy, s, p in conn.execute(
+            f"SELECT system, session, pid FROM session_projects WHERE system IN ({','.join('?' * len(ms))})", ms)}
+        firsts = {}
+        projs = ms + [m + MARK[0] for m in ms]
+        for proj, sess, t in conn.execute(f"SELECT project, session, MIN(ts) FROM responses WHERE project IN ({','.join('?' * len(projs))}) "
+                                          "GROUP BY project, session", projs):
+            sy = proj[:-len(MARK[0])] if proj.endswith(MARK[0]) else proj
+            k = (sy, smap.get((sy, sess)))
+            if k[1] and (k not in firsts or t < firsts[k]):
+                firsts[k] = t
+        top = max((n for (gg, _, _), n in have.items() if gg == g), default=0)
+        rows = []
+        for sy, p in sorted(want, key=lambda k: (firsts.get(k) is None, firsts.get(k) or "", k)):
+            top += 1
+            have[(g, sy, p)] = top
+            rows.append((g, sy, p, top))
+        conn.executemany("INSERT OR IGNORE INTO group_alias VALUES (?,?,?,?)", rows)
+    return have
 
 
 # ---------------------------------------------------------------- receiving a system's session map
@@ -436,9 +484,11 @@ def _days_spark(TL, sy, pid):
                    f'title="{rr.esc(rr.jfull(d))}{"" if v else "، بی‌کار"}"></i>' for d, v in zip(days, vals))
 
 
-def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
+def panel_page(conn, systems, now, css, nav, msg=None, scope=None, top="", gnum=None):
     """The page /projects, «نام‌گذاری پروژه‌ها»: every project of `systems` (the owner: all of them; a viewer of one system: that
-    one), with its chart, name and «کنار گذاشته شود»."""
+    one), with its chart, name and «کنار گذاشته شود». `top`: the owner's system groups form (central_server, 2026-11-19);
+    `gnum`: {(system, project hash): (group, number)}, so a member's project also says what the report calls it."""
+    gnum = gnum or {}
     c = load()
     esc, fa = rr.esc, rr.fa
     projects = projects_overview(conn, now)
@@ -480,6 +530,8 @@ def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
                     else f'<label><input type="checkbox" name="pex_{j}" data-kx="{esc(key)}" value="1"{" checked" if r.get("exclude") else ""}> کنار گذاشته شود</label>')
             prow += (f'<tr{" class=off" if r.get("exclude") or e["client_excluded"] else ""}><td class="al"><input type="hidden" name="pkey_{j}" value="{esc(key)}">'
                      f'<span><b class="ch" data-kc="{esc(key)}"></b>پروژهٔ {fa(e["num"] or 0)}</span>'
+                     + (f'<small class="hint">در گروه <bdi class="lat">{esc(gnum[(sy, e["pid"])][0])}</bdi>: پروژهٔ {fa(gnum[(sy, e["pid"])][1])}</small>'
+                        if (sy, e["pid"]) in gnum else "")
                      + (f'<small class="hint">نام از سیستم: <bdi>{esc(e["sent"])}</bdi></small>' if e.get("sent") else "") + '</td>'
                      f'<td><input type="text" class="nm" name="pname_{j}" data-k="{esc(key)}" value="{esc(r.get("name") or "")}" maxlength="60" '
                      f'placeholder="{esc(e.get("sent") or "نام در گزارش")}"></td>'
@@ -510,7 +562,7 @@ def panel_page(conn, systems, now, css, nav, msg=None, scope=None):
              'پروژهٔ کنارگذاشته در هیچ سهمی شمرده نمی‌شود، ولی در سقف هفتگی و پیش‌بینی، که برای کل حساب است، می‌ماند.</p>')
     if scope:
         intro += f'<p class="fp-intro">این صفحه فقط پروژه‌های سیستم <bdi class="lat">{esc(scope)}</bdi> را نشان می‌دهد و فقط همان‌ها را تغییر می‌دهد.</p>'
-    form = (f'<form method="post" action="/projects">{psecs}'
+    form = (f'{top}<form method="post" action="/projects">{psecs}'
             '<div class="fp-save"><button type="submit">ذخیره</button><span>همهٔ تغییرهای این صفحه با هم ذخیره می‌شوند.</span></div></form>')
     title = f"پروژه‌های {scope}" if scope else "نام‌گذاری پروژه‌ها"
     return ("<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -543,15 +595,15 @@ _RES = {"key": None, "r": None}
 _RES_LOCK = threading.Lock()
 
 
-def resolver(conn_factory, seq):
-    """The Resolver for the current funds.json and session map; rebuilt after a save or a push."""
-    key = (stamp(), seq)
+def resolver(conn_factory, seq, groups=None):
+    """The Resolver for the current funds.json, session map and system groups; rebuilt after a save or a push."""
+    key = (stamp(), seq, json.dumps(groups or {}, sort_keys=True))
     with _RES_LOCK:
         if _RES["key"] == key:
             return _RES["r"]
     conn = conn_factory()
     try:
-        r = Resolver(conn, load(), MARK[0])
+        r = Resolver(conn, load(), MARK[0], groups)
     finally:
         conn.close()
     with _RES_LOCK:
