@@ -141,12 +141,14 @@ WBAR_CSS = """<style>
 .wb-tz{font-size:.78rem;color:var(--muted)}
 .wb-rc{font-size:.8rem;color:var(--ink);display:flex;align-items:center;gap:6px}
 .wb-rc::before{content:"";width:16px;height:8px;border-radius:2px;background:repeating-linear-gradient(45deg,var(--muted) 0 2px,transparent 2px 5px);border:1px solid var(--axis)}
-.wb-ends{grid-column:2;grid-row:2;display:flex;justify-content:space-between;gap:12px;margin-bottom:8px}
-.wb-pt{display:flex;flex-direction:column;line-height:1.45;min-width:0}
+.wb-ends{grid-column:2;grid-row:2;display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 16px;margin-bottom:8px}
+.wb-pt{display:flex;align-items:baseline;gap:7px;line-height:1.5;min-width:0;white-space:nowrap}
 .wb-pt.wb-a{border-inline-start:2px solid var(--axis);padding-inline-start:8px}
-.wb-pt.wb-b{border-inline-end:2px solid var(--axis);padding-inline-end:8px;text-align:end;align-items:flex-end}
+.wb-pt.wb-b{border-inline-end:2px solid var(--axis);padding-inline-end:8px;margin-inline-start:auto}
+.wb-pt .wb-k::after{content:":"}
 .wb-d{font-weight:700;font-size:.95rem}
 .wb-t{font-size:.84rem;color:var(--ink2)}.wb-t b{font-weight:600;color:var(--ink)}
+.wb-t::before{content:"·";margin-inline-end:7px;color:var(--muted)}
 /* the two bars, one scale */
 .wb-lab{display:flex;align-items:center;justify-content:space-between;gap:4px;white-space:nowrap;font-size:.8rem;color:var(--muted)}
 .wb-lab b{font-size:.92rem;font-weight:800;font-variant-numeric:tabular-nums}
@@ -192,7 +194,7 @@ WBAR_CSS = """<style>
  .wbar{column-gap:12px;--lw:5.4rem}.wb-lab{font-size:.74rem}.wb-lab b{font-size:.85rem}
  .wb-cd .wb-big,.wb-use .wb-big{font-size:1.45rem}
  .wb-cd .wb-big{white-space:normal}
- .wb-t{display:block}
+ .wb-pt{gap:5px}.wb-pt .wb-d{font-size:.86rem}.wb-t{font-size:.8rem}.wb-t::before{margin-inline-end:5px}
 }
 </style>"""
 
@@ -525,7 +527,7 @@ def window_bar(a, b, gen, word, until, tz, day_end=False, reset=None, usage=None
             f'<div class="wb-ends"><div class="wb-pt wb-a"><span class="wb-k">آغاز {word}</span><span class="wb-d">{jfullyear(a)}</span>'
             f'<span class="wb-t">ساعت <b>{hm(a)}</b></span></div>'
             f'<div class="wb-pt wb-b"><span class="wb-k">پایان {word}</span><span class="wb-d">{jfullyear(bd)}</span>'
-            f'<span class="wb-t">ساعت <b>{bt}</b></span></div></div>'
+            f'<span class="wb-t">ساعت <b>{bt}</b></span></div></div>'  # each end on one line (2026-11-19)
             f'<div class="wb-lab wb-lt">زمان<b class="wb-tp">{tp}</b></div>'
             f'<div class="wb-tr wb-tt"><i class="wb-fill" style="width:{pc}"></i>{rs}</div>{bars}'
             f'<div class="wb-gl"><b class="wb-guide" style="inset-inline-start:{pc}"><i></i></b></div>{use}</div>'
@@ -2570,10 +2572,8 @@ def _funds_html(D, ctx):
         # of the tab's colours keep theirs, the others take s5 … s10 in turn
         fv = {key: (s[k] or s["usd"]) for key, s in fser.items()}
         fpick = _projects_pick(fv, lambda x: names_of.get(x, x), lambda x: slots.get(x, "so"), cmp_lines(D, "groups", fpct, lambda key: key), fpct)
-        flede = ((f"درصد از ظرفیت {CW()}" if fpct else f"{VAL()} (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
-                 "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود."
-                 + (_pick_note(fpick) if fpick else ""))
-        fcum = _path_chart("fcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", flede, [], T(FP["start"]), T(FP["end"]), ctx["pend"],
+        # no lede over the projects' path charts (2026-11-19, the owner: «نیازی به این توضیح نیست»)
+        fcum = _path_chart("fcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", "", [], T(FP["start"]), T(FP["end"]), ctx["pend"],
                            FP["step_hours"], FP["n"], fpct, fmt if fpct else (lambda v: usd(v or 0)), lat=False, keep=True,
                            pick=fpick) if fpick else ""
     else:
@@ -2672,10 +2672,7 @@ def _cum_html(D, C, pc, pctc, F, a, upto, pend):
     pick = _projects_pick(vals, lambda n: n, lambda n: _slot(n, pc, D), cmp_lines(D, "projects", pctc, lambda key: key), pctc)
     if not pick:
         return ""
-    lede = ((f"درصد از ظرفیت {CW()}" if pctc else f"{VAL()} (دلار)") + " که هر پروژه از آغاز بازه تا هر لحظه مصرف کرده است. "
-            "شیب تند یعنی کار پرمصرف در همان روزها؛ خط افقی یعنی پروژه در آن مدت کاری نکرده است. با بردن نشانگر روی نمودار، عدد هر پروژه در آن لحظه دیده می‌شود."
-            + _pick_note(pick))
-    return _path_chart("pcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", lede, [], a, upto, pend, C["step_hours"], C["n"], pctc, F, pick=pick)
+    return _path_chart("pcum", f"مسیر مصرف پروژه‌ها در {span_title(D)}", "", [], a, upto, pend, C["step_hours"], C["n"], pctc, F, pick=pick)
 
 
 def _projects_pick(vals, name, base, early, pctc):
@@ -2700,17 +2697,6 @@ def _projects_pick(vals, name, base, early, pctc):
     return path_pick([(name(x), c, vals[x], {k: acc[x] for k, _, acc in early if x in acc}) for x, c in zip(keys, cols)],
                      rest, {k: sh for k, sh, _ in early}, "سایر پروژه‌ها", "pct" if pctc else "usd")
 
-
-def _pick_note(pick):
-    """The lede's sentence on which projects a path chart draws at first and how to choose others."""
-    n, d = len(pick["items"]), pick["def"]
-    if n < 2:
-        return ""
-    if n > d:
-        return (f" {fa(d)} پروژهٔ پرمصرف‌تر رنگ خود را دارند و " + ("پروژهٔ دیگر خاکستری است" if n - d == 1 else
-                f"{fa(n - d)} پروژهٔ دیگر روی هم یک خط خاکستری «سایر پروژه‌ها»اند")
-                + "؛ با دکمهٔ «پروژه‌ها» در بالای نمودار می‌توان پروژه‌های دیگری را برگزید.")
-    return " با دکمهٔ «پروژه‌ها» در بالای نمودار می‌توان پروژه‌هایی را از نمودار برداشت تا بقیه درشت‌تر دیده شوند."
 
 
 def _xticks(a, pend, X):
@@ -2954,7 +2940,8 @@ def _path_chart(sid, title, lede, lines, a, upto, pend, step_h, n, pctc, F, lat=
               "rest": {k: r(v) for k, v in pick["rest"].items()}, "eh": pick["eh"], "o": pick["other"], "def": pick["def"],
               "sh": step_h, "n": n, "up": round((upto - a).total_seconds()), "pc": bool(pctc), "lat": lat, "cw": CW(), "f": pick["fmt"]}
         pp = f' data-pp="{esc(json.dumps(js, ensure_ascii=False, separators=(",", ":")))}"'
-    return f'<section id="{sid}"{pp}>{k0}{sec_head(esc(title), tools)}<p class="lede">{esc(lede)}</p>{chart}{k1}</section>'
+    lede = f'<p class="lede">{esc(lede)}</p>' if lede else ""
+    return f'<section id="{sid}"{pp}>{k0}{sec_head(esc(title), tools)}{lede}{chart}{k1}</section>'
 
 
 PATH_SHOW = 8  # lines a path chart with a choice draws at first (2026-10-24, the owner's request: «پیش‌فرضش ۸ تای اول»)
@@ -3051,6 +3038,8 @@ PACE_CSS = """<style>
 .pace-lg .dot.pu{background:var(--h4)}.pace-lg .dot.pt{background:repeating-linear-gradient(90deg,var(--ink2) 0 4px,transparent 4px 7px);height:3px;border-radius:0}
 .pace-lg .dot.ahead{background:var(--crit);opacity:.35}.pace-lg .dot.behind{background:var(--s3);opacity:.35}
 .pace-gap{font-weight:700}.pace-gap.ahead{color:var(--crit)}.pace-gap.behind{color:var(--s3)}
+#pace .pace-lg{margin:10px 0 0}
+#pace .pace-sum{color:var(--ink);font-size:.92rem;margin:10px 0 4px}
 </style>"""
 
 
@@ -3204,9 +3193,9 @@ def _pace_html(D):
         expl += " مصرف این نمودار از ثبت‌های همین گزارش است، پس ممکن است کمی با برآورد بالای صفحه، که از عدد رسمی Claude می‌آید، فرق کند."
     lg = ('<div class="legend sw pace-lg"><span><span class="dot pu"></span>مصرف انباشته</span><span><span class="dot pt"></span>گذشت زمان</span>'
           '<span><span class="dot ahead"></span>مصرف جلوتر از زمان</span><span><span class="dot behind"></span>مصرف عقب‌تر از زمان</span></div>')
+    # the legend and the summary sit under the chart (2026-11-19, the owner's request), the chart right under its heading
     return (f'{CMP_CSS}{PACE_CSS}<section id="pace">{sec_head("مصرف در برابر گذشت زمان در " + esc(span_title(D)), tools)}'
-            f'<p class="lede">{head} {esc(" ".join(more))}</p>{lg}'
-            f'{chart}<p class="note">{esc(expl)}</p></section>')
+            f'{chart}{lg}<p class="pace-sum">{head} {esc(" ".join(more))}</p><p class="note">{esc(expl)}</p></section>')
 
 
 def _style_html(D, C, pc, pctc, F):
@@ -3467,9 +3456,9 @@ def render_monthly_html(D):
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark">
 <title>{esc(g["TITLE"])} | {SITE_NAME}</title>{css}{extra_css}</head>
 <body><div class="wrap">
+{verdict_line("info", g["vline"], bool(g["who"]))}
 <header><p class="brand">{SITE_ICON}<span>{SITE_NAME}</span></p><h1>{esc(g["TITLE"])}</h1><p class="sub">{g["head_sub"]}</p>{xlinks_html(D, "report")}</header>
 {g["wbar"]}
-{verdict_line("info", g["vline"], bool(g["who"]))}
 {_cur_window_html(D)}
 {money_html(D)}{capacity_html(D)}{hidden_html(D)}
 <section id="status"><h2>خلاصه</h2><div class="tiles two">{tiles}</div>{notes}</section>
@@ -4619,6 +4608,7 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 </head>
 <body>
 <div class="wrap">
+@@VLINE@@
 <header>
 <p class="brand">@@SITEICON@@<span>@@SITE@@</span></p>
 <h1>@@TITLE@@</h1>
@@ -4626,8 +4616,6 @@ table.heat td,table.heat th{padding:3px 5px;font-size:.72rem;text-align:center;w
 @@XLINKS@@
 </header>
 @@WBAR@@
-
-@@VLINE@@
 @@HIDDEN@@
 
 <section id="forecast">

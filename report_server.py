@@ -239,7 +239,8 @@ SCROLL_JS = """<script>
 # A page served from the cache after new data arrived (the entry is dirty; the background thread rebuilds it, on the central
 # server at most every ACTIVE_GAP) says so under the picker (2026-10-22, the owner's request): when it was made, about when
 # the fresh one will be ready, and a button «همین حالا بساز» that builds it at once (/rebuild) and reloads. While it waits it
-# asks /fresh every 20 seconds, and when the background thread has built a newer one it offers to show it.
+# asks /fresh every 20 seconds, and when the background thread has built a newer one it reloads to show it (until
+# 2026-11-19 it turned green and offered a button for that).
 FRESH_CSS = """<style>
 .fresh{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;background:#fff6e0;color:#4a3500;border:1px solid #f2c96b;border-radius:12px;
  padding:8px 14px;margin:-8px 0 18px;font-size:.92rem;line-height:1.7}
@@ -268,7 +269,13 @@ FRESH_JS = """<script>
  setInterval(function(){
   if(document.hidden||b.disabled||ready)return;
   fetch(n.getAttribute("data-fresh"),{credentials:"same-origin",cache:"no-store"}).then(function(r){return r.json()}).then(function(j){
-   if(j.built>built&&!j.dirty){ready=true;n.classList.add("ready");s.textContent="نسخهٔ تازه آماده است.";b.textContent="نمایش نسخهٔ تازه"}},function(){})},20000);
+   if(j.built>built&&!j.dirty){ready=true;n.classList.add("ready");s.textContent="نسخهٔ تازه آماده است و صفحه تازه می‌شود…";b.hidden=true;soon()}},function(){})},20000);
+ // a ready page reloads by itself (2026-11-19, the owner's request: no question), but not while text is selected or a field
+ // has the focus, so a choice being made is not lost; the scroll position comes back through SCROLL_JS
+ function soon(){
+  var sel=window.getSelection&&String(window.getSelection()),f=document.activeElement;
+  if(document.hidden||sel||(f&&/^(INPUT|SELECT|TEXTAREA)$/.test(f.tagName)))return setTimeout(soon,2000);
+  go()}
 })();
 </script>"""
 
