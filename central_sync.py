@@ -1,6 +1,6 @@
-"""Send this system's usage to the central report (phase 2 of private/designs/central-usage-and-budgets-plan.md).
+"""Send this system's usage to the central report (docs/central.md).
 
-  python central_sync.py --setup https://example.ir KEY   (once: the server address and this system's key, from the server's owner)
+  python central_sync.py --setup https://report.example.ir KEY   (once: the server address and this system's key, from the server's owner)
   python central_sync.py                                  (every 5 minutes: read new log lines, send what the server has not had)
   python central_sync.py --dry-run                        (count what would be sent, and write one sample batch to data/)
   python central_sync.py --projects                       (this system's projects, and which are left out of the central report)

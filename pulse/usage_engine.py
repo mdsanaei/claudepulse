@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS session_accounts (session TEXT, ts TEXT, account TEXT
 # columns added to responses on 2026-10-06 (efficiency analysis); older ledgers get them with ALTER TABLE
 RESPONSE_EXTRA = [("effort", "TEXT"), ("thinking", "INTEGER"), ("skill", "TEXT"), ("agent", "TEXT")]
 TOKEN_TYPES = ["input", "output", "cache_write_5m", "cache_write_1h", "cache_read"]
-# tables whose rows say which account they belong to (2026-10-07, private/designs/account-identity-design.md): column `account`
+# tables whose rows say which account they belong to (2026-10-07, docs/engine.md#accounts): column `account`
 ACCOUNT_TABLES = ("responses", "limit_events", "usage_snapshots", "plan_history")
 
 
@@ -541,7 +541,7 @@ def borrowed_from(snaps):
 
 
 def what_if(pricer, model, t, v, speed, c, scen):
-    """A record's model and cost, real and «what if» (2026-10-07, private/designs/model-upgrade-scenario-design.md): `cs` is what the
+    """A record's model and cost, real and «what if» (2026-10-07): `cs` is what the
     response would have cost on the newest model of its family already out when it was sent, on the same tokens. `cost` and
     `model` are what the page shows (the «what if» ones when `scen`); `cost0` is always the real cost, which calibrates, since
     dollars per 1 % are a property of the limit, not of how it was used."""
@@ -2557,7 +2557,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
     burn_avg = (sum(api(r) for r in cur_all) / usd_per_pct) / (elapsed_h / 24) if (usd_per_pct and elapsed_h > 0) else None
     prev_has = conn.execute("SELECT 1 FROM responses WHERE ts<? LIMIT 1", (to_utc_str(prev_start),)).fetchone() is not None
 
-    # ---- additions of 2026-10 (phase 1 of private/designs/central-usage-and-budgets-plan.md)
+    # ---- additions of 2026-10
     for m in models:
         m["projects_cost_usd"] = {names.get(p, short(p)): round(sum(r["cost"] for r in rs if r["model"] == m["model"]), 2)
                                   for p, rs in pc.items() if any(r["model"] == m["model"] for r in rs)}
@@ -2623,7 +2623,7 @@ def build_data(conn, now, weeks_ago, live, settings, pricer, stats, extra_snap=N
                                     [start + timedelta(hours=fstep * (k + 1)) for k in range(fn)])
     done = [r for r in cal["resets"] if start < r["resumed_at"] <= min(end, now)]
     if done:
-        # Q2 of private/designs/report-additions-design.md: how much of the window came before the (last) mid-window reset
+        # how much of the window came before the (last) mid-window reset
         at = done[-1]["resumed_at"]
         pre = [r for r in cur if r["ts"] < at]
         bp = collections.defaultdict(float)

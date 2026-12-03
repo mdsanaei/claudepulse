@@ -1,5 +1,4 @@
-"""Central report: the local viewer's pages for the usage of every system together (phase 2 of
-private/designs/central-usage-and-budgets-plan.md).
+"""Central report: the local viewer's pages for the usage of every system together (docs/central.md).
 
   python central/central_server.py --data DIR [--host 0.0.0.0] [--port 8000]   (the service; on the server it runs in Docker)
   python central/central_server.py --data DIR --new-key owner|share|system [NAME]   (make a key and print it)

@@ -8,6 +8,24 @@
 
 افزون بر این، ابزار پیش‌بینی می‌کند که اگر مصرف با آهنگ فعلی ادامه یابد، سقف پیش از بازنشانی هفتگی پر می‌شود یا نه، و اگر خطر پر شدن سقف باشد، اعلان ویندوز نشان می‌دهد. اگر Claude Code روی چند رایانه با یک حساب کار می‌کند، هر رایانه می‌تواند مصرفش را بی‌نام پروژه‌ها به یک سرور مرکزی بفرستد تا گزارش همهٔ رایانه‌ها یک‌جا دیده شود.
 
+## In English
+
+ClaudePulse turns Claude Code's own session logs into usage reports aligned with your account's real 7-day limit window: each project's share of the weekly limit, a forecast of whether the limit will be hit before the reset, each project's real cost as a share of the subscription, and where usage can be saved. The report pages are in Persian, with dates in the Persian (Jalali) calendar; the command line speaks English.
+
+It needs Windows 10 or 11, Python 3.12 (standard library only, nothing to install) and Claude Code on the same computer. Scheduled runs and desktop alerts are Windows only. On Linux the sync to a central report runs as a systemd timer; running the report and the viewer by hand on Linux or macOS has not been tested, and on macOS the official percentage cannot be fetched, because Claude Code keeps its sign-in in the Keychain there.
+
+```powershell
+git clone https://github.com/mdsanaei/claudepulse.git
+cd claudepulse
+python claudepulse.py --no-alerts          # first run: builds the archive in data/ from the existing logs
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-scheduled-task.ps1   # hourly run + the viewer at logon
+# then open http://127.0.0.1:8765/
+```
+
+**What leaves your computer.** The logs, the archive (`data/`) and the reports (`reports/`) stay on your computer, and the viewer answers only on 127.0.0.1. On its own the tool makes two kinds of request, both to `api.anthropic.com` with your Claude Code sign-in, read-only (the token is never refreshed, stored or sent anywhere else): every 15 minutes it fetches the official weekly-limit percentage, and the list of your Claude Code cloud sessions (claude.ai/code, the phone app). Neither is a documented public API, so either may stop working without notice. Turn them off with `"fetch_usage": false` and `"fetch_cloud": false` in `report-settings.json`. If you connect a computer to a central report, it sends only numbers and hashed ids, never a project name, folder path or session title.
+
+The figures are estimates: Anthropic does not publish how the limit is weighted, so the tool weighs each response at API prices and calibrates that against the official percentage. MIT licence; to report a security problem, see [SECURITY.md](SECURITY.md).
+
 ## نصب روی کامپیوتر تازه
 
 این ابزار روی هر کامپیوتر فقط لاگ‌های Claude Code همان کامپیوتر را می‌خواند. بنابراین هر کس آن را نصب کند، مصرف خودش را می‌بیند و بایگانی هر کامپیوتر با نخستین اجرا روی همان کامپیوتر ساخته می‌شود. به همین دلیل پوشه‌های `data/` و `reports/` در مخزن نیستند و برنامه خودش آن‌ها را می‌سازد.
@@ -20,7 +38,7 @@
    cd claudepulse
    ```
 
-   اگر مخزن را با دکمهٔ Fork در گیت‌هاب به حساب خودتان برده‌اید، به‌جای این نشانی، نشانی فورک خودتان را بدهید. اگر مخزن خصوصی است، گیت برای ورود به گیت‌هاب پنجره‌ای باز می‌کند و باید با حسابی وارد شوید که به مخزن دسترسی دارد؛ حسابی که دسترسی ندارد، به‌جای مخزن خطای «Repository not found» یا صفحهٔ ۴۰۴ می‌بیند.
+   اگر مخزن را با دکمهٔ Fork در گیت‌هاب به حساب خودتان برده‌اید، به‌جای این نشانی، نشانی فورک خودتان را بدهید.
 3. **یک بار دستی اجرا کنید.** دستور `python claudepulse.py --no-alerts` همهٔ لاگ‌های موجود را می‌خواند و بایگانی را در `data/usage-ledger.sqlite` می‌سازد. این اجرای نخست، بسته به حجم لاگ‌ها، از چند ثانیه تا یکی دو دقیقه طول می‌کشد؛ اجراهای بعدی فقط سطرهای تازه را می‌خوانند و حدود یک ثانیه طول می‌کشند. طرح اشتراک و پنجرهٔ هفتگی از اطلاعاتی خوانده می‌شود که Claude Code روی همین کامپیوتر نگه می‌دارد و تنظیم جداگانه‌ای لازم ندارد.
 4. **تاریخ تمدید اشتراک را ثبت کنید.** ماه اشتراک در گزارش ماهانه از روز تمدید شمرده می‌شود. تاریخ تمدید بعدی را از صفحهٔ صورت‌حساب Claude بردارید و یک بار با `python claudepulse.py --renews YYYY-MM-DD` ثبت کنید؛ بی‌آن، ماه اشتراک از تاریخ آغاز اشتراک حساب می‌شود.
 5. **وظیفه‌های خودکار را ثبت کنید.** دستور زیر اجرای ساعتی و برنامهٔ نمایش در مرورگر را در Task Scheduler ثبت می‌کند (بخش «اجرای خودکار») و برنامهٔ نمایش را همان لحظه روشن می‌کند. دسترسی مدیر سیستم لازم نیست.
@@ -90,7 +108,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-scheduled-task.ps1
 
 آنچه از هر رایانه فرستاده می‌شود فقط عدد است: زمان و مدل و توکن‌های هر پاسخ، ابزارها و خطاهایشان، زیرعامل‌ها، عدد رسمی مصرف و طرح اشتراک. نام پروژه، مسیر پوشه، عنوان نشست، توضیح زیرعامل و متن خطای ابزار هرگز از رایانه بیرون نمی‌رود. نشست‌ها و پروژه‌ها با درهم‌سازی نمک‌دار فرستاده می‌شوند، پس سرور فقط می‌داند کدام نشست‌ها از یک پروژه‌اند، نه نام آن پروژه.
 
-**سرور.** پوشهٔ [central](central) کد سرور ([central_server.py](central/central_server.py)) و پیکربندی آن را دارد: فایل [compose.yml](central/compose.yml) سرور را در یک کانتینر پایتون، فقط‌خواندنی و با حافظهٔ محدود، اجرا می‌کند، و [Caddyfile.snippet](central/Caddyfile.snippet) نمونهٔ تنظیم Caddy برای دامنه است. کانتینر کل مخزن را از پوشهٔ `app` کنار خودش می‌خواند. ورود به صفحه‌ها با نام کاربری و گذرواژه است، و صاحب حساب یک بار روی خود سرور ساخته می‌شود:
+**سرور.** پوشهٔ [central](central) کد سرور ([central_server.py](central/central_server.py)) و پیکربندی آن را دارد: فایل [compose.yml](central/compose.yml) سرور را در یک کانتینر پایتون، فقط‌خواندنی و با حافظهٔ محدود، اجرا می‌کند، و [Caddyfile.snippet](central/Caddyfile.snippet) نمونهٔ تنظیم Caddy برای دامنه است. کانتینر کل مخزن را از پوشهٔ `app` کنار خودش می‌خواند. راه‌اندازی روی یک سرور لینوکسی که Docker و Caddy دارد:
+
+1. **پوشه‌ها را بسازید.** یک پوشه، مثلاً `/srv/claudepulse`، با دو پوشهٔ `app` و `data` در آن. پوشهٔ `data` باید برای کاربر `65534` (nobody) نوشتنی باشد: `chown 65534:65534 data`.
+2. **کد را در `app` بگذارید.** همان چینش مخزن: `pulse/` (با `fonts/`)، `central/central_*.py`، `report_server.py`، `prices.json`، و `central/report-settings.json` به نام `report-settings.json` (هشدارهای ویندوز در آن خاموش است). فایل `central/compose.yml` کنار `app` می‌رود.
+3. **تنظیم‌ها را بدهید (دلخواه).** در فایل `.env` کنار `compose.yml`: `CLAUDEPULSE_TZ` منطقهٔ زمانی صفحه‌ها (پیش‌فرض `Asia/Tehran`)، و `CLAUDEPULSE_REPO` نشانی مخزنی که رایانهٔ تازه از آن نصب می‌کند (پیش‌فرض همین مخزن؛ اگر از فورک خودتان اجرا می‌کنید، نشانی فورک).
+4. **شبکه و Caddy را وصل کنید.** یک بار `docker network create claudepulse_net` و `docker network connect claudepulse_net caddy`، سپس بلوک [Caddyfile.snippet](central/Caddyfile.snippet) را با دامنهٔ خودتان به Caddyfile بیفزایید. اگر CDN جلوی سرور نیست، نشانی را بی `http://` بنویسید تا Caddy خودش گواهی HTTPS بگیرد.
+5. **کانتینر را روشن کنید** با `docker compose up -d`، و نشانی `/healthz` باید `ok` بدهد.
+6. **صاحب حساب را بسازید.** ورود به صفحه‌ها با نام کاربری و گذرواژه است، و صاحب حساب یک بار روی خود سرور ساخته می‌شود:
 
 ```sh
 docker exec claudepulse python /app/central/central_server.py --data /data --user NAME --owner   # گذرواژه‌ای می‌سازد و نشان می‌دهد
@@ -176,6 +201,10 @@ docker exec claudepulse python /app/central/central_server.py --data /data --ren
 
 **گرفتن عدد رسمی.** خود Claude Code عدد رسمی را فقط گاه‌گاه از سرور می‌گیرد، پس ابزار هر ربع ساعت (در اجرای ساعتی و در ارسال به مرکز) آن را خودش می‌گیرد، با همان ورودی که Claude Code روی همین سیستم به حساب دارد. این ورود فقط خوانده می‌شود: اگر کهنه شده باشد ابزار از آن می‌گذرد و آن را تازه نمی‌کند، و توکن هرگز از سیستم بیرون نمی‌رود. آخرین عدد گرفته‌شده در `data/fetched-usage.json` می‌ماند. برای خاموش کردن این کار، در `report-settings.json` بنویسید `"fetch_usage": false`.
 
+**نشست‌های ابری.** نشست‌هایی که Claude Code در ابر Anthropic اجرا می‌کند (claude.ai/code و برنامهٔ گوشی) روی هیچ رایانه‌ای لاگ ندارند. ابزار فهرست آن‌ها را هم هر ربع ساعت با همان ورود و به همان شیوهٔ فقط‌خواندنی می‌گیرد و هر کدام را با نام «ابر-<نام مخزن>» در بایگانی می‌گذارد. برای خاموش کردن این کار، در `report-settings.json` بنویسید `"fetch_cloud": false`.
+
+این دو درخواست تنها کاری‌اند که ابزار خودش با اینترنت می‌کند، و هر دو فقط به `api.anthropic.com` می‌روند. هیچ‌کدام API عمومی و مستند Anthropic نیست، پس ممکن است بی‌خبر عوض شوند یا از کار بیفتند؛ در آن صورت گزارش همچنان ساخته می‌شود، فقط با ضریب تبدیل تقریبی و بی نشست‌های ابری.
+
 **وقتی عدد رسمی این هفته هنوز نیامده است.** تا پیش از رسیدن نخستین عدد رسمی یک پنجره، ابزار ضریب تبدیل را از پنجرهٔ دیگری وام می‌گیرد و برآوردها را «تقریبی» می‌نامد. صفحه در این حالت یادآوری می‌کند که Claude Code را روی همین رایانه (یا در گزارش مرکزی، روی یکی از سیستم‌ها) باز کنید یا دستور `/usage` را در آن بزنید؛ عدد رسمی در دور بعد می‌رسد.
 
 این عددها برآوردند و چند محدودیت دارند:
@@ -193,14 +222,14 @@ docker exec claudepulse python /app/central/central_server.py --data /data --ren
 | فایل | چه چیزی را تعیین می‌کند |
 | --- | --- |
 | [prices.json](prices.json) | قیمت هر مدل به دلار برای هر میلیون توکن، تاریخ انتشار هر مدل (`released`) و نسخهٔ تازه‌ترش (`superseded_by`). اگر قیمتی عوض شود، همین‌جا ویرایش کنید؛ وزن همهٔ تاریخچه با قیمت تازه دوباره حساب می‌شود. مدل تازه‌ای که در این فایل نیست با قیمت مدل پیشین همان خانواده و برچسب «قیمت موقت» حساب می‌شود و یک بار هشدار می‌دهد. |
-| [report-settings.json](report-settings.json) | روشن یا خاموش بودن هشدارها (`alerts_enabled`)، آستانه‌های هشدار به درصد (`thresholds`)، هشدار پر شدن سقف پیش از بازنشانی (`forecast_alert`)، زمان جایگزین بازنشانی برای وقتی که دادهٔ Claude Code در دسترس نباشد (`fallback_reset`)، قیمت هر طرح اشتراک (`plans`)، درگاه برنامهٔ نمایش در مرورگر (`viewer_port`، اکنون ۸۷۶۵)، نام این سیستم در خلاصه‌ها (`system_name`؛ اگر خالی باشد، نام کامپیوتر)، و هشدار مدل قدیمی (`old_model_alerts`، `old_model_min_pct_points` و پروژه‌هایی که عمداً مدل قدیمی را به کار می‌برند در `old_model_ignore`). آستانه‌های جاهای صرفه‌جویی زیر `efficiency` است؛ پروژه‌ای که موردی را عمداً دارد، با نامش یا به شکل `پروژه/نوع مورد` در `efficiency.ignore` نوشته می‌شود. |
+| [report-settings.json](report-settings.json) | روشن یا خاموش بودن هشدارها (`alerts_enabled`)، آستانه‌های هشدار به درصد (`thresholds`)، هشدار پر شدن سقف پیش از بازنشانی (`forecast_alert`)، زمان جایگزین بازنشانی برای وقتی که دادهٔ Claude Code در دسترس نباشد (`fallback_reset`؛ پنجرهٔ هفتگی هر حساب روز و ساعت خودش را دارد، پس این مقدار فقط حدسی است و اجرای دستی وقتی آن را به کار ببرد می‌گوید)، گرفتن خودکار عدد رسمی و نشست‌های ابری (`fetch_usage` و `fetch_cloud`، هر دو پیش‌فرض روشن)، قیمت هر طرح اشتراک (`plans`)، درگاه برنامهٔ نمایش در مرورگر (`viewer_port`، اکنون ۸۷۶۵)، نام این سیستم در خلاصه‌ها (`system_name`؛ اگر خالی باشد، نام کامپیوتر)، و هشدار مدل قدیمی (`old_model_alerts`، `old_model_min_pct_points` و پروژه‌هایی که عمداً مدل قدیمی را به کار می‌برند در `old_model_ignore`). آستانه‌های جاهای صرفه‌جویی زیر `efficiency` است؛ پروژه‌ای که موردی را عمداً دارد، با نامش یا به شکل `پروژه/نوع مورد` در `efficiency.ignore` نوشته می‌شود. |
 | `data/account-settings.json` | قیمت ماهانه و تاریخ تمدید هر حساب، وقتی طرح حساب آن را نمی‌دهد. گزینهٔ `--renews` همین فایل را می‌نویسد. |
 
 هر هشدار در هر هفته فقط یک بار فرستاده می‌شود.
 
 ## پیش‌نیازها
 
-- ویندوز ۱۰ یا ۱۱ (برای ارسال به سرور مرکزی، لینوکس هم کافی است)
+- سیستم‌عامل ویندوز ۱۰ یا ۱۱. اجرای خودکار و اعلان‌ها فقط در ویندوز کار می‌کنند. در لینوکس ارسال به سرور مرکزی با زمان‌سنج systemd کار می‌کند؛ اجرای دستی گزارش و برنامهٔ نمایش در لینوکس و مک آزموده نشده است، و در مک عدد رسمی گرفته نمی‌شود، چون Claude Code ورودش را آنجا در Keychain نگه می‌دارد.
 - پایتون ۳٫۱۲ (بدون هیچ بستهٔ اضافه)
 - خود Claude Code روی همین کامپیوتر، چون لاگ‌هایش منبع این ابزار است
 
@@ -218,4 +247,5 @@ docker exec claudepulse python /app/central/central_server.py --data /data --ren
 | [prices.json](prices.json) و [report-settings.json](report-settings.json) | تنظیمات (بخش بالا) |
 | [CLAUDE.md](CLAUDE.md) و [docs](docs) | راهنمای فنی برای Claude Code و برای هر کسی که روی کد کار می‌کند |
 | [LICENSE](LICENSE) | مجوز MIT |
+| [SECURITY.md](SECURITY.md) | راه گزارش یک مشکل امنیتی |
 | [legacy](legacy) | نسخهٔ قدیمی PowerShell. گزارش‌هایی که پیش از ۱۳ مهر ۱۴۰۵ با آن ساخته شده‌اند عددهای نادرست دارند. |
