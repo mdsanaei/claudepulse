@@ -84,6 +84,9 @@ def main(argv=None):
         f"Forecast: burn {e['burn_pct_per_day_last_24h']} pts/day, at reset {e['at_reset_pct']}%, hits 100% at {e['hits_100_at']}",
         f"Total: ${data['totals']['cost_usd']}  responses {data['totals']['responses']}  calibration ${data['calibration']['usd_per_pct']}/pt",
     ]
+    if w["source"] == "fallback":
+        lines.insert(1, "Note: Claude Code's cache had no weekly window, so it is guessed from fallback_reset in report-settings.json; "
+                        "open Claude Code or run /usage once and the next run uses the real one.")
     for p in data["projects"]:
         lines.append(f"  {p['name']}: ${p['cost_usd']}  {p['est_pct_points']} pts")
     if data["unknown_models"]:
