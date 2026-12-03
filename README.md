@@ -248,4 +248,3 @@ docker exec claudepulse python /app/central/central_server.py --data /data --ren
 | [CLAUDE.md](CLAUDE.md) و [docs](docs) | راهنمای فنی برای Claude Code و برای هر کسی که روی کد کار می‌کند |
 | [LICENSE](LICENSE) | مجوز MIT |
 | [SECURITY.md](SECURITY.md) | راه گزارش یک مشکل امنیتی |
-| [legacy](legacy) | نسخهٔ قدیمی PowerShell. گزارش‌هایی که پیش از ۱۳ مهر ۱۴۰۵ با آن ساخته شده‌اند عددهای نادرست دارند. |
