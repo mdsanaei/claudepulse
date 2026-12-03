@@ -1,6 +1,7 @@
 
 # --- ClaudePulse (report.example.ir) — central usage report ------------------
-# Plain HTTP on :80; public HTTPS is provided by ArvanCloud's CDN (TLS ends at the CDN).
+# Plain HTTP on :80, for a site behind a CDN that provides public HTTPS (TLS ends at the CDN). Without a CDN, write the
+# address without "http://" and Caddy fetches a certificate itself.
 # Reaches the "claudepulse" container over the external claudepulse_net network (Caddy is connected to it); see compose.yml beside this file.
 http://report.example.ir, http://www.report.example.ir {
 	encode gzip

@@ -9,8 +9,11 @@ services:
     container_name: claudepulse
     command: ["python", "/app/central/central_server.py", "--data", "/data", "--host", "0.0.0.0", "--port", "8000"]
     user: "65534:65534"
+    # Two settings may be given in a .env file beside this one: CLAUDEPULSE_TZ, the time zone the pages show (default
+    # Asia/Tehran), and CLAUDEPULSE_REPO, the repository a new system clones (default the original; set it on a fork's server).
     environment:
-      TZ: Asia/Tehran
+      TZ: ${CLAUDEPULSE_TZ:-Asia/Tehran}
+      CLAUDEPULSE_REPO: ${CLAUDEPULSE_REPO:-}
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
     volumes:

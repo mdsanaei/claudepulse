@@ -36,7 +36,8 @@ LOCK = threading.Lock()
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
 SYS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 ALPHA = "abcdefghjkmnpqrstuvwxyz23456789"   # no 0/o, 1/l/i: a password is often read off a screen and typed
-REPO = "https://github.com/mdsanaei/claudepulse.git"
+# the repository a new system clones in the ready command on /access; a server run from a fork sets CLAUDEPULSE_REPO (compose.yml)
+REPO = os.environ.get("CLAUDEPULSE_REPO") or "https://github.com/mdsanaei/claudepulse.git"
 FAILS = {}       # ("ip", address) or ("u", name) -> times of wrong passwords
 FLASH = {}       # id -> (expires, kind, html): the one-time message after a POST to /access
 _SEEN = {}       # name -> when its «seen» was last written
