@@ -61,6 +61,7 @@ The picker «پروژه» (2026-10-10, report_server.project_pick) limits a page
 joined by "."): every figure is then theirs, while the limit, the estimate and the forecast stay the account's.
 """
 import argparse
+import contextlib
 import hashlib
 import hmac
 import html
@@ -81,6 +82,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # central_access
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # pulse/, report_server
 import central_access as ca  # noqa: E402
 import central_funds as cf  # noqa: E402
+import central_costs as cc  # noqa: E402
 from pulse import report_render as rr  # noqa: E402
 import report_server as rs  # noqa: E402
 from pulse import usage_engine as eng  # noqa: E402
@@ -596,7 +598,8 @@ def site_links(here=None):
     name = (user or {}).get("name") if via == "session" else None
     who = f'<span class="who" title="نام کاربری شما">{html.escape(name)}</span>' if name else ""
     logout = '<a class="sl" href="/logout" title="خروج از گزارش در این مرورگر">خروج</a>' if via == "session" else ""
-    return ("" if scope else systems_link(here == "/systems")) + funds + access + who + logout
+    costs = f'<a class="sl" href="/costs"{cur("/costs")} title="سهم هر سیستم از مبلغ هر ماه اشتراک، به دلار و تومان">هزینهٔ سیستم‌ها</a>'
+    return ("" if scope else systems_link(here == "/systems")) + costs + funds + access + who + logout
 
 
 def central_active_filters(key, view):
@@ -1322,6 +1325,33 @@ def groups_form(err=None, saved=None):
             '<div class="gsave"><button type="submit">ذخیرهٔ گروه‌ها</button></div></form></section>')
 
 
+def costs_months(a):
+    """(billing_months of account `a` (None: the default) as the page's viewer sees it, the one system they are limited to or
+    None). Systems in a group are counted as the group, unless the viewer sees one member only; a system's left-out rows
+    count toward it."""
+    scope = getattr(ROLE, "scope", None)
+    mo = member_of() if grouped(scope) else {}
+    key_of = lambda p: (lambda b: mo.get(b, b))(p[:-len(MARK)] if p.endswith(MARK) else p)
+    s = eng.load_settings()
+    rs.set_account(s, a)
+    st = central_settings_stamp()
+    ckey = (a, tuple(sorted(mo.items())))
+    with (contextlib.nullcontext() if cc.fresh(ckey, st) else rs.ONE):  # one heavy build at a time, as the report pages
+        res = cc.months_of(lambda: eng.open_ledger(rs.LEDGER[0]), s, central_live(), datetime.now(), key_of, ckey, st)
+    return res, scope
+
+
+def costs_page(params, err=None, form=None):
+    a = rs.chosen_account(params)
+    res, scope = costs_months(a)
+    v = rs.accounts()
+    accts = ([dict(x, href="/costs" + ("" if x["id"] == v["default"] else "?a=" + urllib.parse.quote(x["id"]))) for x in v["accounts"]]
+             if len(v["ids"]) > 1 else [])
+    nav = rs.NAV_CSS + rs.site_bar(site_links("/costs"))
+    return cc.page(cc.view(res, scope), SYS_CSS, nav, owner=getattr(ROLE, "v", None) == "owner", scope=scope, account=a,
+                   accounts=accts, current=a or v["default"], saved=bool(params.get("saved")), err=err, form=form)
+
+
 def all_system_names():
     return sorted(set(systems()) | set(load_keys()["systems"].values()))
 
@@ -1351,7 +1381,7 @@ def safe_next(n):
     return n
 
 
-PAGES = ("/", "/index.html", "/download", "/status", "/systems", "/projects", "/funds", "/access")
+PAGES = ("/", "/index.html", "/download", "/status", "/systems", "/projects", "/funds", "/access", "/costs")
 
 
 SYSPOP_CSS = """<style>
@@ -1496,6 +1526,8 @@ class Handler(rs.Handler):
             if role != "owner" and via != "session":
                 return self._send(403, locked_page())
             return self._send(200, access_page(params, user, via, self._base(), role, scope))
+        if u.path == "/costs":  # «هزینهٔ سیستم‌ها» (2026-12-06): every viewer; a viewer of one system sees only that system
+            return self._send(200, costs_page(params))
         if u.path == "/funds":  # the page's address until 2026-10-09
             return self._send(301, "", headers={"Location": "/projects" + ("?" + u.query if u.query else "")})
         if u.path == "/projects":  # «نام‌گذاری پروژه‌ها»: the owner every system's projects, a viewer the one system they may name
@@ -1535,6 +1567,8 @@ class Handler(rs.Handler):
         u = urllib.parse.urlsplit(self.path)
         if u.path in ("/projects", "/funds"):
             return self.post_funds()
+        if u.path == "/costs":
+            return self.post_costs()
         if u.path == "/login":
             return self.post_login()
         if u.path == "/access":
@@ -1598,6 +1632,29 @@ class Handler(rs.Handler):
             return self._send(500, locked_page("کار انجام نشد؛ خطای سرور در گزارش اجرا ثبت شد."))
         return self._send(303, "", headers={"Location": "/access?m=" + ca.flash(kind, body)})
 
+    def post_costs(self):
+        """The owner's amounts and rates on /costs; back to the page with a message, or the page with the error and nothing saved."""
+        role, scope, user, via = self._auth()
+        if role != "owner" or not self._same_origin():
+            return self._send(403, locked_page())
+        try:
+            form = self._form(256 * 1024)
+        except ValueError:
+            return self._send(400, "")
+        ROLE.v, ROLE.scope, ROLE.user, ROLE.via = role, scope, user, via
+        a = rs.chosen_account({"a": form.get("a")})
+        try:
+            res = costs_months(a)[0]  # its account is the one the page showed (the default resolved to its id)
+            labels = {cc.month_key(m): cc.label(datetime.strptime(m["start"], eng.FMT), datetime.strptime(m["end"], eng.FMT))
+                      for m in res["months"]}
+            err = cc.apply(form, res["account"], labels)
+        except Exception:
+            eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} central costs save FAILED\n{traceback.format_exc()}")
+            return self._send(500, locked_page("کار انجام نشد؛ خطای سرور در گزارش اجرا ثبت شد."))
+        if err:
+            return self._send(200, costs_page({"a": a} if a else {}, err=err, form=form))
+        return self._send(303, "", headers={"Location": "/costs?" + urllib.parse.urlencode(dict({"saved": "1"}, **({"a": a} if a else {})))})
+
     def post_funds(self):
         """The form of /projects: the owner, or a viewer for the one system they may name. The cookies are SameSite=Lax, so
         another site cannot post it, and a browser's Origin, when sent, must be this host."""
@@ -1644,6 +1701,8 @@ def setup(data_dir):
     eng.ACCOUNT_SETTINGS_FILE = os.path.join(data_dir, "account-settings.json")
     RULES_FILE[0] = os.path.join(data_dir, "account-rules.json")
     cf.FILE[0] = os.path.join(data_dir, "funds.json")
+    cc.FILE[0] = os.path.join(data_dir, "month-costs.json")
+    cc.FONT_URL[0] = rs.FONT_URL
     cf.MARK[0] = MARK
     GROUPS_FILE[0] = os.path.join(data_dir, "system-groups.json")
     eng.mirror_conn = central_mirror_conn

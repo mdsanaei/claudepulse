@@ -3037,6 +3037,101 @@ def build_monthly(conn, now, months_ago, live, settings, pricer):
                         extra={"anchor": anchor_src, "months_ago": months_ago}, prev2=(qqs, pps))
 
 
+def billing_months(conn, now, live, settings, pricer, key_of=None):
+    """Every billing month of the page's account, newest first, from the one holding its first response to the current one,
+    with each group's % of the month's capacity (`key_of(project)`, default the project; each response at the rate of its
+    own Claude window, as build_period weighs it) and API dollars. Made on 2026-12-06 for the central report's /costs, where
+    the owner splits each month's amount among the systems by their share of that month's usage. Nothing is hidden: rows a
+    page would leave out (`hide_projects`) count here, since the capacity they used was paid for too. When a window of a
+    month has no rate at all, that month's `pts` are None and its shares fall back to API dollars (`approx`)."""
+    pricer.learn(conn)
+    af = account_scope(conn, settings, now)
+    if af.sel:
+        live = live_for(conn, live, af)
+    key_of = key_of or (lambda p: p)
+    hist = load_plan_history(conn, af)
+    renews = account_renewal(settings, af)
+    price = account_price(settings, af)
+    first = None
+    for (t, acct) in conn.execute("SELECT MIN(ts), account FROM responses GROUP BY account"):
+        if t and af.ok(acct):
+            t = local(t)
+            first = t if first is None or t < first else first
+    if first is None:
+        return {"account": af.id, "months": []}
+    spans, k = [], 0
+    while True:
+        a, b, src = billing_period(hist, now, k, renews)
+        spans.append((a, b, src))
+        if a <= first or k > 120:
+            break
+        k += 1
+    lo_need = spans[-1][0]
+    ws0, _, _, _, _ = compute_window(now, 0, live, settings)
+    k = math.floor((lo_need - ws0) / timedelta(days=7))
+    windows = []
+    while ws0 + timedelta(days=7 * k) < max(spans[0][1], now):
+        windows.append((ws0 + timedelta(days=7 * k), ws0 + timedelta(days=7 * (k + 1))))
+        k += 1
+    snaps = [s for s in load_snapshots(conn, af) if fetched_local(s) <= now]
+    lo = min(x for x in (lo_need, windows[0][0], borrowed_from(snaps)) if x is not None)
+    recs = []
+    for _, t, proj, sess, sub, _, speed, v, _, src, eff, th, skill, acct, ok, wi in load_rows(
+            conn, pricer, False, to_utc_str(lo - timedelta(hours=1))):
+        if t < lo or t > now or not af.ok(acct):
+            continue
+        recs.append(Rec.of(t, proj, sess, acct, v, ok, wi, sub, speed, src, eff, th, skill, full=False))
+    recs.sort(key=lambda r: r["ts"])
+    tss = [r["ts"] for r in recs]
+    cum = [0.0]
+    for r in recs:
+        cum.append(cum[-1] + r["cost0"])
+
+    def cost_range(a, b):
+        return cum[bisect.bisect_left(tss, b)] - cum[bisect.bisect_left(tss, a)]
+
+    events = load_limit_events(conn, lo, now + timedelta(days=1), af)
+    capw = {}
+    for a, b in windows:
+        if b <= lo_need:
+            continue
+        cal = calibrate(a, b, now, snaps, events, recs, cost_range)
+        u = cal["usd_per_pct"]
+        capw[(a, b)] = 1 + len([x for x in cal["resets"] if x["resumed_at"] <= now])
+        for r in recs[bisect.bisect_left(tss, a):bisect.bisect_left(tss, b)]:
+            r["w"] = 1 / u if u else None  # % points of one weekly limit per API dollar
+    months = []
+    for a, b, src in spans:
+        if a > now:
+            continue
+        std = (b - a).total_seconds() / 86400 / 7 * 100
+        cap = max(std, sum(max(0.0, (min(y, b) - max(x, a)).total_seconds()) / 86400 / 7 * 100 * n for (x, y), n in capw.items()))
+        rs_ = recs[bisect.bisect_left(tss, a):bisect.bisect_left(tss, b)]
+        have_w = all(r.get("w") is not None for r in rs_)
+        by = {}
+        for r in rs_:
+            e = by.setdefault(key_of(r["proj"]), {"pts": 0.0, "api_usd": 0.0, "responses": 0, "sessions": set()})
+            e["api_usd"] += r["cost"]
+            e["pts"] += r["cost"] * r["w"] * 100 / cap if have_w else 0.0
+            e["responses"] += 1
+            e["sessions"].add((r["proj"], r["sess"]))
+        tot_pts = sum(e["pts"] for e in by.values())
+        tot_api = sum(e["api_usd"] for e in by.values())
+        rows = []
+        for g, e in sorted(by.items(), key=lambda kv: -(kv[1]["pts"] if have_w else kv[1]["api_usd"])):
+            base = (e["pts"] / tot_pts if tot_pts else 0.0) if have_w else (e["api_usd"] / tot_api if tot_api else 0.0)
+            rows.append({"key": g, "pct_points": round(e["pts"], 3) if have_w else None, "share": base,
+                         "api_usd": round(e["api_usd"], 2), "responses": e["responses"], "sessions": len(e["sessions"])})
+        days = (b - a).total_seconds() / 86400
+        months.append({"start": a.strftime(FMT), "end": b.strftime(FMT), "anchor": src, "partial": now < b,
+                       "days": round(days, 2), "days_elapsed": round(max(0.0, (min(b, now) - a).total_seconds()) / 86400, 2),
+                       "capacity_pct": round(cap, 2), "capacity_weeks": round(cap / 100, 3),
+                       "pct_points": round(tot_pts, 3) if have_w else None, "api_usd": round(tot_api, 2), "approx": not have_w,
+                       "plan_usd": subscription_cost(plan_segments(hist, a, b, settings, price)[0], days),
+                       "rows": rows})
+    return {"account": af.id, "months": months}
+
+
 def period_bounds(ptype, now, offset=0, hist=None):
     """[start, end) and the previous period of the same kind for the period types the viewer offers (not the Claude window).
     `day` (2026-10-10, the owner's request): one calendar day from 00:00 to 24:00 local time, `offset` days back."""
