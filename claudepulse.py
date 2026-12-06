@@ -77,7 +77,8 @@ def main(argv=None):
     eng.log_line(f"{datetime.now():%Y-%m-%d %H:%M:%S} ok {dt:.1f}s window={w['start']}..{w['end']} new_responses={t['responses_added']} "
                  f"updated={t['responses_updated']} official={o['percent']} estimate={e['now_pct']} "
                  f"alerts={[x['kind'] for x in data['alerts']]}" + (f" fetch={eng.FETCH_STATUS[0]}" if eng.FETCH_STATUS[0] not in (None, 'skip') else "")
-                 + (f" cloud={eng.CLOUD_STATUS[0]} +{t.get('cloud_added', 0)}" if eng.CLOUD_STATUS[0] else ""))
+                 + (f" cloud={eng.CLOUD_STATUS[0]} +{t.get('cloud_added', 0)}" if eng.CLOUD_STATUS[0] else "")
+                 + (f" unreadable={t['files_unreadable']}" if t.get("files_unreadable") else ""))
     lines = [
         f"Window: {w['start']} -> {w['end']}  ({w['source']}, {w['hours_left']} h left)",
         f"Official: {o['percent']}%  (fetched {o['fetched_at']})   Estimate now: {e['now_pct']}%",
@@ -97,7 +98,8 @@ def main(argv=None):
     if data.get("monthly_folder"):
         lines.append(f"Monthly: {data['monthly_folder']}")
     lines.append(f"Run: {dt:.1f}s  files {t['files_scanned']} scanned/{t['files_read']} read, {t['new_lines']} new lines, "
-                 f"+{t['responses_added']} / ~{t['responses_updated']} responses")
+                 f"+{t['responses_added']} / ~{t['responses_updated']} responses"
+                 + (f", {t['files_unreadable']} log files could not be read" if t.get("files_unreadable") else ""))
     eng.out("\n".join(lines))
     return 0
 

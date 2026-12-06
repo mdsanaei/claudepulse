@@ -23,6 +23,12 @@ from datetime import datetime, timedelta, timezone
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the repository folder (this file is in pulse/)
 HOME = os.path.expanduser("~")
 LOGS = os.path.join(HOME, ".claude", "projects")
+if os.name == "nt" and not LOGS.startswith("\\\\"):
+    # Claude Code's folder names can push a log file's path past Windows' 260-character limit (the desktop app's scratch
+    # folders give ~270): without long paths turned on in Windows, open() then fails and ingest skipped every such file in
+    # silence, leaving the reports empty (issue #1, 2026-12-06). The extended-length prefix lifts the limit; os.scandir
+    # carries it into each entry's path. The keys stored in `files` are built from the names only, so they do not change.
+    LOGS = "\\\\?\\" + os.path.abspath(LOGS)
 CONFIG = os.path.join(HOME, ".claude.json")
 # Claude Code's sign-in on this system; its accessToken is used, read-only and never refreshed, to fetch the official number
 # (fetch_usage, 2026-10-24). It never leaves the system and is never written anywhere.
@@ -188,8 +194,14 @@ def load_prices():
     return p
 
 
-def fname(s):
-    return re.sub(r'[<>:"/\\|?*]', "_", s)
+def fname(s, limit=80):
+    """A file name made from a project's name. A long name (the desktop app's scratch folders give ~190 characters) would
+    push the CSV's path past Windows' 260-character limit and stop the run, so it keeps only its last characters, where
+    such names differ, and a short hash of the whole name so two of them never share a file."""
+    s = re.sub(r'[<>:"/\\|?*]', "_", s)
+    if len(s) > limit:
+        s = s[-(limit - 9):].lstrip("-_ ") + "-" + hashlib.sha256(s.encode("utf-8")).hexdigest()[:8]
+    return s
 
 
 # ---------------------------------------------------------------- pricing
@@ -867,6 +879,7 @@ def ingest(conn, stats):
     files = scan_files()
     stats["files_scanned"] = len(files)
     stats["files_read"] = 0
+    stats["files_unreadable"] = 0  # listed but could not be read; the run log names the count, so a skip is never silent
     stats["new_lines"] = 0
     stats["_changes"] = 0
     stats["min_new_ts"] = None
@@ -880,6 +893,7 @@ def ingest(conn, stats):
         try:
             st = e.stat()
         except OSError:
+            stats["files_unreadable"] += 1
             continue
         k = known.get(rel)
         off = 0
@@ -894,6 +908,7 @@ def ingest(conn, stats):
                 f.seek(off)
                 buf = f.read()
         except OSError:
+            stats["files_unreadable"] += 1
             continue
         end = buf.rfind(b"\n")
         if end < 0:
