@@ -61,7 +61,6 @@ The picker «پروژه» (2026-10-10, report_server.project_pick) limits a page
 joined by "."): every figure is then theirs, while the limit, the estimate and the forecast stay the account's.
 """
 import argparse
-import contextlib
 import hashlib
 import hmac
 import html
@@ -1336,9 +1335,14 @@ def costs_months(a):
     rs.set_account(s, a)
     st = central_settings_stamp()
     ckey = (a, tuple(sorted(mo.items())))
-    with (contextlib.nullcontext() if cc.fresh(ckey, st) else rs.ONE):  # one heavy build at a time, as the report pages
-        res = cc.months_of(lambda: eng.open_ledger(rs.LEDGER[0]), s, central_live(), datetime.now(), key_of, ckey, st)
-    return res, scope
+
+    def compute():
+        conn = eng.open_ledger(rs.LEDGER[0])
+        try:
+            return eng.billing_months(conn, datetime.now(), central_live(), s, eng.Pricer(eng.load_prices()), key_of)
+        finally:
+            conn.close()
+    return cc.months_of(compute, ckey, st, rs.ONE), scope  # one heavy build at a time, as the report pages
 
 
 def costs_page(params, err=None, form=None):

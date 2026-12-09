@@ -111,23 +111,33 @@ def apply(form, account, labels):
     return None
 
 
-def fresh(ckey, stamp_):
+def months_of(compute, ckey, stamp_, guard=None):
+    """The engine's billing_months for one account and grouping (`compute()`), kept until the settings change. Once older than
+    FRESH_S it is still served at once and recomputed in the background (one at a time per key, under `guard`, the viewer's
+    one-build-at-a-time lock), since on the server it takes about 20 s (2026-12-09, the first deploy); only a key never
+    computed, or one whose settings changed, makes the request wait."""
     with LOCK:
         e = CACHE.get(ckey)
-        return bool(e and e["stamp"] == stamp_ and time.time() - e["t"] < FRESH_S)
-
-
-def months_of(conn_factory, settings, live, now, key_of, ckey, stamp_):
-    """The engine's billing_months for one account and grouping, kept for FRESH_S unless the settings changed."""
-    with LOCK:
-        e = CACHE.get(ckey)
-        if e and e["stamp"] == stamp_ and time.time() - e["t"] < FRESH_S:
+        if e and e["stamp"] == stamp_:
+            if time.time() - e["t"] >= FRESH_S and not e.get("busy"):
+                e["busy"] = True
+                threading.Thread(target=_refresh, args=(compute, ckey, stamp_, guard), daemon=True).start()
             return e["v"]
-    conn = conn_factory()
+    return _refresh(compute, ckey, stamp_, guard)
+
+
+def _refresh(compute, ckey, stamp_, guard):
     try:
-        v = eng.billing_months(conn, now, live, settings, eng.Pricer(eng.load_prices()), key_of)
-    finally:
-        conn.close()
+        if guard is not None:
+            with guard:
+                v = compute()
+        else:
+            v = compute()
+    except Exception:
+        with LOCK:
+            if ckey in CACHE:
+                CACHE[ckey]["busy"] = False
+        raise
     with LOCK:
         CACHE[ckey] = {"stamp": stamp_, "t": time.time(), "v": v}
         for k in sorted(CACHE, key=lambda k: CACHE[k]["t"])[:-8]:
