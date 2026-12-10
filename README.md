@@ -22,9 +22,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-scheduled-task.ps1
 # then open http://127.0.0.1:8765/
 ```
 
-**What leaves your computer.** The logs, the archive (`data/`) and the reports (`reports/`) stay on your computer, and the viewer answers only on 127.0.0.1. On its own the tool makes two kinds of request, both to `api.anthropic.com` with your Claude Code sign-in, read-only (the token is never refreshed, stored or sent anywhere else): every 15 minutes it fetches the official weekly-limit percentage, and the list of your Claude Code cloud sessions (claude.ai/code, the phone app). Neither is a documented public API, so either may stop working without notice. Turn them off with `"fetch_usage": false` and `"fetch_cloud": false` in `report-settings.json`. If you connect a computer to a central report, it sends only numbers and hashed ids, never a project name, folder path or session title.
+## ⚠️ Security Notice – OAuth Token Use (Updated 2026-12-10)
 
-The figures are estimates: Anthropic does not publish how the limit is weighted, so the tool weighs each response at API prices and calibrates that against the official percentage. MIT licence; to report a security problem, see [SECURITY.md](SECURITY.md).
+**IMPORTANT:** Versions before 2026-12-10 included features (`fetch_usage` and `fetch_cloud`) that used your Claude Code OAuth token to fetch usage statistics and cloud session data from Anthropic's API. **This use of OAuth tokens in third-party tools may violate Anthropic's Terms of Service** and has resulted in account suspensions.
+
+**These features are now DISABLED by default** as of this commit. If you were using an earlier version:
+1. Update immediately: `git pull`
+2. Verify `report-settings.json` has `"fetch_usage": false` and `"fetch_cloud": false`
+3. If your account was suspended, see the appeal guidance below
+
+**What the tool does now:** It reads only the local log files Claude Code writes to your disk, and the cached usage percentage from `~/.claude.json` (which Claude Code itself updates when you run `/usage`). No requests are made to Anthropic's servers by default.
+
+**If you choose to re-enable these features** (not recommended): Set `"fetch_usage": true` or `"fetch_cloud": true` in `report-settings.json`. You do so at your own risk and in full knowledge that this may violate Terms of Service.
+
+**What leaves your computer.** The logs, the archive (`data/`) and the reports (`reports/`) stay on your computer, and the viewer answers only on 127.0.0.1. With the default settings, the tool makes no network requests. If you connect a computer to a central report, it sends only numbers and hashed ids, never a project name, folder path or session title.
+
+The figures are estimates: Anthropic does not publish how the limit is weighted, so the tool weighs each response at API prices and calibrates that against the official percentage when available.
+
+**If your account was suspended:** This tool's earlier versions used OAuth tokens in a way that may have violated Terms of Service. The implementation was suggested by Claude itself in an earlier session, but that does not change the outcome. To appeal:
+1. Update this tool immediately (disable the problematic features)
+2. Contact Anthropic support at support@anthropic.com or https://support.anthropic.com
+3. Explain that you acted in good faith based on AI guidance, had no knowledge this violated ToS, and have immediately disabled the problematic code
+4. Show evidence you've fixed the issue (link to this repository with the timestamp of this commit)
+
+MIT licence; to report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## نصب روی کامپیوتر تازه
 

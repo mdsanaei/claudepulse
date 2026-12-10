@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 import secrets
+import sqlite3
 import sys
 import time
 import traceback
@@ -406,12 +407,20 @@ def main(argv=None):
         eng.log_line(f"{stamp} central sync: server not reachable ({e}); will retry")
         say(f"server not reachable: {e}")
         return 1
+    except sqlite3.OperationalError as e:
+        if "locked" not in str(e):
+            eng.log_line(f"{stamp} central sync FAILED\n{traceback.format_exc()}")
+            raise
+        # the hourly run held the ledger's write lock past the busy timeout (2026-12-09); nothing is lost, the next run sends it
+        eng.log_line(f"{stamp} central sync: ledger busy ({e}); will retry")
+        say(f"ledger busy: {e}")
+        return 1
     except Exception:
         eng.log_line(f"{stamp} central sync FAILED\n{traceback.format_exc()}")
         raise
     nb = sent.pop("bytes", None)
     summary = (", ".join(f"{k} {v}" for k, v in sent.items() if v) or "nothing new") + (f"; {nb / 1024:.1f} KB sent" if nb else "")
-    if eng.FETCH_STATUS[0] not in (None, "skip"):
+    if eng.FETCH_STATUS[0] not in (None, "skip", "no-token", "token-expired"):
         summary += f"; official number fetched: {eng.FETCH_STATUS[0]}"
     if eng.CLOUD_STATUS[0]:
         summary += f"; cloud sessions fetched: {eng.CLOUD_STATUS[0]}"

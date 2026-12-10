@@ -62,8 +62,8 @@ DEFAULT_SETTINGS = {
     "forecast_alert": True,
     "fallback_reset": {"weekday": "Tuesday", "hour": 17, "minute": 30},
     "system_name": "",
-    "fetch_usage": True,
-    "fetch_cloud": True,
+    "fetch_usage": False,
+    "fetch_cloud": False,
     "plans": [
         {"match": "max_20x", "name": "Max 20x", "monthly_usd": 200},
         {"match": "max_5x", "name": "Max 5x", "monthly_usd": 100},
@@ -1250,7 +1250,7 @@ def clean_segs(segs):
 def fetch_usage(cfg):
     """Ask Claude for the official weekly number with this system's own Claude Code sign-in, at most every FETCH_EVERY_MIN
     minutes, and keep it in FETCHED_FILE (2026-10-24: the owner chose this over waiting for /usage). The token is only read:
-    an expired one is skipped, never refreshed, so Claude Code's sign-in is never touched. Returns "ok", "skip" or an error."""
+    an expired one is skipped, never refreshed, so Claude Code's sign-in is never touched. Returns "ok", "skip" (not due yet), "no-token", "token-expired" or an error."""
     state = load_json(FETCHED_FILE, {}) or {}
     now_ms = int(time.time() * 1000)
     if now_ms - (state.get("tried_ms") or 0) < FETCH_EVERY_MIN * 60000:
@@ -1259,9 +1259,9 @@ def fetch_usage(cfg):
     account = ((cfg or {}).get("oauthAccount") or {}).get("accountUuid")
     token = o.get("accessToken")
     if not token or not account:
-        return "skip"  # no subscription sign-in here (an API key, or a system that keeps it in a keychain)
+        return "no-token"  # no usable sign-in in the credentials file (an API key, a keychain, or a file Claude Code has emptied); named in the run log since 2026-12-09
     if (o.get("expiresAt") or 0) < now_ms + 60000:
-        return "skip"  # Claude Code renews it the next time it runs
+        return "token-expired"  # Claude Code renews it the next time it runs
     state["tried_ms"] = now_ms
     try:
         import urllib.request
