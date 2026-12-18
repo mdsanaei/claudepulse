@@ -332,19 +332,19 @@ API_NOTE = ("Claude Code در این مصرف با کلید API کار کرده 
 
 
 def usage_hint_html(D):
-    """The note shown while the current Claude window has no official number yet. Since 2026-10-24 the tool fetches the number
-    itself every quarter of an hour (fetch_usage), so this is rare: no system signed in to the subscription has run the hourly
-    run or the sync with a live sign-in since the reset. /usage in Claude Code still fetches it at once."""
+    """The note shown while the current Claude window has no official number yet. The tool only reads the number Claude Code
+    keeps in its own cache (~/.claude.json); Claude Code fetches it now and then, and at once on /usage. Rewritten on
+    2026-12-17, when the tool's own fetch with Claude Code's sign-in (fetch_usage) was removed as against Anthropic's terms."""
     X = D.get("window_extra") or {}
     if X.get("is_past_window") or (D.get("window") or {}).get("weeks_ago") or (D.get("official") or {}).get("percent") is not None or is_api(D):
         return ""
     where = "روی یکی از سیستم‌های متصل به مرکز" if D.get("central") else "روی همین رایانه"
     state = ("برآوردهای این صفحه تقریبی‌اند، چون ضریب تبدیل از عدد رسمی پنجرهٔ دیگری ساخته شده است."
              if (D.get("calibration") or {}).get("usd_per_pct") else "درصد مصرف و پیش‌بینی ساخته نشده‌اند، چون ضریبی برای تبدیل دلار به درصد نیست.")
-    body = (f"{state} این ابزار هر ربع ساعت عدد رسمی را با ورود Claude Code به حساب از Anthropic می‌گیرد، ولی از آغاز این پنجره "
-            "هنوز نتوانسته است؛ معمولاً چون Claude Code مدتی اجرا نشده و ورودش تازه نشده است. با باز کردن Claude Code "
-            f"{where} عدد در دور بعد می‌رسد؛ دستور "
-            '<bdi class="lat" dir="ltr">/usage</bdi> در آن هم عدد را بی‌درنگ می‌گیرد.')
+    body = (f"{state} این ابزار عدد رسمی را خودش از Anthropic نمی‌گیرد؛ فقط عددی را می‌خواند که خود Claude Code گاه‌به‌گاه می‌گیرد "
+            "و روی رایانه نگه می‌دارد، و از آغاز این پنجره هنوز چنین عددی ثبت نشده است. با زدن دستور "
+            '<bdi class="lat" dir="ltr">/usage</bdi> '
+            f"در Claude Code {where}، عدد بی‌درنگ گرفته می‌شود و در اجرای بعدی این ابزار به گزارش می‌رسد.")
     return (f'<div class="callout hidden-note" role="note"><p class="vl">عدد رسمی این هفته هنوز نیامده است</p>'
             f'<p><!--keep-->{body}<!--/keep--></p></div>')
 
@@ -364,8 +364,8 @@ def outside_html(D):
     n1 = lambda x: fa(x, 0 if round(x, 1) == int(x) else 1)
     lat = lambda x: f'<bdi class="lat" dir="ltr">{x}</bdi>'
     mine = "سیستم‌های متصل به مرکز" if central else "همین رایانه"
-    where = (("سیستمی که به مرکز وصل نیست، " if central else "سیستم دیگری که با همین حساب کار می‌کند، نشست‌های ابری که هنوز خوانده نشده‌اند، ")
-             + f"گفت‌وگوهای {lat('claude.ai')} یا {lat('Cowork')}")
+    where = (("سیستمی که به مرکز وصل نیست، " if central else "سیستم دیگری که با همین حساب کار می‌کند، ")
+             + f"نشست‌های ابری Claude Code ({lat('claude.ai/code')} و برنامهٔ گوشی)، گفت‌وگوهای {lat('claude.ai')} یا {lat('Cowork')}")
     t0, t1 = T(O["from"]), T(O["to"])
     L = O["largest"]
     a, b = T(L["from"]), T(L["to"])
@@ -2022,9 +2022,9 @@ def _cur_window_html(D):
         h = T(cw["hits_100_at"])
         t += f"؛ با آهنگ فعلی حدود {jfull(h)}، {hm(h)} به سقف می‌رسد"
     if cw.get("approx"):
-        t += ("؛ عدد رسمی این پنجره هنوز نیامده و برآوردها تقریبی‌اند: برای عدد دقیق، Claude Code را "
+        t += ("؛ عدد رسمی این پنجره هنوز نیامده و برآوردها تقریبی‌اند: برای عدد دقیق، "
               + ("روی یکی از سیستم‌های متصل به مرکز" if D.get("central") else "روی همین رایانه")
-              + " باز کنید یا در آن دستور \u2066/usage\u2069 را بزنید")
+              + " در Claude Code دستور \u2066/usage\u2069 را بزنید")
     lk =f' <a href="{esc(cw["href"])}">گزارش کامل پنجرهٔ جاری</a>' if cw.get("href") else ""
     return f'<p class="note cw">{esc(t)}.{lk}</p>'
 

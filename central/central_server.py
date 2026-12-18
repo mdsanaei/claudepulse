@@ -1141,7 +1141,9 @@ def systems_page(now_utc=None):
     stale = [e for e in reg if e["state"] in ("ok", "quiet") and (e["client"] or "") < eng.SYNC_VERSION]
     if stale:
         lines.append(("سیستم " if len(stale) == 1 else "سیستم‌های ") + " و ".join(nm(e) for e in stale) + (" نسخهٔ کهنهٔ ابزار ارسال را دارد" if len(stale) == 1 else " نسخهٔ کهنهٔ ابزار ارسال را دارند")
-                     + "؛ کار می‌کند، ولی بهبودهای تازه، از جمله ارسال سبک‌تر، تا یک بار در پوشهٔ ابزار <code>git pull</code> زده نشود به آن نمی‌رسد.")
+                     + "؛ کار می‌کند، ولی بهبودهای تازه تا یک بار در پوشهٔ ابزار <code>git pull</code> زده نشود به آن نمی‌رسد. "
+                     "نسخه‌های پیش از ۲۶ آذر ۱۴۰۵ عدد رسمی و نشست‌های ابری را با ورود Claude Code از Anthropic می‌گرفتند، که خلاف شرایط Anthropic است؛ "
+                     "به‌روز کردن این سیستم‌ها مهم است.")
     if not reg:
         head, band = "هنوز هیچ سیستمی به این سامانه وصل نشده است.", "neutral"
     elif len(ok) == len(reg):

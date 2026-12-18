@@ -12,7 +12,7 @@
 
 ClaudePulse turns Claude Code's own session logs into usage reports aligned with your account's real 7-day limit window: each project's share of the weekly limit, a forecast of whether the limit will be hit before the reset, each project's real cost as a share of the subscription, and where usage can be saved. The report pages are in Persian, with dates in the Persian (Jalali) calendar; the command line speaks English.
 
-It needs Windows 10 or 11, Python 3.12 (standard library only, nothing to install) and Claude Code on the same computer. Scheduled runs and desktop alerts are Windows only. On Linux the sync to a central report runs as a systemd timer; running the report and the viewer by hand on Linux or macOS has not been tested, and on macOS the official percentage cannot be fetched, because Claude Code keeps its sign-in in the Keychain there.
+It needs Windows 10 or 11, Python 3.12 (standard library only, nothing to install) and Claude Code on the same computer. Scheduled runs and desktop alerts are Windows only. On Linux the sync to a central report runs as a systemd timer; running the report and the viewer by hand on Linux or macOS has not been tested.
 
 ```powershell
 git clone https://github.com/mdsanaei/claudepulse.git
@@ -22,28 +22,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-scheduled-task.ps1
 # then open http://127.0.0.1:8765/
 ```
 
-## ⚠️ Security Notice – OAuth Token Use (Updated 2026-12-10)
+**What leaves your computer.** On its own, nothing. The tool reads only the logs Claude Code writes to your disk and the official weekly-limit percentage that Claude Code itself keeps in `~/.claude.json` (Claude Code fetches it now and then, and at once when you run `/usage`). It never reads Claude Code's sign-in and makes no request to Anthropic. The archive (`data/`) and the reports (`reports/`) stay on your computer, and the viewer answers only on 127.0.0.1. If you connect a computer to a central report, it sends only numbers and hashed ids, never a project name, folder path or session title.
 
-**IMPORTANT:** Versions before 2026-12-10 included features (`fetch_usage` and `fetch_cloud`) that used your Claude Code OAuth token to fetch usage statistics and cloud session data from Anthropic's API. **This use of OAuth tokens in third-party tools may violate Anthropic's Terms of Service** and has resulted in account suspensions.
+**Earlier versions used Claude Code's sign-in; update if you have one.** From 2026-10-24 until 2026-12-17 the tool also fetched the official percentage and the list of Claude Code cloud sessions from `api.anthropic.com` every 15 minutes, with the sign-in Claude Code keeps on the computer (`fetch_usage` and `fetch_cloud`; off by default from 2026-12-10). Anthropic's terms allow the sign-in of a Free, Pro or Max account to be used only by Claude Code and claude.ai, not by another tool, so both were removed. If you run an older copy, `git pull` in its folder (on every computer that sends to a central report too), and delete `data/fetched-usage.json`; cloud sessions already in the archive stay in it. If your account was restricted meanwhile, contact Anthropic support at https://support.anthropic.com and say that the tool no longer uses the sign-in.
 
-**These features are now DISABLED by default** as of this commit. If you were using an earlier version:
-1. Update immediately: `git pull`
-2. Verify `report-settings.json` has `"fetch_usage": false` and `"fetch_cloud": false`
-3. If your account was suspended, see the appeal guidance below
-
-**What the tool does now:** It reads only the local log files Claude Code writes to your disk, and the cached usage percentage from `~/.claude.json` (which Claude Code itself updates when you run `/usage`). No requests are made to Anthropic's servers by default.
-
-**If you choose to re-enable these features** (not recommended): Set `"fetch_usage": true` or `"fetch_cloud": true` in `report-settings.json`. You do so at your own risk and in full knowledge that this may violate Terms of Service.
-
-**What leaves your computer.** The logs, the archive (`data/`) and the reports (`reports/`) stay on your computer, and the viewer answers only on 127.0.0.1. With the default settings, the tool makes no network requests. If you connect a computer to a central report, it sends only numbers and hashed ids, never a project name, folder path or session title.
-
-The figures are estimates: Anthropic does not publish how the limit is weighted, so the tool weighs each response at API prices and calibrates that against the official percentage when available.
-
-**If your account was suspended:** This tool's earlier versions used OAuth tokens in a way that may have violated Terms of Service. The implementation was suggested by Claude itself in an earlier session, but that does not change the outcome. To appeal:
-1. Update this tool immediately (disable the problematic features)
-2. Contact Anthropic support at support@anthropic.com or https://support.anthropic.com
-3. Explain that you acted in good faith based on AI guidance, had no knowledge this violated ToS, and have immediately disabled the problematic code
-4. Show evidence you've fixed the issue (link to this repository with the timestamp of this commit)
+The figures are estimates: Anthropic does not publish how the limit is weighted, so the tool weighs each response at API prices and calibrates that against the official percentage Claude Code reports.
 
 MIT licence; to report a security problem, see [SECURITY.md](SECURITY.md).
 
@@ -220,18 +203,18 @@ docker exec claudepulse python /app/central/central_server.py --data /data --ren
 
 **پیش‌بینی.** آهنگ مصرف ۲۴ ساعت گذشته تا زمان بازنشانی ادامه داده می‌شود.
 
-**گرفتن عدد رسمی.** خود Claude Code عدد رسمی را فقط گاه‌گاه از سرور می‌گیرد، پس ابزار هر ربع ساعت (در اجرای ساعتی و در ارسال به مرکز) آن را خودش می‌گیرد، با همان ورودی که Claude Code روی همین سیستم به حساب دارد. این ورود فقط خوانده می‌شود: اگر کهنه شده باشد ابزار از آن می‌گذرد و آن را تازه نمی‌کند، و توکن هرگز از سیستم بیرون نمی‌رود. آخرین عدد گرفته‌شده در `data/fetched-usage.json` می‌ماند. برای خاموش کردن این کار، در `report-settings.json` بنویسید `"fetch_usage": false`.
+**عدد رسمی.** ابزار عدد رسمی را خودش از Anthropic نمی‌گیرد. خود Claude Code این عدد را گاه‌به‌گاه، و با دستور `/usage` بی‌درنگ، از سرور می‌گیرد و در `~/.claude.json` روی همین کامپیوتر نگه می‌دارد، و ابزار فقط همان را می‌خواند. ابزار ورود Claude Code به حساب را نمی‌خواند و هیچ درخواستی به Anthropic نمی‌فرستد.
 
-**نشست‌های ابری.** نشست‌هایی که Claude Code در ابر Anthropic اجرا می‌کند (claude.ai/code و برنامهٔ گوشی) روی هیچ رایانه‌ای لاگ ندارند. ابزار فهرست آن‌ها را هم هر ربع ساعت با همان ورود و به همان شیوهٔ فقط‌خواندنی می‌گیرد و هر کدام را با نام «ابر-<نام مخزن>» در بایگانی می‌گذارد. برای خاموش کردن این کار، در `report-settings.json` بنویسید `"fetch_cloud": false`.
+نسخه‌های پیش از ۲۶ آذر ۱۴۰۵ این عدد و فهرست نشست‌های ابری را هر ربع ساعت با همان ورود Claude Code به حساب از `api.anthropic.com` می‌گرفتند (`fetch_usage` و `fetch_cloud`). شرایط Anthropic به کار بردن ورود حساب‌های رایگان، Pro و Max را فقط برای خود Claude Code و claude.ai اجازه می‌دهد، نه برای ابزار دیگری، پس این دو کار برداشته شد. اگر روی سیستمی نسخهٔ قدیمی است، در پوشهٔ ابزار `git pull` بزنید و فایل `data/fetched-usage.json` را پاک کنید.
 
-این دو درخواست تنها کاری‌اند که ابزار خودش با اینترنت می‌کند، و هر دو فقط به `api.anthropic.com` می‌روند. هیچ‌کدام API عمومی و مستند Anthropic نیست، پس ممکن است بی‌خبر عوض شوند یا از کار بیفتند؛ در آن صورت گزارش همچنان ساخته می‌شود، فقط با ضریب تبدیل تقریبی و بی نشست‌های ابری.
+**نشست‌های ابری.** نشست‌هایی که Claude Code در ابر Anthropic اجرا می‌کند (claude.ai/code و برنامهٔ گوشی) روی هیچ رایانه‌ای لاگ ندارند، پس در ثبت‌های این گزارش نیستند، ولی از همان سقف هفتگی می‌خورند و در عدد رسمی پیدایند. نشست‌هایی که نسخه‌های پیشین خوانده بودند با نام «ابر-<نام مخزن>» در بایگانی مانده‌اند.
 
-**وقتی عدد رسمی این هفته هنوز نیامده است.** تا پیش از رسیدن نخستین عدد رسمی یک پنجره، ابزار ضریب تبدیل را از پنجرهٔ دیگری وام می‌گیرد و برآوردها را «تقریبی» می‌نامد. صفحه در این حالت یادآوری می‌کند که Claude Code را روی همین رایانه (یا در گزارش مرکزی، روی یکی از سیستم‌ها) باز کنید یا دستور `/usage` را در آن بزنید؛ عدد رسمی در دور بعد می‌رسد.
+**وقتی عدد رسمی این هفته هنوز نیامده است.** تا پیش از رسیدن نخستین عدد رسمی یک پنجره، ابزار ضریب تبدیل را از پنجرهٔ دیگری وام می‌گیرد و برآوردها را «تقریبی» می‌نامد. صفحه در این حالت یادآوری می‌کند که دستور `/usage` را در Claude Code روی همین رایانه (یا در گزارش مرکزی، روی یکی از سیستم‌ها) بزنید؛ عدد رسمی در اجرای بعدی ابزار به گزارش می‌رسد.
 
 این عددها برآوردند و چند محدودیت دارند:
 
 - شرکت Anthropic فرمول دقیق سنجش سقف را منتشر نکرده است. قیمت API نزدیک‌ترین معیار در دسترس است، نه خود آن فرمول.
-- مصرف دستگاه‌های دیگر (جز آن‌هایی که به گزارش مرکزی وصل‌اند) و مصرف Claude در مرورگر در لاگ‌های این کامپیوتر نیست.
+- مصرف دستگاه‌های دیگر (جز آن‌هایی که به گزارش مرکزی وصل‌اند)، نشست‌های ابری Claude Code و مصرف Claude در مرورگر در لاگ‌های این کامپیوتر نیست؛ وقتی عدد رسمی بیش از ثبت‌ها بالا رفته باشد، صفحه آن را «مصرف بیرون از این ثبت‌ها» می‌نامد.
 - عدد رسمی فقط هنگامی تازه می‌شود که Claude Code آن را از سرور بگیرد. زمان دریافت این عدد در گزارش آمده است.
 
 ## بایگانی
@@ -243,14 +226,14 @@ docker exec claudepulse python /app/central/central_server.py --data /data --ren
 | فایل | چه چیزی را تعیین می‌کند |
 | --- | --- |
 | [prices.json](prices.json) | قیمت هر مدل به دلار برای هر میلیون توکن، تاریخ انتشار هر مدل (`released`) و نسخهٔ تازه‌ترش (`superseded_by`). اگر قیمتی عوض شود، همین‌جا ویرایش کنید؛ وزن همهٔ تاریخچه با قیمت تازه دوباره حساب می‌شود. مدل تازه‌ای که در این فایل نیست با قیمت مدل پیشین همان خانواده و برچسب «قیمت موقت» حساب می‌شود و یک بار هشدار می‌دهد. |
-| [report-settings.json](report-settings.json) | روشن یا خاموش بودن هشدارها (`alerts_enabled`)، آستانه‌های هشدار به درصد (`thresholds`)، هشدار پر شدن سقف پیش از بازنشانی (`forecast_alert`)، زمان جایگزین بازنشانی برای وقتی که دادهٔ Claude Code در دسترس نباشد (`fallback_reset`؛ پنجرهٔ هفتگی هر حساب روز و ساعت خودش را دارد، پس این مقدار فقط حدسی است و اجرای دستی وقتی آن را به کار ببرد می‌گوید)، گرفتن خودکار عدد رسمی و نشست‌های ابری (`fetch_usage` و `fetch_cloud`، هر دو پیش‌فرض روشن)، قیمت هر طرح اشتراک (`plans`)، درگاه برنامهٔ نمایش در مرورگر (`viewer_port`، اکنون ۸۷۶۵)، نام این سیستم در خلاصه‌ها (`system_name`؛ اگر خالی باشد، نام کامپیوتر)، و هشدار مدل قدیمی (`old_model_alerts`، `old_model_min_pct_points` و پروژه‌هایی که عمداً مدل قدیمی را به کار می‌برند در `old_model_ignore`). آستانه‌های جاهای صرفه‌جویی زیر `efficiency` است؛ پروژه‌ای که موردی را عمداً دارد، با نامش یا به شکل `پروژه/نوع مورد` در `efficiency.ignore` نوشته می‌شود. |
+| [report-settings.json](report-settings.json) | روشن یا خاموش بودن هشدارها (`alerts_enabled`)، آستانه‌های هشدار به درصد (`thresholds`)، هشدار پر شدن سقف پیش از بازنشانی (`forecast_alert`)، زمان جایگزین بازنشانی برای وقتی که دادهٔ Claude Code در دسترس نباشد (`fallback_reset`؛ پنجرهٔ هفتگی هر حساب روز و ساعت خودش را دارد، پس این مقدار فقط حدسی است و اجرای دستی وقتی آن را به کار ببرد می‌گوید)، قیمت هر طرح اشتراک (`plans`)، درگاه برنامهٔ نمایش در مرورگر (`viewer_port`، اکنون ۸۷۶۵)، نام این سیستم در خلاصه‌ها (`system_name`؛ اگر خالی باشد، نام کامپیوتر)، و هشدار مدل قدیمی (`old_model_alerts`، `old_model_min_pct_points` و پروژه‌هایی که عمداً مدل قدیمی را به کار می‌برند در `old_model_ignore`). آستانه‌های جاهای صرفه‌جویی زیر `efficiency` است؛ پروژه‌ای که موردی را عمداً دارد، با نامش یا به شکل `پروژه/نوع مورد` در `efficiency.ignore` نوشته می‌شود. |
 | `data/account-settings.json` | قیمت ماهانه و تاریخ تمدید هر حساب، وقتی طرح حساب آن را نمی‌دهد. گزینهٔ `--renews` همین فایل را می‌نویسد. |
 
 هر هشدار در هر هفته فقط یک بار فرستاده می‌شود.
 
 ## پیش‌نیازها
 
-- سیستم‌عامل ویندوز ۱۰ یا ۱۱. اجرای خودکار و اعلان‌ها فقط در ویندوز کار می‌کنند. در لینوکس ارسال به سرور مرکزی با زمان‌سنج systemd کار می‌کند؛ اجرای دستی گزارش و برنامهٔ نمایش در لینوکس و مک آزموده نشده است، و در مک عدد رسمی گرفته نمی‌شود، چون Claude Code ورودش را آنجا در Keychain نگه می‌دارد.
+- سیستم‌عامل ویندوز ۱۰ یا ۱۱. اجرای خودکار و اعلان‌ها فقط در ویندوز کار می‌کنند. در لینوکس ارسال به سرور مرکزی با زمان‌سنج systemd کار می‌کند؛ اجرای دستی گزارش و برنامهٔ نمایش در لینوکس و مک آزموده نشده است.
 - پایتون ۳٫۱۲ (بدون هیچ بستهٔ اضافه)
 - خود Claude Code روی همین کامپیوتر، چون لاگ‌هایش منبع این ابزار است
 
