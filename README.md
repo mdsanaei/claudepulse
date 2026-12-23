@@ -117,7 +117,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-scheduled-task.ps1
 1. **پوشه‌ها را بسازید.** یک پوشه، مثلاً `/srv/claudepulse`، با دو پوشهٔ `app` و `data` در آن. پوشهٔ `data` باید برای کاربر `65534` (nobody) نوشتنی باشد: `chown 65534:65534 data`.
 2. **کد را در `app` بگذارید.** همان چینش مخزن: `pulse/` (با `fonts/`)، `central/central_*.py`، `report_server.py`، `prices.json`، و `central/report-settings.json` به نام `report-settings.json` (هشدارهای ویندوز در آن خاموش است). فایل `central/compose.yml` کنار `app` می‌رود.
 3. **تنظیم‌ها را بدهید (دلخواه).** در فایل `.env` کنار `compose.yml`: `CLAUDEPULSE_TZ` منطقهٔ زمانی صفحه‌ها (پیش‌فرض `Asia/Tehran`)، و `CLAUDEPULSE_REPO` نشانی مخزنی که رایانهٔ تازه از آن نصب می‌کند (پیش‌فرض همین مخزن؛ اگر از فورک خودتان اجرا می‌کنید، نشانی فورک).
-4. **شبکه و Caddy را وصل کنید.** یک بار `docker network create claudepulse_net` و `docker network connect claudepulse_net caddy`، سپس بلوک [Caddyfile.snippet](central/Caddyfile.snippet) را با دامنهٔ خودتان به Caddyfile بیفزایید. اگر CDN جلوی سرور نیست، نشانی را بی `http://` بنویسید تا Caddy خودش گواهی HTTPS بگیرد.
+4. **شبکه و Caddy را وصل کنید.** یک بار `docker network create claudepulse_net` و `docker network connect claudepulse_net caddy` (اگر Caddy به شبکه‌های دیگری هم وصل است، `--gw-priority -10` را پیش از نام شبکه بیفزایید تا دروازهٔ پیش‌فرض آن عوض نشود)، سپس بلوک [Caddyfile.snippet](central/Caddyfile.snippet) را با دامنهٔ خودتان به Caddyfile بیفزایید. اگر CDN جلوی سرور نیست، نشانی را بی `http://` بنویسید تا Caddy خودش گواهی HTTPS بگیرد.
 5. **کانتینر را روشن کنید** با `docker compose up -d`، و نشانی `/healthz` باید `ok` بدهد.
 6. **صاحب حساب را بسازید.** ورود به صفحه‌ها با نام کاربری و گذرواژه است، و صاحب حساب یک بار روی خود سرور ساخته می‌شود:
 
